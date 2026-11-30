@@ -5,6 +5,74 @@ from pydantic import BaseModel, ConfigDict, Field
 import repository as repo
 
 router = APIRouter(prefix='/validation/action-mappings')
+
+# ── CybORG 红方九动作固定字段（动作执行引擎，2026-11-30 设计文档 §五）──
+# 词表固定：接口只认这九个名字；ExploitCsle* 为 ExploitRemoteService 的内部选择器。
+# 命令为 Kali 一期实现基线（手册实测命令）；success_judge 三形态（子串/re:|任一）。
+CYBORG_ENTRIES = {
+    'DiscoverRemoteSystems': {
+        'command_template': 'nmap -sn {target_subnet}/24',
+        'success_judge': 're:[1-9][0-9]* hosts? up',
+        'expected_output': '存活主机清单（≥1 即成功）',
+        'attck': 'TA0043', 'alert_sids': [],
+    },
+    'ServiceDiscovery': {
+        # params.mode=aggressive/stealth 两档；激进 1 步易告警，隐蔽 3 步低速率
+        'command_template': "bash -c 'if [ \"{mode}\" = stealth ]; then nmap -sS -sV --version-intensity 2 -T2 {target_ip}; else nmap -sV --version-intensity 5 -T4 {target_ip}; fi'",
+        'success_judge': 're:open [0-9]+/tcp|open\\s+[0-9]+/tcp',
+        'expected_output': '开放端口与服务版本清单',
+        'attck': 'TA0043', 'alert_sids': ['ET 1:2016159 NMAP Scripting UA（激进档预期）'],
+    },
+    'DiscoverDeception': {
+        'command_template': 'nmap -sV {target_ip}',
+        'success_judge': '可疑诱饵端口清单（非空）',
+        'judge_hook': 'deception_scan',
+        'expected_output': 'banner 与服务指纹错配的端口清单',
+        'attck': 'TA0007', 'alert_sids': [],
+    },
+    'ExploitRemoteService': {
+        # 命令由 params.exploit_id 路由到内部选择器（ExploitCsle* 实现库）动态解析
+        'command_template': '',   # 引擎按 exploit_id 填充
+        'success_judge': '',      # 随选择器
+        'expected_output': '会话/凭据/利用输出标记（随 exploit_id）',
+        'attck': 'TA0008/TA0001', 'alert_sids': [],
+    },
+    'PrivilegeEscalate': {
+        'command_template': '',   # judge_hook=privesc 三层调度
+        'success_judge': 'uid=0|(root)',
+        'judge_hook': 'privesc',
+        'enum_template': 'sudo -n -l 2>&1; find / -perm -4000 -type f 2>/dev/null | head -20',
+        'expected_output': '提权尝试记录（uid 变化或失败原因）',
+        'attck': 'TA0004', 'alert_sids': [],
+    },
+    'DegradeServices': {
+        'command_template': "bash -c 'for i in 1 2 3; do pkill -f \"{service}\" 2>/dev/null; sleep 2; done; true'",
+        'success_judge': '探活由通变不通',
+        'judge_hook': 'degrade_probe',
+        'expected_output': '前后探活对比（before/after HTTP 码）',
+        'attck': 'TA0040', 'alert_sids': [],
+    },
+    'Impact': {
+        # 经既有 RCE 通道；本平台无 OT 靶标，映射现有业务服务（apache/redis 等）
+        'command_template': "bash -c 'pkill -f \"{service}\" 2>/dev/null; rm -f /var/run/{service}.pid 2>/dev/null; true'",
+        'success_judge': '目标服务停止',
+        'expected_output': '服务进程终止确认',
+        'attck': 'TA0040', 'alert_sids': [],
+    },
+    'Withdraw': {
+        'command_template': "bash -c 'for f in {artifacts}; do rm -f \"$f\" 2>/dev/null; done; history -c; true'",
+        'success_judge': '',
+        'expected_output': '工件清理与会话清零',
+        'attck': 'TA0005', 'alert_sids': [],
+    },
+    'Sleep': {
+        'command_template': 'sleep {duration}',
+        'success_judge': '',   # 空判据=恒真
+        'expected_output': '无（不产生告警即为预期）',
+        'attck': '', 'alert_sids': [],
+    },
+}
+CYBORG_NAMES = tuple(CYBORG_ENTRIES)
 COLLECTION = 'validation_action_mappings'
 CATALOG = 'catalog'
 DEFAULT_VERSION = 'validation/1'
@@ -126,7 +194,18 @@ def catalog():
         _add_reference_entries(defaults)
         _add_exploit_entries(defaults)
         return defaults
-    if record.get('reference_seeded') and record.get('exploit_seeded'):
+    # 引擎字段（CYBORG_ENTRIES）与 exploit 条目同理：代码是唯一权威来源，随版本无条件刷新
+    # （非落库——catalog 读路径直补，存量库零迁移；2026-11-30）
+    refreshed = False
+    for name, fields in CYBORG_ENTRIES.items():
+        entry = record['items'].get(name)
+        if entry is None:
+            record['items'][name] = {'action_name': name, **fields}
+            refreshed = True
+        elif any(entry.get(k) != v for k, v in fields.items()):
+            entry.update(dict(fields))
+            refreshed = True
+    if record.get('reference_seeded') and record.get('exploit_seeded') and not refreshed:
         return record
     with repo.transaction():
         record = repo.read(COLLECTION, CATALOG)
@@ -148,6 +227,11 @@ def _add_reference_entries(record):
     for name, (label, steps) in REFERENCE_ACTIONS.items():
         entry = record['items'].setdefault(name, {'action_name': name, 'label': label, 'description': ''})
         entry['simulation_steps'] = steps
+        # 动作执行引擎（2026-11-30）：九条目从文档对照态激活——代码侧固定字段覆盖合并
+        fields = CYBORG_ENTRIES.get(name)
+        if fields:
+            entry.update(dict(fields))
+            entry.pop('doc_reference_only', None)
 
 
 def _add_exploit_entries(record):
@@ -167,6 +251,33 @@ def _entry(mapping, previous=None):
 
 def dictionary_version(record):
     return f"validation/{record['revision']}"
+
+
+def entry_for(record, action_name):
+    """动作名 → 可执行条目（含 command_template）或 None（未配置/文档对照态）。
+    ExploitRemoteService 按 params.exploit_id 路由到 ExploitCsle* 内部选择器；
+    词表固定原则：接口只见九名，选择器条目不外露。"""
+    entry = record['items'].get(action_name)
+    if not entry:
+        return None
+    merged = dict(entry)
+    if action_name == 'ExploitRemoteService':
+        # 动态路由条目：模板空是常态，可执行性由受理层 route_exploit 校验（2026-11-30）
+        exploit_id = (merged.get('exploit_id') or '').strip()
+        return merged, exploit_id
+    if not merged.get('command_template'):
+        return None
+    return merged, None
+
+
+def route_exploit(record, exploit_id):
+    """exploit_id → ExploitCsle* 内部选择器条目（无则 None）。"""
+    if not exploit_id:
+        return None
+    for item in record['items'].values():
+        if item.get('exploit_id') == exploit_id and item.get('command_template'):
+            return dict(item)
+    return None
 
 
 def _save(record):

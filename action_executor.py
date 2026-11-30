@@ -90,7 +90,10 @@ def _placeholders(step, context: dict) -> dict:
     values = dict(context.get('placeholders') or {})
     params = step.params if hasattr(step, 'params') else (step.get('params') if isinstance(step, dict) else {})
     for key, value in (params or {}).items():
-        values[str(key)] = value
+        if isinstance(value, list):
+            values[str(key)] = ' '.join(str(item) for item in value)
+        else:
+            values[str(key)] = value
     source = step.source_node if hasattr(step, 'source_node') else None
     target = step.target_node if hasattr(step, 'target_node') else None
     if source is not None:

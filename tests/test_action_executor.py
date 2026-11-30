@@ -169,3 +169,29 @@ def test_unmapped_action_fails_legally():
     steps = [FakeStep(1, 'UnknownAction')]
     results = ae.execute_sequence(steps, lambda s: None, {}, FakeRunner({}))
     assert results[0].actual == ae.FAIL and '动作未配置映射' in results[0].reason
+
+
+def test_cyborg_entries_activated_in_catalog():
+    """M2：九条目在 catalog 中带 command_template（可执行态）；ExploitCsle* 可路由。"""
+    import validation_actions as va
+    record = va.catalog()
+    for name in va.CYBORG_NAMES:
+        entry = record['items'].get(name)
+        assert entry and entry.get('command_template') is not None, name
+        assert 'attck' in entry and 'expected_output' in entry, name
+    # exploit_id 路由
+    sel = va.route_exploit(record, 'csle-sqli')
+    assert sel and '{target_ip}' in sel['command_template']
+    assert va.route_exploit(record, 'not-exist') is None
+    # 词表固定：ExploitCsle* 是内部选择器，不在九名词表
+    assert 'ExploitCsleSqli' not in va.CYBORG_NAMES
+
+
+def test_entry_for_resolver_shapes():
+    import validation_actions as va
+    record = va.catalog()
+    merged, exploit_id = va.entry_for(record, 'ExploitRemoteService')
+    assert exploit_id == ''            # 未带 params 时空串（路由层按空拒）
+    assert merged.get('judge_hook') is None or isinstance(merged.get('judge_hook'), str)
+    merged9, _ = va.entry_for(record, 'Sleep')
+    assert merged9['command_template'] == 'sleep {duration}'

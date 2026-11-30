@@ -91,6 +91,16 @@ class NodeReference(BaseModel):
 class Parameters(BaseModel):
     model_config = ConfigDict(extra='forbid')
     check_id: Literal['web-health'] = 'web-health'
+    # 动作执行引擎参数域（docx §2.2/§5.2；2026-11-30 扩展）
+    mode: str | None = None            # ServiceDiscovery: aggressive/stealth
+    exploit_id: str | None = None      # ExploitRemoteService: 内部选择器路由
+    cidr: str | None = None            # DiscoverRemoteSystems
+    method: str | None = None          # PrivilegeEscalate: 向量显式指定
+    service: str | None = None         # DegradeServices/Impact
+    duration: str | None = None        # Sleep
+    lhost: str | None = None
+    lport: int | None = None
+    artifacts: list[str] = Field(default_factory=list)   # Withdraw: 工件清单
 
 
 class Step(BaseModel):
@@ -226,8 +236,14 @@ def _accept(bridge, body):
             entry = record['items'].get(step.action_name)
             if entry is None:
                 raise Rejected(400, 1002, '未配置动作映射：' + step.action_name)
-            if 'simulation_steps' in entry:
+            # 动作执行引擎（2026-11-30）：有 command_template 即可执行；
+            # 无（文档对照残留）仍拒 1002。ExploitRemoteService 预校验 exploit_id 可路由。
+            if not entry.get('command_template') and 'simulation_steps' in entry:
                 raise Rejected(400, 1002, '动作仅供文档对照，当前未接入执行：' + step.action_name)
+            if step.action_name == 'ExploitRemoteService':
+                exploit_id = (step.params.exploit_id or '').strip() if step.params else ''
+                if not validation_actions.route_exploit(record, exploit_id):
+                    raise Rejected(400, 1002, f'exploit_id 未配置内部实现：{exploit_id or "(空)"}')
         return record
 
     with repo.connection() as connection:
@@ -240,8 +256,10 @@ def _accept(bridge, body):
     with repo.transaction() as connection:
         if receipt := existing(connection):
             return receipt
+        catalog = mapped_catalog()
         accepted = {'code': 0, 'message': 'accepted', 'scenario_id': ids[0], 'sequence_id': ids[1],
-                    'dictionary_version': validation_actions.dictionary_version(mapped_catalog())}
+                    'dictionary_version': validation_actions.dictionary_version(catalog),
+                    'dictionary_version_docx': f"red-kali-dict/{catalog['revision']}"}
         context['receipt'] = accepted
         if connection.execute("""SELECT 1 FROM validation_tasks WHERE scenario_id=?
                 AND execution_state IN ('accepted','executing')""", (ids[0],)).fetchone():
@@ -396,12 +414,54 @@ def _save_step(connection, row, state, body):
                        (state, _json(body), row['task_id'], row['seq']))
 
 
+def validation_sequences_models(requests):
+    """落库的 request dict → pydantic Step（引擎需要属性访问与 params 类型）。"""
+    return [Step(**req) for req in requests]
+
+
+ae_SUCCESS = 'SUCCESS'
+
+
+def _engine_runner(bridge, task, context):
+    """动作执行引擎命令通道（docx：所有命令在 source_node 指定的 Kali 容器内执行）。
+    返回 action_executor 兼容的 run_command(cmd, timeout=None)->(rc, output)。"""
+    sid = int(task['scenario_id'])
+    source_id = context['source_id']
+
+    def run_command(command, timeout=None):
+        return bridge.node_command(sid, source_id, command, wait=True, shell=False)
+    return run_command
+
+
+def _engine_resolver(catalog, steps_by_seq):
+    """词表固定解析：九名 → 固定字段条目；ExploitRemoteService → exploit_id 内部选择器。
+    返回 entries(step)->dict|None，供 action_executor.execute_sequence。"""
+    def entries(step):
+        entry = validation_actions.entry_for(catalog, step.action_name)
+        if entry is None:
+            return None
+        merged, exploit_id = entry
+        if step.action_name == 'ExploitRemoteService':
+            step_params = step.params or {}
+            exploit_id = (getattr(step_params, 'exploit_id', None) or '').strip()
+            selector = validation_actions.route_exploit(catalog, exploit_id)
+            if selector is None:
+                return None
+            merged['command_template'] = selector['command_template']
+            merged['success_judge'] = selector.get('success_criteria') or merged.get('success_judge', '')
+        return merged
+    return entries
+
+
 def _run(bridge, task):
     context = json.loads(task['context'])
     with repo.connection() as connection:
         steps = _steps(connection, task)
     context.update(observation_start=time.time(), cursor=platform_db.event_cursor(context['drill_id']),
                    run_id=None, probes={})
+    requests = [json.loads(row['body']).get('request') or {} for row in steps]
+    if requests and all(req.get('action_name') in validation_actions.CYBORG_NAMES for req in requests):
+        return _run_engine(bridge, task, context, steps, requests)
     failure = None
     try:
         _, deployment = _same_runtime(bridge, task, context)
@@ -442,6 +502,50 @@ def _run(bridge, task):
         connection.execute('UPDATE validation_tasks SET context=? WHERE task_id=?', (_json(context), task['task_id']))
     interrupted = _stop.wait(OBSERVATION_GRACE)
     _freeze(task, context, failure or 'bridge_stopped', interrupted=interrupted)
+
+
+def _run_engine(bridge, task, context, steps, requests):
+    """九动作引擎路径（docs/动作执行引擎设计开发文档.md §六）：
+    逐步 execute_step → 实时落 validation_steps → 终止传播 → freeze。
+    引擎对结果中立：SUCCESS/FAIL/SKIPPED 皆为有效产出（2026-11-30 定稿口径）。"""
+    import action_executor
+    task_id = task['task_id']
+    failure = None
+    try:
+        _, deployment = _same_runtime(bridge, task, context)
+    except (Rejected, grpc.RpcError, OSError):
+        failure = 'session_unavailable'
+    if failure:
+        for row in steps:
+            body = json.loads(row['body'])
+            with repo.transaction() as connection:
+                _save_step(connection, row, 'FAIL', {**body, 'reason': failure, 'ended': time.time()})
+        _freeze(task, context, failure, interrupted=False)
+        return
+    models_step = validation_sequences_models(requests)
+    catalog = validation_actions.catalog()
+    resolver = _engine_resolver(catalog, models_step)
+    runner = _engine_runner(bridge, task, context)
+    context.setdefault('artifacts', [])
+    baseline = time.monotonic()
+    results = action_executor.execute_sequence(models_step, resolver, context, runner)
+    for row, result in zip(steps, results):
+        body = json.loads(row['body'])
+        body.update(started=baseline, ended=time.monotonic(),
+                    result={'actual': result.actual, 'exit_code': result.exit_code,
+                            'duration_sec': result.duration_sec,
+                            'stdout_digest': result.stdout_digest},
+                    reason=result.reason or None,
+                    artifacts=[a for a in result.artifacts if a])
+        with repo.transaction() as connection:
+            _save_step(connection, row, result.actual, body)
+        if result.actual != ae_SUCCESS and failure is None:
+            failure = result.reason or f"step {result.seq} {result.actual}"
+    context['observation_end'] = time.time()
+    context['duration_total'] = round(time.monotonic() - baseline, 3)
+    with repo.transaction() as connection:
+        connection.execute('UPDATE validation_tasks SET context=? WHERE task_id=?', (_json(context), task['task_id']))
+    _freeze(task, context, failure or 'engine_done', interrupted=_stop.is_set())
 
 
 def _probes(run_id):
