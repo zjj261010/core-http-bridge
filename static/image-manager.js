@@ -17,12 +17,34 @@
   function modeGroup(title,...contents){
     return el('section',{class:'mode-group'},el('h4',{},title),contents);
   }
-  function blockingSessions(sessions = []){
+  async function waitSessionIdle(id){
+    // stop 是异步收尾；轮询直到该会话离开活动态（1=定义/6=关闭），最多 ~18s
+    for(let i=0;i<12;i++){
+      await new Promise(r=>setTimeout(r,1500));
+      try{
+        const ss=await api('/api/sessions');
+        const list=Array.isArray(ss)?ss:(ss.data||ss.sessions||[]);
+        const s=list.find(x=>String(x.id)===String(id));
+        if(!s||s.state===1||s.state===6)return true;
+      }catch(error){}
+    }
+    return false;
+  }
+  function blockingSessions(sessions = [], onStopped = null){
     const states={2:'配置中',3:'启动中',4:'运行中',5:'停止中'};
-    return sessions.length ? table(['CORE 会话','状态','操作'],sessions.map(session=>[
-      session.id,states[session.state]||'状态待确认',
-      el('a',{href:'/static/topologies.html?session='+encodeURIComponent(session.id),target:'_blank',rel:'noopener'},'查看会话')
-    ])) : null;
+    return sessions.length ? table(['CORE 会话','状态','操作'],sessions.map(session=>{
+      const stop=button('停止会话',async()=>{
+        stop.disabled=true;
+        try{
+          await api('/api/sessions/'+session.id+'/stop','POST',{});
+          await waitSessionIdle(session.id);
+          if(onStopped)await onStopped();
+        }catch(error){P.notice(error.message,true);stop.disabled=false;}
+      },true);
+      return [session.id,states[session.state]||'状态待确认',
+        el('div',{class:'actions'},stop,
+          el('a',{href:'/static/topologies.html?session='+encodeURIComponent(session.id),target:'_blank',rel:'noopener'},'查看会话'))];
+    })) : null;
   }
   let imageQuery='';
   function renderInventory(){
@@ -107,7 +129,7 @@
         previewImport({rows,legacy_sources:item.catalog.legacy_sources,legacy_templates:item.catalog.legacy_templates},work,acceptPreview,body);
       }));
       P.replace(body,message,
-        imageSection('基本信息',[metadata,work.message?el('p',{class:'notice'},work.message):null,blockingSessions(work.activation_blockers),
+        imageSection('基本信息',[metadata,work.message?el('p',{class:'notice'},work.message):null,blockingSessions(work.activation_blockers, () => openImage(ref)),
           work.migration_note?el('p',{class:'muted'},work.migration_note):null],null,'image-metadata'),
         imageSection('服务清单',[table(['服务','软件版本','用途','启动模式','操作'],serviceRows),
           el('p',{class:'muted'},'清单包含镜像的全部服务。暂时不运行时在模板或节点取消启用；移除声明不会卸载镜像软件。')],serviceActions),
@@ -153,7 +175,7 @@
         '请先停止下列活动会话。也可以先保存配置，稍后生效。':'独立修订可以直接注册，已停止的会话可以保留。';
       P.replace(body,message,imageSection('最后确认', [
         P.fields({声明服务:work.services.map(s=>s.name),新增服务:work.services.filter(s=>!baseline.services.some(old=>old.id===s.id)).map(s=>s.name),移除声明:baseline.services.filter(s=>!work.services.some(now=>now.id===s.id)).map(s=>s.name),受引用模板修订:work.references?.revisions||[]}),
-        el('div',{class:'notice'},guidance),blockingSessions(blockers),
+        el('div',{class:'notice'},guidance),blockingSessions(blockers, () => review()),
         result.issues.length?P.fields({待完善项:result.issues}):null,acknowledgment]));
       modal.content.scrollTop=0;
       const save=async action=>{const record=await api('/image-services/'+work.catalog_id+'/commit','POST',{...work,base_revision:work.revision,action,acknowledge:acknowledgment.querySelector('input').checked,request_id:uid('request')});work={...work,...record};baseline=P.clone(work);dirty=false;render();P.localMessage(message,stateName(record.state)+'。'+(record.message||''),record.state==='failed');await load();};
