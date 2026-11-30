@@ -656,7 +656,16 @@ def targets_image_delete(body: dict):
             if not exact and (not digest or not version.get('catalog') or version.get('image_digest') != digest):
                 continue
             refs = repository.references('target',name,version['version'])
-            consumers = [r for r in refs['documents'] if exact and r['collection'] != 'manifests']
+            import platform_db as _pdb
+            def _dep_live(doc_name):
+                d = repository.read('deployments', doc_name)
+                if not isinstance(d, dict):
+                    return False
+                if d.get('status') in ('superseded','failed','closed','interrupted'):
+                    return False
+                return _pdb.drill_status(d.get('drill_id')) not in (None,'closed','interrupted')
+            consumers = [r for r in refs['documents'] if exact and r['collection'] != 'manifests'
+                         and (r['collection'] != 'deployments' or _dep_live(r['name']))]
             templates = refs['revisions']
             if not exact:
                 templates = [r for r in templates if r['owner_kind'] == 'template' and
@@ -956,7 +965,18 @@ def _instance_refs(name: str, topologies: dict) -> list:
              if isinstance(td, dict) and name in (td.get("instances") or [])]
     refs += [d['topology_id'] for d in repository.read('topologies').values() if any(n.get('instance')==name for n in d.get('definition',{}).get('nodes',[]))]
     history=repository.references('template',name)
-    refs += [f"{r['collection']}/{r['name']}（v{r['version']}）" for r in history['documents'] if r['collection'] not in ('instances','manifests')]
+    # 历史部署仅在其演练仍活跃（可复活/续用）时才有否决权；终态审计记录不锁模板（2026-11-30 现场）
+    import platform_db
+    def _deployment_live(doc_name):
+        d = repository.read('deployments', doc_name)
+        if not isinstance(d, dict):
+            return False
+        if d.get('status') in ('superseded','failed','closed','interrupted'):
+            return False
+        return platform_db.drill_status(d.get('drill_id')) not in (None,'closed','interrupted')
+    refs += [f"{r['collection']}/{r['name']}（v{r['version']}）" for r in history['documents']
+             if r['collection'] not in ('instances','manifests')
+             and (r['collection'] != 'deployments' or _deployment_live(r['name']))]
     return sorted(set(refs))
 
 

@@ -311,6 +311,40 @@ def delete(topology_id:str):
     return {'ok':True}
 
 
+def _deployment_removable(d) -> bool:
+    """部署记录可删除/不具否决权：状态终态，或其演练已关闭/中断/不存在（2026-11-30 现场：
+    历史会话把模板永久锁死且无任何删除手段——终态审计记录不再拥有否决权，并提供删除端点）"""
+    if not isinstance(d, dict):
+        return True
+    if d.get('status') in ('superseded','failed','closed','interrupted'):
+        return True
+    return platform_db.drill_status(d.get('drill_id')) in (None,'closed','interrupted')
+
+
+@router.delete('/deployments/{deployment_id}')
+def delete_deployment(deployment_id:str):
+    d = repo.read('deployments',deployment_id)
+    if not d:
+        raise HTTPException(404,'部署记录不存在')
+    if not _deployment_removable(d):
+        raise HTTPException(409,'部署仍活跃（演练未关闭），不能删除历史记录')
+    repo.remove('deployments',deployment_id)
+    platform_db.write_audit('deployment.history.delete', deployment_id=deployment_id)
+    return {'ok':True,'data':{'removed':deployment_id}}
+
+
+@router.post('/deployments/prune')
+def prune_deployments():
+    """一键清理全部可删的部署历史（终态/演练已关闭）——返回删除清单"""
+    removed=[]
+    for d in list(repo.read('deployments').values()):
+        if _deployment_removable(d):
+            repo.remove('deployments',d['deployment_id'])
+            removed.append(d['deployment_id'])
+    platform_db.write_audit('deployment.history.prune', count=len(removed))
+    return {'ok':True,'data':{'removed':removed,'kept':len(repo.read('deployments'))}}
+
+
 def for_session(sid):
     drill=platform_db.ensure_drill(sid)
     for d in repo.read('deployments').values():

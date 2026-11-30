@@ -24,9 +24,19 @@
       el('a',{href:'/static/topologies.html?session='+encodeURIComponent(session.id),target:'_blank',rel:'noopener'},'查看会话')
     ])) : null;
   }
+  let imageQuery='';
+  function renderInventory(){
+    const area=document.getElementById('imageInventory');if(!area)return;
+    const q=(imageQuery||'').trim().toLowerCase();
+    const list=q?images.filter(im=>im.ref.toLowerCase().includes(q)):images;
+    area.replaceChildren(imageTable(list),
+      el('p',{class:'muted'},q?('匹配 '+list.length+' / '+images.length+' 个镜像'):''));
+  }
   async function load(){
     const data=await api('/targets');images=data.images;manifests=data.manifests;
+    const search=input(imageQuery,()=>{imageQuery=search.value;renderInventory();});
     app.replaceChildren(el('header',{class:'page-heading'},el('div',{},el('h1',{},'镜像管理'),el('p',{class:'muted'},'声明镜像提供的完整服务，在模板与节点中选择实际启用项。')),button('导入',importImage,true)),
+      el('div',{class:'form-grid'},field('搜索镜像（名称 / 标签）',search)),
       el('div',{id:'imageInventory'},imageTable(images)),el('section',{id:'jobs',class:'surface'}));
     await loadJobs();
   }
@@ -49,6 +59,7 @@
         el('div',{class:'actions'},
           ['failed','partial','interrupted'].includes(job.status)?button('续办',()=>resumeImport(job)):
             button('查看结果',()=>P.modal('任务结果',P.fields(job.result||{}),[button('刷新',loadJobs)])),
+          ['succeeded','failed','partial','interrupted'].includes(job.status)?button('删除任务',async()=>{await api('/jobs/'+job.job_id,'DELETE');await loadJobs();}):null,
           refs.length === 1 ? button('打开镜像详情',()=>openImage(refs[0])) : null)
       ];
     }));

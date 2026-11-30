@@ -191,6 +191,15 @@ def ensure_drill(core_sid:int, identity:str | None=None) -> str:
         return issue_drill(core_sid,identity=identity)
 
 
+def drill_status(drill_id: str | None) -> str | None:
+    """drill 当前状态（closed/interrupted=终态；None=不存在）——部署记录是否仍有否决权的判据"""
+    if not drill_id:
+        return None
+    with _conn() as c:
+        row = c.execute('SELECT status FROM drills WHERE drill_id=?', (drill_id,)).fetchone()
+    return row[0] if row else None
+
+
 def close_drill(core_sid:int,status:str='closed') -> None:
     init()
     with database.connection(DB_PATH) as c:

@@ -92,6 +92,11 @@ def run(job):
     except Exception as e:
         job.update(status='failed',message=str(e),updated_at=repo.now())
     finally:
+        try:
+            if job.get('status') not in ('queued','running'):
+                _prune_jobs()
+        except Exception:
+            pass
         if _stopping.is_set() and job['status'] not in ('succeeded','partial'):
             job.update(status='interrupted',message='Bridge 停止导致任务中断，可续办')
         repo.put('jobs',job['job_id'],job)
@@ -107,6 +112,29 @@ def create(body:dict):
 @router.get('/jobs')
 def listing():
     return {'ok':True,'data':[public(job) for job in repo.read('jobs').values()]}
+
+
+def _prune_jobs():
+    """保留策略：终态任务保留最近 100 条且不超过 7 天（2026-11-30 现场：导入任务列表无限增长）"""
+    import datetime
+    horizon=(datetime.datetime.now()-datetime.timedelta(days=7)).strftime('%Y-%m-%d %H:%M:%S')
+    terminal=[j for j in repo.read('jobs').values() if j.get('status') not in ('queued','running')]
+    terminal.sort(key=lambda j:j.get('created_at',''),reverse=True)
+    doomed=[j['job_id'] for i,j in enumerate(terminal) if i>=100 or j.get('created_at','')<horizon]
+    for job_id in doomed:
+        repo.remove('jobs',job_id)
+    return len(doomed)
+
+
+@router.delete('/jobs/{job_id}')
+def delete_job(job_id:str):
+    job=repo.read('jobs',job_id)
+    if not job:
+        raise HTTPException(404,'任务不存在')
+    if job.get('status') in ('queued','running'):
+        raise HTTPException(409,'任务进行中，不能删除')
+    repo.remove('jobs',job_id)
+    return {'ok':True,'data':{'removed':job_id}}
 
 
 @router.get('/jobs/{job_id}')
