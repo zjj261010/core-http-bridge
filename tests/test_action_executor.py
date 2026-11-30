@@ -13,6 +13,13 @@ class FakeRunner:
 
     def __call__(self, command, timeout=None):
         self.calls.append(command)
+        # ua-echo 中继把命令 base64 编码进 curl UA——解码后按原始命令匹配（语义等价）
+        import re as _re, base64 as _b64
+        if 'base64 -d' in command:
+            m = _re.search(r'echo ([A-Za-z0-9+/=]+) \| base64 -d', command)
+            if m:
+                command = _b64.b64decode(m.group(1)).decode()
+                self.calls.append('  [decoded] ' + command)
         for fragment, response in self.mapping.items():
             if fragment in command:
                 return response
@@ -98,7 +105,8 @@ def test_skip_if_root_hook():
     entry = {'command_template': 'run_exploit {target_ip}', 'success_judge': 'uid=0',
              'judge_hook': 'skip_if_root'}
     runner = FakeRunner({'run_exploit': (0, 'uid=0(root)')}, default=(0, 'uid=0(root)'))
-    r = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry, {}, runner)
+    ctx = {'target_channel': {'exploit_id': 'csle-shellshock', 'target_ip': '10.0.1.20'}}
+    r = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry, ctx, runner)
     assert r.actual == ae.SKIP and 'uid=0' in r.reason
 
 
@@ -106,11 +114,13 @@ def test_privesc_three_paths():
     entry = {'command_template': '', 'judge_hook': 'privesc',
              'enum_template': 'sudo -n -l'}
     # ① 已 root → SKIPPED
-    r = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry, {},
+    r = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry,
+                        {'target_channel': {'exploit_id': 'csle-shellshock', 'target_ip': 't'}},
                         FakeRunner({}, default=(0, 'uid=0(root)')))
     assert r.actual == ae.SKIP
     # ② 无向量（探针 rc=1）→ FAIL 带枚举摘要
-    r2 = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry, {},
+    r2 = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry,
+                         {'target_channel': {'exploit_id': 'csle-shellshock', 'target_ip': 't'}},
                          FakeRunner({'sudo -n -l': (1, 'no sudo rules')}))
     assert r2.actual == ae.FAIL and '未发现可用提权向量' in r2.reason
     # ③ sudo-0426 向量成功
@@ -118,7 +128,8 @@ def test_privesc_three_paths():
         'sudo -n -l': (0, 'User may run the following'),
         'sudo -u#-1': (0, 'uid=0(root) gid=0(root)'),
     })
-    r3 = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry, {}, runner3)
+    r3 = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry,
+                         {'target_channel': {'exploit_id': 'csle-shellshock', 'target_ip': 't'}}, runner3)
     assert r3.actual == ae.SUCCESS
 
 
@@ -128,7 +139,8 @@ def test_privesc_vector_fails_legally():
         'sudo -n -l': (0, 'User may run the following'),
         'sudo -u#-1': (1, 'user NOT in sudoers'),
     })
-    r = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry, {}, runner)
+    r = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry,
+                        {'target_channel': {'exploit_id': 'csle-shellshock', 'target_ip': 't'}}, runner)
     assert r.actual == ae.FAIL and '提权判据未满足' in r.reason
 
 
@@ -144,7 +156,8 @@ def test_deception_scan_empty_is_legal_fail():
 
 def test_degrade_probe_requires_drop():
     entry = {'command_template': 'kill_loop {target_ip}', 'judge_hook': 'degrade_probe'}
-    ctx = {'placeholders': {'probe_url': 'http://10.0.1.20'}}
+    ctx = {'placeholders': {'port': '80'},
+           'target_channel': {'exploit_id': 'csle-shellshock', 'target_ip': '10.0.1.20'}}
     responses = {'curl': (0, '200'), 'kill_loop': (0, 'killed')}  # after 仍 200 → FAIL
     r = ae.execute_step(FakeStep(5, 'DegradeServices'), entry, ctx, FakeRunner(responses))
     assert r.actual == ae.FAIL and '未显示服务可用性下降' in r.reason
@@ -195,3 +208,15 @@ def test_entry_for_resolver_shapes():
     assert merged.get('judge_hook') is None or isinstance(merged.get('judge_hook'), str)
     merged9, _ = va.entry_for(record, 'Sleep')
     assert merged9['command_template'] == 'sleep {duration}'
+
+
+def test_post_exploit_requires_target_channel():
+    """通道门禁：PE/DS/Impact 无目标执行通道 → FAIL 且不在攻击机上执行（宿主误杀防线）"""
+    entry = {'command_template': 'pkill -f apache2', 'judge_hook': None}
+    ran = []
+    runner = lambda cmd, timeout=None: (ran.append(cmd), (0, 'killed'))[1]
+    for action in ('PrivilegeEscalate', 'DegradeServices', 'Impact'):
+        ctx = {}
+        r = ae.execute_step(FakeStep(1, action), dict(entry, judge_hook=None), ctx, runner)
+        assert r.actual == ae.FAIL and '目标无可用执行通道' in r.reason, action
+        assert not ran, action + ' 不应在攻击机上执行'

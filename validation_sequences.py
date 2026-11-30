@@ -115,6 +115,15 @@ class Step(BaseModel):
 class Sequence(BaseModel):
     model_config = ConfigDict(extra='forbid')
     scenario_id: str = Field(pattern=r'^[1-9][0-9]{0,9}$')
+    from pydantic import field_validator
+
+    @field_validator('scenario_id', mode='before')
+    @classmethod
+    def _coerce_scenario(cls, value):
+        # docx 类型为 string，但数字平台可能直接发 JSON 数字——两者皆收（语义=CORE 会话号）
+        if isinstance(value, int) and not isinstance(value, bool):
+            return str(value)
+        return value
     sequence_id: str = Field(pattern=r'^[A-Za-z0-9_.-]{1,128}$')
     actions: list[Step] = Field(min_length=1, max_length=64)
 
@@ -236,14 +245,18 @@ def _accept(bridge, body):
             entry = record['items'].get(step.action_name)
             if entry is None:
                 raise Rejected(400, 1002, '未配置动作映射：' + step.action_name)
-            # 动作执行引擎（2026-11-30）：有 command_template 即可执行；
-            # 无（文档对照残留）仍拒 1002。ExploitRemoteService 预校验 exploit_id 可路由。
-            if not entry.get('command_template') and 'simulation_steps' in entry:
-                raise Rejected(400, 1002, '动作仅供文档对照，当前未接入执行：' + step.action_name)
             if step.action_name == 'ExploitRemoteService':
+                # 动态路由条目先校验（模板空是常态，不能进下方静态守卫）
                 exploit_id = (step.params.exploit_id or '').strip() if step.params else ''
                 if not validation_actions.route_exploit(record, exploit_id):
                     raise Rejected(400, 1002, f'exploit_id 未配置内部实现：{exploit_id or "(空)"}')
+                continue
+            # 动作执行引擎（2026-11-30）：有 command_template 即可执行；
+            # 仅 simulation_steps 的文档对照残留仍拒 1002；legacy 件保持原语义。
+            if (not entry.get('command_template') and 'simulation_steps' in entry
+                    and not entry.get('judge_hook')):
+                # 钩子驱动条目（如 PrivilegeEscalate）模板可空，执行体在引擎钩子里
+                raise Rejected(400, 1002, '动作仅供文档对照，当前未接入执行：' + step.action_name)
         return record
 
     with repo.connection() as connection:
@@ -429,7 +442,9 @@ def _engine_runner(bridge, task, context):
     source_id = context['source_id']
 
     def run_command(command, timeout=None):
-        return bridge.node_command(sid, source_id, command, wait=True, shell=False)
+        # shell=True：模板命令含引号/管道（如 SQLi payload、nc 管道），必须经节点 shell
+        # 保引号语义；CORE 直拆参会吃引号（2026-11-30 M3 实测定障）
+        return bridge.node_command(sid, source_id, command, wait=True, shell=True)
     return run_command
 
 
@@ -448,7 +463,8 @@ def _engine_resolver(catalog, steps_by_seq):
             if selector is None:
                 return None
             merged['command_template'] = selector['command_template']
-            merged['success_judge'] = selector.get('success_criteria') or merged.get('success_judge', '')
+            # 机器判据优先（success_judge），人读说明（success_criteria）不作判据
+            merged['success_judge'] = selector.get('success_judge') or merged.get('success_judge', '')
         return merged
     return entries
 
@@ -773,9 +789,9 @@ def _query_payload(sequence_id: str, scenario_id: str, *, with_results: bool):
             results.append(dict(seq=step['seq'], action_name=body['request']['action_name'],
                                 actual=state, exit_code=result.get('exit_code'), reason=body.get('reason'),
                                 started_at=_utc(body.get('started')), ended_at=_utc(body.get('ended')),
-                                duration_sec=body.get('duration', 0 if state == 'SKIPPED' else None),
+                                duration_sec=body.get('duration', result.get('duration_sec', 0 if state == 'SKIPPED' else None)),
                                 source_node_id=context.get('source_id'), target_node_id=context.get('target_id'),
-                                stdout_digest=f"HTTP {result['http_status']}" if 'http_status' in result else None))
+                                stdout_digest=result.get('stdout_digest') or (f"HTTP {result['http_status']}" if 'http_status' in result else None)))
             steps.append(body)
         alerts = list(_alerts(connection, context, steps))
         return {**_key(row), 'dictionary_version': (context.get('receipt') or {}).get('dictionary_version',
