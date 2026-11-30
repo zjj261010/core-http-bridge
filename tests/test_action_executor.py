@@ -1,0 +1,171 @@
+"""action_executor 纯函数单测（docs/动作执行引擎设计开发文档.md §八-1）"""
+import sys
+sys.path.insert(0, '/opt/core-http-bridge')
+import action_executor as ae
+
+
+class FakeRunner:
+    """命令执行桩：按命令片段返回受控 (rc, output)，记录全部调用。"""
+    def __init__(self, mapping, default=(0, '')):
+        self.mapping = mapping
+        self.default = default
+        self.calls = []
+
+    def __call__(self, command, timeout=None):
+        self.calls.append(command)
+        for fragment, response in self.mapping.items():
+            if fragment in command:
+                return response
+        return self.default
+
+
+class FakeStep:
+    def __init__(self, seq=1, action_name='DiscoverRemoteSystems',
+                 params=None, source_ip='10.0.3.10', target_ip='10.0.1.20'):
+        self.seq = seq
+        self.action_name = action_name
+        self.params = params or {}
+        class _Node:
+            def __init__(self, ip, subnet='ent', hostname='h'):
+                self.ip, self.subnet, self.hostname = ip, subnet, hostname
+        self.source_node = _Node(source_ip, 'contractor', 'kali')
+        self.target_node = _Node(target_ip, 'ent', 'ent0')
+
+
+def test_render_placeholders():
+    out, missing = ae.render('nmap -sn {target_subnet}/24 && curl http://{target_ip}:{port}',
+                             {'target_subnet': '10.0.1.0', 'target_ip': '10.0.1.20'})
+    assert out == 'nmap -sn 10.0.1.0/24 && curl http://10.0.1.20:', out
+    assert missing == ['port']                       # 未提供占位符留痕
+
+
+def test_render_missing_is_blank_not_error():
+    out, missing = ae.render('deploy {not_given}', {})
+    assert out == 'deploy ' and missing == ['not_given']
+
+
+def test_digest_truncates():
+    text = '\n'.join(f'line{i}' for i in range(2000))
+    d = ae.digest(text, limit=2048)
+    assert len(d) <= 2048 + 40 and '截断' in d
+
+
+def test_judge_forms():
+    assert ae.judge('hosts up: 3', 'hosts up')
+    assert ae.judge('open 22/tcp', 're:open \\d+/tcp')
+    assert ae.judge('uid=0(root)', 'uid=0|(root)')
+    assert not ae.judge('nothing here', 'uid=0')
+    assert ae.judge('anything', '')                  # 空判据=恒真（Sleep 等）
+
+
+def test_scan_artifacts_and_uid():
+    out = 'echo ok\n__DRILL_ARTIFACT__:/tmp/pwn.sh\ndone\nuid=0(root) gid=0'
+    assert ae.scan_artifacts(out) == ['/tmp/pwn.sh']
+    assert ae.extract_uid(out) == 'uid=0(root)'
+    assert ae.root_reached(out)
+
+
+def test_root_reached_false():
+    assert not ae.root_reached('uid=1000(www-data)')
+    assert not ae.root_reached('')
+
+
+def test_execute_plain_success_and_fail():
+    entry = {'command_template': 'nmap -sn {target_subnet}/24',
+             'success_judge': 'hosts up'}
+    entry['success_judge'] = 're:[1-9][0-9]* hosts? up'
+    runner = FakeRunner({'nmap': (0, 'Nmap done: 5 hosts up')})
+    ctx = {}
+    r = ae.execute_step(FakeStep(1, 'DiscoverRemoteSystems'), entry, ctx, runner)
+    assert r.actual == ae.SUCCESS and 'hosts up' in r.stdout_digest
+    assert r.exit_code == 0 and r.duration_sec >= 0
+
+    runner2 = FakeRunner({'nmap': (0, '0 hosts up')})
+    r2 = ae.execute_step(FakeStep(1, 'DiscoverRemoteSystems'), entry, ctx, runner2)
+    assert r2.actual == ae.FAIL and r2.reason == '成功判据未满足'
+    # 失败也是数据：exit_code/digest 照常捕获
+    assert '0 hosts up' in r2.stdout_digest
+
+
+def test_execute_placeholder_substitution_reaches_runner():
+    entry = {'command_template': 'nmap -sV {target_ip}', 'success_judge': 'open'}
+    runner = FakeRunner({}, default=(0, '22/tcp open'))
+    ae.execute_step(FakeStep(2, 'ServiceDiscovery', params={'mode': 'aggressive'}), entry, {}, runner)
+    assert runner.calls[-1] == 'nmap -sV 10.0.1.20'
+
+
+def test_skip_if_root_hook():
+    entry = {'command_template': 'run_exploit {target_ip}', 'success_judge': 'uid=0',
+             'judge_hook': 'skip_if_root'}
+    runner = FakeRunner({'run_exploit': (0, 'uid=0(root)')}, default=(0, 'uid=0(root)'))
+    r = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry, {}, runner)
+    assert r.actual == ae.SKIP and 'uid=0' in r.reason
+
+
+def test_privesc_three_paths():
+    entry = {'command_template': '', 'judge_hook': 'privesc',
+             'enum_template': 'sudo -n -l'}
+    # ① 已 root → SKIPPED
+    r = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry, {},
+                        FakeRunner({}, default=(0, 'uid=0(root)')))
+    assert r.actual == ae.SKIP
+    # ② 无向量（探针 rc=1）→ FAIL 带枚举摘要
+    r2 = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry, {},
+                         FakeRunner({'sudo -n -l': (1, 'no sudo rules')}))
+    assert r2.actual == ae.FAIL and '未发现可用提权向量' in r2.reason
+    # ③ sudo-0426 向量成功
+    runner3 = FakeRunner({
+        'sudo -n -l': (0, 'User may run the following'),
+        'sudo -u#-1': (0, 'uid=0(root) gid=0(root)'),
+    })
+    r3 = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry, {}, runner3)
+    assert r3.actual == ae.SUCCESS
+
+
+def test_privesc_vector_fails_legally():
+    entry = {'judge_hook': 'privesc', 'enum_template': 'sudo -n -l'}
+    runner = FakeRunner({
+        'sudo -n -l': (0, 'User may run the following'),
+        'sudo -u#-1': (1, 'user NOT in sudoers'),
+    })
+    r = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry, {}, runner)
+    assert r.actual == ae.FAIL and '提权判据未满足' in r.reason
+
+
+def test_deception_scan_empty_is_legal_fail():
+    entry = {'command_template': 'nmap -sV {target_ip}', 'judge_hook': 'deception_scan'}
+    r = ae.execute_step(FakeStep(3, 'DiscoverDeception'), entry, {},
+                        FakeRunner({'nmap': (0, '')}))
+    assert r.actual == ae.FAIL and '欺骗维度为空' in r.reason
+    r2 = ae.execute_step(FakeStep(3, 'DiscoverDeception'), entry, {},
+                         FakeRunner({'nmap': (0, '80/tcp open  banner=vsftpd 2.3.4 指纹=http')}))
+    assert r2.actual == ae.SUCCESS
+
+
+def test_degrade_probe_requires_drop():
+    entry = {'command_template': 'kill_loop {target_ip}', 'judge_hook': 'degrade_probe'}
+    ctx = {'placeholders': {'probe_url': 'http://10.0.1.20'}}
+    responses = {'curl': (0, '200'), 'kill_loop': (0, 'killed')}  # after 仍 200 → FAIL
+    r = ae.execute_step(FakeStep(5, 'DegradeServices'), entry, ctx, FakeRunner(responses))
+    assert r.actual == ae.FAIL and '未显示服务可用性下降' in r.reason
+
+
+def test_sequence_halts_and_skips_rest():
+    steps = [FakeStep(1, 'Sleep', {}), FakeStep(2, 'DiscoverRemoteSystems'), FakeStep(3, 'Withdraw')]
+    entries = {
+        'Sleep': {'command_template': 'sleep 0', 'success_judge': ''},
+        'DiscoverRemoteSystems': {'command_template': 'nmap -sn x/24', 'success_judge': 're:[1-9][0-9]* hosts? up'},
+        'Withdraw': {'command_template': 'cleanup', 'success_judge': ''},
+    }
+    runner = FakeRunner({'sleep': (0, ''), 'nmap': (1, 'no response'), 'cleanup': (0, 'cleaned')})
+    ctx = {}
+    results = ae.execute_sequence(steps, lambda s: entries[s.action_name], ctx, runner)
+    assert [r.actual for r in results] == [ae.SUCCESS, ae.FAIL, ae.SKIP]
+    assert results[2].reason == '前序失败被跳过（seq=2）'
+    assert 'cleanup' not in ''.join(runner.calls)        # 终止后不再执行后续步
+
+
+def test_unmapped_action_fails_legally():
+    steps = [FakeStep(1, 'UnknownAction')]
+    results = ae.execute_sequence(steps, lambda s: None, {}, FakeRunner({}))
+    assert results[0].actual == ae.FAIL and '动作未配置映射' in results[0].reason
