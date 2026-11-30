@@ -45,8 +45,14 @@
         const next = button('下一页', () => show(offset + 25));
         previous.disabled = !offset;
         next.disabled = !history.has_more;
+        const prune = button('清空已结束历史', async () => {
+          if (!confirm('清理全部已结束（终态）的历史部署记录？活跃部署与已保存拓扑不受影响。')) return;
+          try { const r = await api('/deployments/prune', 'POST', {});
+            P.notice('已清理 ' + (r.removed || []).length + ' 条历史'); show(offset); refresh(); }
+          catch (error) { P.notice(error.message, true); }
+        });
         body.replaceChildren(runTable(history.items), el('div', {class:'actions'},
-          previous, el('span', {}, '第 ' + (offset / 25 + 1) + ' 页'), next));
+          prune, previous, el('span', {}, '第 ' + (offset / 25 + 1) + ' 页'), next));
       } catch (error) {
         body.replaceChildren(el('p', {class:'notice error'}, error.message), button('重试', () => show(page)));
       } finally {loading = false;}
@@ -184,7 +190,13 @@
         const actions = el('div', {class:'actions'});
         if (item.record) actions.append(button('打开配置', () => open(item.record), true));
         if (item.session) actions.append(button('查看' + (item.session.state === 4 ? '运行' : '会话'), () => openSession(item.session, item.run), !item.record));
-        if (item.kind === 'history') actions.append(button('查看历史配置', () => openHistory(item.run), true));
+        if (item.kind === 'history') actions.append(
+          button('查看历史配置', () => openHistory(item.run), true),
+          button('删除历史', async () => {
+            if (!confirm('删除该条历史记录？活跃部署会被拒绝，不影响已保存的拓扑。')) return;
+            try { await api('/deployments/' + encodeURIComponent(item.run.deployment_id), 'DELETE'); await refresh(); }
+            catch (error) { P.notice(error.message, true); }
+          }));
         if (item.kind === 'session') card.append(el('p', {class:'muted'}, '当前会话尚未归入保存的拓扑。打开后可另存配置。'));
         card.append(actions); return card;
       }));
@@ -802,7 +814,12 @@
     return table(['拓扑','运行时间','状态','操作'], runs.map(summary => {
       const run = data.deployments.find(item => item.deployment_id === summary.deployment_id && item.live) || summary;
       const session = run.live && data.sessions.find(s => s.id === run.core_sid && s.drill_id === run.drill_id);
-      const actions = el('div', {class:'actions'}, button('查看本次配置', () => openHistory(run)));
+      const actions = el('div', {class:'actions'}, button('查看本次配置', () => openHistory(run)),
+        button('删除历史', async () => {
+          if (!confirm('删除该条历史记录？活跃部署会被拒绝。')) return;
+          try { await api('/deployments/' + encodeURIComponent(run.deployment_id), 'DELETE'); show && show(0); refresh(); }
+          catch (error) { P.notice(error.message, true); }
+        }));
       if (session) actions.append(button('查看会话', () => openSession(session, run)));
       if (run.has_network_activity)
         actions.append(button('网络任务与告警', () => NetworkActivity.show(run.deployment_id)));

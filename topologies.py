@@ -54,7 +54,8 @@ def workspace(summary: bool = False):
         error='无法读取 CORE 实时状态；已保存的拓扑和历史记录仍可查看。'
     if summary:
         live_drills = [session['drill_id'] for session in sessions if session.get('drill_id')]
-        history = repo.deployment_rows(limit=-1, drill_ids=live_drills, include_bindings=True)
+        # 活跃 drill 历史同样设窗口（2026-11-30 现场：拓扑列表历史记录无限增长）
+        history = repo.deployment_rows(limit=50, drill_ids=live_drills, include_bindings=True)
         history.extend(repo.deployment_rows(limit=24, archived=True))
         history = list({run['deployment_id']:run for run in history}.values())
         history.sort(key=lambda run: (run.get('created_at') or '', run['deployment_id']))
