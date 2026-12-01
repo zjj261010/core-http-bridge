@@ -578,10 +578,12 @@ import os
 
 @app.middleware("http")
 async def _no_cache_html(request, call_next):
-    """HTML 页面禁止缓存，避免前端更新后浏览器仍用旧页面（fetch 接口对不上）"""
+    """静态资源禁止启发式缓存：HTML 之外，JS/CSS 同样须每次协商——浏览器默认按
+    last-modified 启发式缓存，改了 JS 可能数小时不生效（2026-12-01 前端审查抓出）。
+    no-cache=每次带 ETag 协商，命中仍 304，不增流量只保鲜。"""
     response = await call_next(request)
     p = request.url.path
-    if p == "/" or (p.startswith("/static/") and p.endswith(".html")):
+    if p == "/" or (p.startswith("/static/") and p.endswith((".html", ".js", ".css"))):
         response.headers["Cache-Control"] = "no-cache"
     return response
 

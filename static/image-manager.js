@@ -81,7 +81,7 @@
         el('div',{class:'actions'},
           ['failed','partial','interrupted'].includes(job.status)?button('续办',()=>resumeImport(job)):
             button('查看结果',()=>P.modal('任务结果',P.fields(job.result||{}),[button('刷新',loadJobs)])),
-          ['succeeded','failed','partial','interrupted'].includes(job.status)?button('删除任务',async()=>{await api('/jobs/'+job.job_id,'DELETE');await loadJobs();}):null,
+          ['succeeded','failed','partial','interrupted'].includes(job.status)?button('删除任务',async()=>{if(!confirm('删除该导入任务记录？不影响已导入的镜像。'))return;await api('/jobs/'+job.job_id,'DELETE');await loadJobs();}):null,
           refs.length === 1 ? button('打开镜像详情',()=>openImage(refs[0])) : null)
       ];
     }));
