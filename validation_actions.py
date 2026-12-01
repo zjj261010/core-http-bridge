@@ -53,7 +53,7 @@ CYBORG_ENTRIES = {
     },
     'ServiceDiscovery': {
         # params.mode=aggressive/stealth 两档；激进 1 步易告警，隐蔽 3 步低速率
-        'command_template': "bash -c 'if [ \"{mode}\" = stealth ]; then nmap -sS -sV --version-intensity 2 -T2 -n {target_ip}; else nmap -sV --version-intensity 5 -T4 -n {target_ip}; fi'",
+        'command_template': "bash -c 'if [ \"{mode}\" = stealth ]; then nmap -sS -sV -T2 -n --top-ports 100 {target_ip}; else nmap -sV --version-intensity 5 -T4 -n {target_ip}; fi'",
         'success_judge': 're:[0-9]{1,5}/tcp +open',
         'expected_output': '开放端口与服务版本清单',
         'attck': 'TA0043', 'alert_sids': ['ET 1:2016159 NMAP Scripting UA（激进档预期）'],

@@ -19,6 +19,12 @@ import time
 from dataclasses import dataclass, field
 
 STEP_TIMEOUT = 300          # docx 口径：单步 300 秒
+SSH_TIMEOUT = 60            # ssh 通路调用限时（probe/enum/apply；探活 curl 自带 -m 5）
+# 失败不终止序列的动作（侦察/提权：失败是有效观测，后续动作不依赖其成功）
+NON_HALTING_ACTIONS = frozenset({'DiscoverRemoteSystems', 'ServiceDiscovery', 'DiscoverDeception',
+                                 'PrivilegeEscalate', 'DegradeServices', 'Impact', 'Withdraw', 'Sleep'})
+# ↑ 仅 ExploitRemoteService 失败终止序列：它是后续所有动作的前置条件。侦察/提权/影响/
+#   清理的失败是独立观测事实，不相互阻断（2026-12-01 多角度演练定稿）。
 DIGEST_LIMIT = 2048         # docx 口径：stdout_digest 截断至 2KB
 SKIP = 'SKIPPED'
 SUCCESS = 'SUCCESS'
@@ -65,6 +71,8 @@ class StepResult:
     stdout_digest: str
     artifacts: list = field(default_factory=list)
     reason: str = ''                 # SKIPPED/FAIL 的说明（进 stdout_digest 前缀）
+    wall_start: float = 0.0          # epoch 起止（Q3 告警按步时间窗归属）
+    wall_end: float = 0.0
 
 
 def render(template: str, values: dict) -> str:
@@ -155,6 +163,23 @@ def root_reached(output: str) -> bool:
         re.search(r'uid=0\b|\(root\)', output))
 
 
+def _timed(run_command, command, timeout):
+    """单步限时（§六-1）：CORE node_command(wait=True) 同步阻塞无超时参数，
+    用线程池隔离——超时返回 (124, 标记) 且不再等待该线程（daemon 线程随进程回收）。"""
+    if not timeout:
+        return run_command(command)
+    import concurrent.futures
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        future = pool.submit(run_command, command)
+        try:
+            return future.result(timeout=timeout)
+        except concurrent.futures.TimeoutError:
+            return 124, f'[step timeout after {timeout}s — 命令仍在节点运行，结果不再等待]'
+    finally:
+        pool.shutdown(wait=False)
+
+
 def execute_step(step, entry: dict, context: dict, run_command, *,
                  clock=time.monotonic, sleep=time.sleep) -> StepResult:
     """单步执行（§六-1）。entry=固定字段字典条目；run_command(cmd)->(rc, output)。
@@ -170,6 +195,7 @@ def execute_step(step, entry: dict, context: dict, run_command, *,
     values = _placeholders(step, context)
     artifacts: list = list(context.get('artifacts') or [])
     started = clock()
+    wall_started = time.time()
 
     def finish(actual, rc, output, reason=''):
         nonlocal artifacts
@@ -177,7 +203,8 @@ def execute_step(step, entry: dict, context: dict, run_command, *,
         context['artifacts'] = artifacts
         prefix = f'reason: {reason}\n' if reason else ''
         return StepResult(seq, name, actual, rc, round(clock() - started, 3),
-                          digest(prefix + output), artifacts, reason)
+                          digest(prefix + output), artifacts, reason,
+                          wall_started, time.time())
 
     hook = entry.get('judge_hook')
 
@@ -203,11 +230,11 @@ def execute_step(step, entry: dict, context: dict, run_command, *,
 
     # ── 特殊判据钩子 ──
     if hook == 'skip_if_root':
-        rc, out = run_command('id')
+        rc, out = _timed(run_command, 'id', STEP_TIMEOUT)
         if root_reached(out):
             return finish(SKIP, 0, out, 'session already uid=0')
         command, missing = render(entry['command_template'], values)
-        rc, out = run_command(command)
+        rc, out = _timed(run_command, command, STEP_TIMEOUT)
         actual = SUCCESS if judge(out, entry.get('success_judge', 'uid=0|(root)')) else FAIL
         return finish(actual, rc, out, '' if actual == SUCCESS else '提权判据未满足')
 
@@ -215,20 +242,20 @@ def execute_step(step, entry: dict, context: dict, run_command, *,
         # Tier0 判先须查「目标侧」uid（攻击机 kali 本身是 root，查它会误判 SKIP）：
         # 经 ssh 凭据通路在目标执行 id；无凭据通路时无法判定 → 不 SKIP，继续枚举。
         probe_id, _ = render(PRIVESC_ID_PROBE, values)
-        rc, out = orig_run(probe_id)
+        rc, out = _timed(orig_run, probe_id, SSH_TIMEOUT)
         if rc == 0 and root_reached(out):
             return finish(SKIP, 0, out, '目标会话已是 uid=0（无需提权）')
         # Tier1 枚举同样在目标侧执行（ssh 凭据通路）；攻击机本地枚举无意义
         enum_tpl = entry.get('enum_template', 'sudo -l 2>&1; find / -perm -4000 -type f 2>/dev/null | head -20')
         enum_cmd, _ = render(PRIVESC_SSH_WRAP.replace('{cmd}', enum_tpl.replace("'", "'\\''")), values)
-        erc, eout = orig_run(enum_cmd)
+        erc, eout = _timed(orig_run, enum_cmd, SSH_TIMEOUT)
         chosen = (values.get('method') or '').strip() or None
         if not chosen:
             # 自动匹配：注册表中第一个探测通过的向量（一期注册表仅 sudo-0426）。
             # 探测经 ssh 凭据通路在攻击机发起（orig_run），不经中继。
             for vname, vector in PRIVESC_VECTORS.items():
                 probe_cmd, _ = render(vector['probe'], values)
-                vrc, vout = orig_run(probe_cmd)
+                vrc, vout = _timed(orig_run, probe_cmd, SSH_TIMEOUT)
                 if vrc == 0:
                     chosen = vname
                     break
@@ -236,7 +263,7 @@ def execute_step(step, entry: dict, context: dict, run_command, *,
             return finish(FAIL, erc, eout,
                           f'未发现可用提权向量（枚举摘要见上；指定 method={chosen or "无"}）')
         apply_cmd, _ = render(PRIVESC_VECTORS[chosen]['apply'], values)
-        arc, aout = orig_run(apply_cmd)
+        arc, aout = _timed(orig_run, apply_cmd, SSH_TIMEOUT)
         if root_reached(aout):
             return finish(SUCCESS, arc, aout, '')
         return finish(FAIL, arc, eout + '\n-- 向量输出 --\n' + aout,
@@ -277,7 +304,10 @@ def execute_step(step, entry: dict, context: dict, run_command, *,
 
     # ── 常规路径：模板 → 执行 → grep 判据 ──
     command, missing = render(entry['command_template'], values)
-    rc, out = run_command(command, timeout=STEP_TIMEOUT)
+    rc, out = _timed(run_command, command, STEP_TIMEOUT)
+    if rc == 124:
+        # 超时=FAIL（§六-1），不进判据（Sleep 空判据恒真会把超时误判 SUCCESS——演练抓出）
+        return finish(FAIL, 124, out, f'单步超时（{STEP_TIMEOUT}s）')
     actual = SUCCESS if judge(out, entry.get('success_judge', '')) else FAIL
     if actual == SUCCESS and name == 'ExploitRemoteService':
         exploit_id = (values.get('exploit_id') or '').strip()
@@ -312,7 +342,9 @@ def execute_sequence(steps, entries, context, run_command, *, clock=time.monoton
             continue
         result = execute_step(step, entry, context, run_command, clock=clock)
         results.append(result)
-        if result.actual == FAIL:
-            # 仅 FAIL 终止序列（SKIPPED 是合法的非失败产出，不级联——2026-11-30 口径）
+        if result.actual == FAIL and result.action_name not in NON_HALTING_ACTIONS:
+            # 仅 FAIL 终止序列（SKIPPED 是合法的非失败产出，不级联——2026-11-30 口径）。
+            # 2026-12-01 演练修正：侦察类与提权失败「不阻断」——提权失败不等于无法影响服务
+            # （服务常以低权用户运行，Impact/降质不依赖 root）；核心利用失败才终止后续。
             halted = result.seq
     return results

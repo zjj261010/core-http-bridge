@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 NATIVE_TYPES = {'default', 'host', 'router', 'pc'}
 LOCAL_NODE_TYPES = NATIVE_TYPES | {'docker'}
 ACTIVE = {'pending', 'waiting', 'starting', 'running'}
-Key = Annotated[str, Field(pattern=r'^[a-zA-Z0-9_-]{1,48}$')]
+Key = Annotated[str, Field(pattern=r'^[a-zA-Z0-9_.-]{1,64}$')]   # 允许点号：规则集文件名（xxx.rules）可直接引用
 ItemName = Annotated[str, Field(min_length=1, max_length=80)]
 VERIFY_RULE = (
     'alert tcp any any -> any any (msg:"Bridge IDS verification"; '
@@ -124,7 +124,9 @@ def _read_rule_data(stream, destination=None):
 
 
 def _snapshot_ruleset(name, destination):
-    entry = rulesets().get(name)
+    entries = rulesets()
+    # 引用键二选一：id（imp-*/emerging-open）或 name（含点号的文件名 drill-csle.rules）
+    entry = entries.get(name) or next((e for e in entries.values() if e.get('name') == name), None)
     if entry is None:
         raise ValueError('Snort 规则集不存在：' + name)
     path = entry['path']

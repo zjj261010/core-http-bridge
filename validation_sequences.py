@@ -134,7 +134,8 @@ def initialize():
 
 
 def _json(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    # context 可能夹带 pydantic/IPv4Address 等非原生类型——default=str 兜底，杜绝序列化炸任务
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), default=str)
 
 
 def _utc(stamp):
@@ -198,32 +199,57 @@ def _match_address(interfaces, reference):
 
 
 def _bind(bridge, sid, actions):
+    """绑定执行节点与目标。多靶标（2026-12-01 演练定稿）：九动作序列按每步 target_node.ip
+    在拓扑节点接口中解析目标节点（docx §2.2 语义：target_node=本步动作的目标），
+    支持一条序列横向多靶标；legacy web-health 序列仍要求唯一标记的 HTTP 验证目标。"""
     session, identity, deployment = _live(bridge, sid)
     nodes = (deployment.get('execution_definition') or {}).get('nodes', [])
     sources = [node for node in nodes if node.get('validation_source')]
-    targets = [node for node in nodes if node.get('validation_http_port')]
-    if len(sources) != 1 or len(targets) != 1 or sources[0]['id'] == targets[0]['id']:
-        raise Rejected(409, 1003, '请在启动前标记执行节点和 HTTP 验证目标')
-    source, target = sources[0], targets[0]
+    if len(sources) != 1:
+        raise Rejected(409, 1003, '请在启动前标记唯一的执行节点（validation_source）')
+    source = sources[0]
     source_interfaces = _live_node(bridge, session, source['id'])
-    target_interfaces = _live_node(bridge, session, target['id'])
+    multi = any(step.action_name in validation_actions.CYBORG_NAMES for step in actions) and not any(
+        step.action_name == 'HttpServiceCheck' for step in actions)
+    attached = [iface for link in deployment['execution_definition'].get('links', [])
+                for iface in (link.get('iface1'), link.get('iface2')) if iface]
     for step in actions:
         source_ref = step.source_node
         if source_ref:
             _match_address(source_interfaces, source_ref)
-        _match_address(target_interfaces, step.target_node)
         try:
             network._target_address(str(step.target_node.ip))
         except ValueError as error:
             raise Rejected(409, 1003, '验证目标须使用拓扑内的私有 IPv4 地址') from error
-        # A duplicate interface address would make the HTTP request ambiguous.
-        attached = (iface for link in deployment['execution_definition'].get('links', [])
-                    for iface in (link.get('iface1'), link.get('iface2')) if iface)
         if sum(iface.get('ip4') == str(step.target_node.ip) for iface in attached) != 1:
             raise Rejected(409, 1003, '验证目标地址须在部署中唯一')
     context = {name: deployment.get(name) for name in ('deployment_id', 'drill_id', 'validation_epoch')}
-    context.update(identity=identity, source_id=source['id'], target_id=target['id'],
-                   port=target['validation_http_port'])
+    context.update(identity=identity, source_id=source['id'])
+    if multi:
+        # 逐步解析目标节点：ip → 所属链路接口 → 对端节点 id
+        # ip → 对端节点 id（链路两端 node1_id/node2_id，非 iface 内的 node_id 字段）
+        by_ip = {}
+        for link in deployment['execution_definition'].get('links', []):
+            for iface_key, node_key in (('iface1', 'node1_id'), ('iface2', 'node2_id')):
+                iface = link.get(iface_key)
+                if iface and iface.get('ip4') and link.get(node_key) is not None:
+                    by_ip.setdefault(iface['ip4'], link[node_key])
+        targets = {}
+        for step in actions:
+            node_id = by_ip.get(str(step.target_node.ip))
+            if node_id is None:
+                raise Rejected(409, 1003, f'目标 {step.target_node.ip} 不在拓扑链路上')
+            targets[str(step.seq)] = int(node_id)   # 键值均原生类型：context 须可 JSON 序列化
+        context.update(target_id=next(iter(targets.values())), target_ids=targets, port=None)
+        return context
+    targets = [node for node in nodes if node.get('validation_http_port')]
+    if len(targets) != 1 or sources[0]['id'] == targets[0]['id']:
+        raise Rejected(409, 1003, '请在启动前标记执行节点和 HTTP 验证目标')
+    target = targets[0]
+    target_interfaces = _live_node(bridge, session, target['id'])
+    for step in actions:
+        _match_address(target_interfaces, step.target_node)
+    context.update(target_id=target['id'], port=target['validation_http_port'])
     return context
 
 
@@ -526,9 +552,14 @@ def _run_engine(bridge, task, context, steps, requests):
     引擎对结果中立：SUCCESS/FAIL/SKIPPED 皆为有效产出（2026-11-30 定稿口径）。"""
     import action_executor
     task_id = task['task_id']
+    # 观测上下文初始化（与 legacy _run 对齐；M2 分流时遗漏导致 Q3 恒空——2026-12-01 演练抓出）
+    context.update(observation_start=time.time(), cursor=platform_db.event_cursor(context['drill_id']),
+                   run_id=None, probes={})
     failure = None
     try:
         _, deployment = _same_runtime(bridge, task, context)
+        context['run_id'] = (deployment.get('network_activity_start') or {}).get('run_id')
+        context['probes'] = _probes(context['run_id'])
     except (Rejected, grpc.RpcError, OSError):
         failure = 'session_unavailable'
     if failure:
@@ -547,7 +578,7 @@ def _run_engine(bridge, task, context, steps, requests):
     results = action_executor.execute_sequence(models_step, resolver, context, runner)
     for row, result in zip(steps, results):
         body = json.loads(row['body'])
-        body.update(started=baseline, ended=time.monotonic(),
+        body.update(started=result.wall_start, ended=result.wall_end, engine=True,
                     result={'actual': result.actual, 'exit_code': result.exit_code,
                             'duration_sec': result.duration_sec,
                             'stdout_digest': result.stdout_digest},
@@ -618,14 +649,26 @@ def _alerts(connection, context, steps):
         matches = []
         for body in steps:
             result = body.get('result', {})
+            # 引擎步骤（九动作）：按时间窗 + 目标 IP 匹配（源端口由 nmap/curl 随机分配，
+            # 不作匹配键；端口按动作语义——扫描类看任意端口，利用类看目标服务端口）。
+            # legacy web-health 步骤保留原精确五元组匹配。
+            if body.get('engine'):   # 引擎步骤标记在 body 顶层（_run_engine 落库）
+                target_ip = body['request']['target_node']['ip']
+                src_ip = (body['request'].get('source_node') or {}).get('ip')
+                if (body.get('started', float('inf')) <= stamp <= body.get('ended', 0)
+                        and target_ip in (src[0], dst[0]) and (src_ip is None or src_ip in (src[0], dst[0]))):
+                    matches.append(body['request']['seq'])
+                continue
             source = result.get('source_ip'), result.get('source_port')
             target = body['request']['target_node']['ip'], context['port']
             if (source[0] and source[1] and detail.get('proto') == 'TCP' and
                     body.get('started', float('inf')) <= stamp <= body.get('ended', 0) and
                     ((src, dst) == (source, target) or (src, dst) == (target, source))):
                 matches.append(body['request']['seq'])
+        # 归属到首个匹配步（步骤窗口首尾相接时同一告警可匹配两步——取最早的，
+        # 扫描类告警归扫描步、利用类告警按时间自然落到利用步；多匹配不再判 None）
         yield dict(event_id=f"{context['run_id']}:{row['id']}", probe_id=detail.get('probe_id'),
-                   seq=matches[0] if len(matches) == 1 else None, ts=_utc(stamp),
+                   seq=matches[0] if matches else None, ts=_utc(stamp),
                    sid=':'.join(detail['rule'].split(':')[:2]), priority=detail.get('priority'),
                    src_ip=src[0], src_port=src[1], dst_ip=dst[0], dst_port=dst[1],
                    proto=detail.get('proto'), msg=detail.get('msg'))
@@ -790,7 +833,8 @@ def _query_payload(sequence_id: str, scenario_id: str, *, with_results: bool):
                                 actual=state, exit_code=result.get('exit_code'), reason=body.get('reason'),
                                 started_at=_utc(body.get('started')), ended_at=_utc(body.get('ended')),
                                 duration_sec=body.get('duration', result.get('duration_sec', 0 if state == 'SKIPPED' else None)),
-                                source_node_id=context.get('source_id'), target_node_id=context.get('target_id'),
+                                source_node_id=context.get('source_id'),
+                                target_node_id=(context.get('target_ids') or {}).get(str(step['seq']), context.get('target_id')),
                                 stdout_digest=result.get('stdout_digest') or (f"HTTP {result['http_status']}" if 'http_status' in result else None)))
             steps.append(body)
         alerts = list(_alerts(connection, context, steps))

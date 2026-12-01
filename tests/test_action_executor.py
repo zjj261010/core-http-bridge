@@ -165,19 +165,35 @@ def test_degrade_probe_requires_drop():
     assert r.actual == ae.FAIL and '未显示服务可用性下降' in r.reason
 
 
-def test_sequence_halts_and_skips_rest():
-    steps = [FakeStep(1, 'Sleep', {}), FakeStep(2, 'DiscoverRemoteSystems'), FakeStep(3, 'Withdraw')]
+def test_sequence_halts_on_core_exploit_failure():
+    """核心利用失败 → 终止，后续 SKIPPED 带 reason（docx：某步失败序列终止）"""
+    steps = [FakeStep(1, 'Sleep', {}), FakeStep(2, 'ExploitRemoteService'), FakeStep(3, 'Withdraw')]
     entries = {
         'Sleep': {'command_template': 'sleep 0', 'success_judge': ''},
-        'DiscoverRemoteSystems': {'command_template': 'nmap -sn x/24', 'success_judge': 're:[1-9][0-9]* hosts? up'},
+        'ExploitRemoteService': {'command_template': 'exploit', 'success_judge': 'FLAG{'},
         'Withdraw': {'command_template': 'cleanup', 'success_judge': ''},
     }
-    runner = FakeRunner({'sleep': (0, ''), 'nmap': (1, 'no response'), 'cleanup': (0, 'cleaned')})
-    ctx = {}
-    results = ae.execute_sequence(steps, lambda s: entries[s.action_name], ctx, runner)
+    runner = FakeRunner({'sleep': (0, ''), 'exploit': (1, 'no flag'), 'cleanup': (0, 'cleaned')})
+    results = ae.execute_sequence(steps, lambda s: entries[s.action_name], {}, runner)
     assert [r.actual for r in results] == [ae.SUCCESS, ae.FAIL, ae.SKIP]
     assert results[2].reason == '前序失败被跳过（seq=2）'
-    assert 'cleanup' not in ''.join(runner.calls)        # 终止后不再执行后续步
+    assert 'cleanup' not in ''.join(runner.calls)
+
+
+def test_recon_and_privesc_failure_do_not_halt():
+    """2026-12-01 演练修正：侦察类/提权失败不阻断——提权失败不等于无法影响服务"""
+    steps = [FakeStep(1, 'DiscoverRemoteSystems'), FakeStep(2, 'PrivilegeEscalate'), FakeStep(3, 'Impact')]
+    entries = {
+        'DiscoverRemoteSystems': {'command_template': 'nmap', 'success_judge': 're:[1-9] hosts'},
+        'PrivilegeEscalate': {'judge_hook': 'privesc'},
+        'Impact': {'command_template': 'kill', 'success_judge': ''},
+    }
+    runner = FakeRunner({'nmap': (0, '0 hosts up'), "'id'": (1, 'no ssh'), 'sudo -l': (1, 'none'),
+                         'kill': (0, 'killed')})
+    ctx = {'target_channel': {'exploit_id': 'csle-shellshock', 'target_ip': 't'}}
+    results = ae.execute_sequence(steps, lambda s: entries[s.action_name], ctx, runner)
+    assert [r.actual for r in results] == [ae.FAIL, ae.FAIL, ae.SUCCESS]
+    assert all(r.reason != '前序失败被跳过' for r in results)   # 无级联跳过
 
 
 def test_unmapped_action_fails_legally():
@@ -266,3 +282,11 @@ def test_registered_artifacts_flow_into_withdraw():
     ae.execute_step(S(1,'ExploitRemoteService',{}), {'command_template':'upload tool','success_judge':'ok'}, ctx, runner)
     ae.execute_step(S(2,'Withdraw',{'artifacts':[]}), {'command_template':'rm -f {artifacts}','success_judge':''}, ctx, runner)
     assert '/tmp/x.php' in calls[-1] and '/opt/tool' in calls[-1], calls[-1]
+
+
+def test_timeout_is_fail_not_success():
+    """§六-1：单步超时=FAIL rc=124，不进判据（Sleep 空判据恒真不得把超时判 SUCCESS）"""
+    entry = {'command_template': 'sleep 400', 'success_judge': ''}
+    runner = lambda cmd, timeout=None: (124, '[step timeout after 300s]')
+    r = ae.execute_step(FakeStep(1, 'Sleep', {'duration': '400'}), entry, {}, runner)
+    assert r.actual == ae.FAIL and r.exit_code == 124 and '超时' in r.reason
