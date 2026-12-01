@@ -76,7 +76,7 @@ CYBORG_ENTRIES = {
         'command_template': '',   # judge_hook=privesc 三层调度
         'success_judge': 'uid=0|(root)',
         'judge_hook': 'privesc',
-        'enum_template': 'sudo -n -l 2>&1; find / -perm -4000 -type f 2>/dev/null | head -20',
+        'enum_template': 'sudo -l 2>&1; find / -perm -4000 -type f 2>/dev/null | head -20',
         'expected_output': '提权尝试记录（uid 变化或失败原因）',
         'attck': 'TA0004', 'alert_sids': [],
     },
@@ -88,9 +88,11 @@ CYBORG_ENTRIES = {
         'attck': 'TA0040', 'alert_sids': [],
     },
     'Impact': {
-        # 经既有 RCE 通道；本平台无 OT 靶标，映射现有业务服务（apache/redis 等）
-        'command_template': "bash -c 'pkill -f \"{service}\" 2>/dev/null; rm -f /var/run/{service}.pid 2>/dev/null; true'",
-        'success_judge': '目标服务停止',
+        # 经既有 RCE 通道；本平台无 OT 靶标，映射现有业务服务（apache/redis 等）。
+        # impact_probe 钩子：中继 kill+清状态 → 原始通道探活确认不通（§五-8）
+        'command_template': "bash -c 'pkill -f \"{service}\" 2>/dev/null; rm -f /var/run/{service}.pid 2>/dev/null; rm -f /tmp/{service}.state 2>/dev/null; true'",
+        'judge_hook': 'impact_probe',
+        'success_judge': '',
         'expected_output': '服务进程终止确认',
         'attck': 'TA0040', 'alert_sids': [],
     },

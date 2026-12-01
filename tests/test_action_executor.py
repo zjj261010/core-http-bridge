@@ -114,33 +114,35 @@ def test_privesc_three_paths():
     entry = {'command_template': '', 'judge_hook': 'privesc',
              'enum_template': 'sudo -n -l'}
     # ① 已 root → SKIPPED
-    r = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry,
-                        {'target_channel': {'exploit_id': 'csle-shellshock', 'target_ip': 't'}},
-                        FakeRunner({}, default=(0, 'uid=0(root)')))
+    # Tier0 经 ssh 通路查目标 uid=0 → SKIPPED
+    r = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry, {},
+                        FakeRunner({'sshpass' : (0, 'uid=0(root)'), "'id'" : (0, 'uid=0(root)')}))
     assert r.actual == ae.SKIP
     # ② 无向量（探针 rc=1）→ FAIL 带枚举摘要
-    r2 = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry,
-                         {'target_channel': {'exploit_id': 'csle-shellshock', 'target_ip': 't'}},
-                         FakeRunner({'sudo -n -l': (1, 'no sudo rules')}))
+    # 目标 uid=1000 + 探针失败 → FAIL 带枚举摘要
+    r2 = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry, {},
+                         FakeRunner({"'id'" : (0, 'uid=1000(victim)'), 'sudo -l' : (1, 'no sudo rules'), 'sudo -n -l': (1, '')}))
     assert r2.actual == ae.FAIL and '未发现可用提权向量' in r2.reason
     # ③ sudo-0426 向量成功
     runner3 = FakeRunner({
+        "'id'" : (0, 'uid=1000(victim)'),
+        'sudo -l': (0, 'User may run the following'),
         'sudo -n -l': (0, 'User may run the following'),
         'sudo -u#-1': (0, 'uid=0(root) gid=0(root)'),
     })
-    r3 = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry,
-                         {'target_channel': {'exploit_id': 'csle-shellshock', 'target_ip': 't'}}, runner3)
+    r3 = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry, {}, runner3)
     assert r3.actual == ae.SUCCESS
 
 
 def test_privesc_vector_fails_legally():
     entry = {'judge_hook': 'privesc', 'enum_template': 'sudo -n -l'}
     runner = FakeRunner({
+        "'id'" : (0, 'uid=1000(victim)'),
+        'sudo -l': (0, 'User may run the following'),
         'sudo -n -l': (0, 'User may run the following'),
         'sudo -u#-1': (1, 'user NOT in sudoers'),
     })
-    r = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry,
-                        {'target_channel': {'exploit_id': 'csle-shellshock', 'target_ip': 't'}}, runner)
+    r = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry, {}, runner)
     assert r.actual == ae.FAIL and '提权判据未满足' in r.reason
 
 
@@ -211,12 +213,56 @@ def test_entry_for_resolver_shapes():
 
 
 def test_post_exploit_requires_target_channel():
-    """通道门禁：PE/DS/Impact 无目标执行通道 → FAIL 且不在攻击机上执行（宿主误杀防线）"""
+    """通道门禁：DS/Impact 无目标执行通道 → FAIL 且不在攻击机上执行（宿主误杀防线）。
+    PrivilegeEscalate 走 ssh 凭据通路（向量自带目标上下文），不在此名单（2026-12-01）。"""
     entry = {'command_template': 'pkill -f apache2', 'judge_hook': None}
     ran = []
     runner = lambda cmd, timeout=None: (ran.append(cmd), (0, 'killed'))[1]
-    for action in ('PrivilegeEscalate', 'DegradeServices', 'Impact'):
+    for action in ('DegradeServices', 'Impact'):
         ctx = {}
         r = ae.execute_step(FakeStep(1, action), dict(entry, judge_hook=None), ctx, runner)
         assert r.actual == ae.FAIL and '目标无可用执行通道' in r.reason, action
         assert not ran, action + ' 不应在攻击机上执行'
+
+
+def test_impact_probe_confirms_service_down():
+    """设计 §五-8：Impact 经中继 kill+清状态，原始通道探活确认不通 → SUCCESS"""
+    entry = {'command_template': 'pkill -f {service}', 'judge_hook': 'impact_probe'}
+    ctx = {'target_channel': {'exploit_id': 'csle-shellshock', 'target_ip': '10.0.0.20'},
+           'placeholders': {'port': '80'}}
+    # 探活由 200 → 000（curl 连接失败） → SUCCESS
+    seq = iter([(0, 'killed'), (7, '000')])
+    r = ae.execute_step(FakeStep(5, 'Impact'), entry, ctx, lambda c, timeout=None: next(seq))
+    assert r.actual == ae.SUCCESS, r
+    # 探活仍 200 → FAIL（服务未停）
+    seq2 = iter([(0, 'killed'), (0, '200')])
+    r2 = ae.execute_step(FakeStep(5, 'Impact'), entry, ctx, lambda c, timeout=None: next(seq2))
+    assert r2.actual == ae.FAIL and '服务未停止' in r2.reason
+
+
+def test_impact_literal_judge_regressed():
+    """回归防线：Impact 不得再用中文说明当判据（恒 FAIL 的设计偏离，2026-12-01 核查）"""
+    import validation_actions as va
+    e = va.catalog()['items']['Impact']
+    assert e.get('judge_hook') == 'impact_probe'
+    assert not re_search_cjk(e.get('success_judge', ''))
+
+
+def re_search_cjk(text):
+    import re
+    return re.search(r'[一-鿿]', text)
+
+
+def test_registered_artifacts_flow_into_withdraw():
+    """§六-4 工件登记链：前步登记的 __DRILL_ARTIFACT__ 路径必须流入 Withdraw 清理命令"""
+    calls=[]
+    def runner(cmd, timeout=None):
+        calls.append(cmd)
+        return (0, 'ok\n__DRILL_ARTIFACT__:/tmp/x.php\n__DRILL_ARTIFACT__:/opt/tool\n') if 'upload' in cmd else (0, '')
+    ctx={}
+    class N: ip='10.0.0.20'
+    class S:
+        def __init__(s, seq, name, params): s.seq, s.action_name, s.params = seq, name, params; s.target_node=N(); s.source_node=N()
+    ae.execute_step(S(1,'ExploitRemoteService',{}), {'command_template':'upload tool','success_judge':'ok'}, ctx, runner)
+    ae.execute_step(S(2,'Withdraw',{'artifacts':[]}), {'command_template':'rm -f {artifacts}','success_judge':''}, ctx, runner)
+    assert '/tmp/x.php' in calls[-1] and '/opt/tool' in calls[-1], calls[-1]
