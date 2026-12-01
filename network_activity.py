@@ -232,7 +232,8 @@ def validate(plan, definition, kinds):
         else:
             if kinds.get(item.node_id) not in LOCAL_NODE_TYPES or item.node_id not in item.link or not _link(definition, item.link):
                 raise ValueError(item.name + '：请选择 CORE 原生节点或 Docker 节点的链路接口')
-            if item.ruleset not in catalog:
+            # 与 _snapshot_ruleset 对齐：引用键二选一（id 或 name），拓扑保存时即可按文件名引用
+            if item.ruleset not in catalog and item.ruleset not in {e.get('name') for e in catalog.values()}:
                 raise ValueError(item.name + '：Snort 规则集不存在')
             capture = (item.node_id, frozenset(item.link))
             if capture in captures:
