@@ -333,7 +333,25 @@
   function nodeName(id) { return allNodes().find(n => n.id === id)?.name || '#' + id; }
   async function showActionMappings() {
     const route = '/validation/action-mappings';
-    const execution = item => item?.simulation_steps ? '仅供对照' : '预置 HTTP 服务验证';
+    // 执行方式判定（2026-12-01 更新）：九个 CybORG 动作已接入引擎真执行——
+    // 有 judge_hook=钩子调度；有 command_template=命令模板；ExploitCsle*=内部选择器
+    // （经 ExploitRemoteService 的 exploit_id 路由，不进接口词表）；无模板=legacy 预置验证。
+    const HOOKS = {privesc:'三层调度（判先→枚举→向量）', deception_scan:'诱饵探测（错配比对）',
+      degrade_probe:'降质+探活对比', impact_probe:'中断+探活确认'};
+    const execution = item => {
+      if (item.judge_hook) return HOOKS[item.judge_hook] || item.judge_hook;
+      if (item.action_name === 'ExploitRemoteService') return '按 exploit_id 路由内部选择器';
+      if (item.action_name.startsWith('ExploitCsle')) return '内部选择器（供 exploit_id 引用）';
+      if (item.command_template) return '命令模板';
+      return '预置 HTTP 服务验证';
+    };
+    const judge = item => {
+      if (item.judge_hook && !/^re:|[A-Za-z{]/.test(item.success_judge || '')) return item.success_judge || '钩子内置';
+      return item.success_judge ? el('code', {}, item.success_judge) : '—';
+    };
+    const columns = ['动作编码','显示名称','仿真步数','执行方式','成功判据','ATT&CK'];
+    const row = item => [el('code', {}, item.action_name), item.label, item.simulation_steps || '—',
+      execution(item), judge(item), item.attck || '—'];
     const content = el('div');
     const version = el('span', {class:'muted'});
     const feedback = message();
@@ -341,16 +359,23 @@
     async function showMappings() {
       const {items, dictionary_version} = await api(route);
       version.textContent = '字典版本 ' + dictionary_version + '（只读）';
-      content.replaceChildren(items.length ? table(['动作编码','显示名称','仿真步数','执行方式','说明'], items.map(item => [
-        item.action_name, item.label, item.simulation_steps || '—', execution(item), item.description || '—',
-      ])) : el('p', {class:'muted'}, '暂无动作映射。'));
+      // 词表固定原则：九个接口动作在前，内部选择器与 legacy 在后并分组标注
+      const core = items.filter(i => !i.action_name.startsWith('ExploitCsle') && i.action_name !== 'HttpServiceCheck');
+      const selectors = items.filter(i => i.action_name.startsWith('ExploitCsle'));
+      const legacy = items.filter(i => i.action_name === 'HttpServiceCheck');
+      content.replaceChildren(
+        el('h4', {}, '接口动作（CybORG 红方词表，IF-01 直接受理）'),
+        core.length ? table(columns, core.map(row)) : el('p', {class:'muted'}, '暂无。'),
+        el('h4', {style:'margin-top:14px'}, '内部选择器（ExploitRemoteService 按 params.exploit_id 引用，不进接口词表）'),
+        selectors.length ? table(columns, selectors.map(row)) : el('p', {class:'muted'}, '暂无。'),
+        legacy.length ? el('div', {}, el('h4', {style:'margin-top:14px'}, '预置动作'), table(columns, legacy.map(row))) : null);
     }
 
     // 编辑功能已关闭（字典只读）：IF-01 受理语义依赖稳定的字典版本, 线上不接受运行期增删。
     // 后端 POST/PUT/DELETE 均返回 403; 此处仅保留只读列表。
     await showMappings();
     P.modal('动作映射（只读）', el('div', {}, el('div', {class:'actions'}, button('刷新', showMappings), version),
-    el('p', {class:'muted'}, '动作字典为只读（条目来自 V1.0 参考字典与预置动作，不接受运行期增删）。IF-01 受理执行方式为预置 HTTP 服务验证的编码。'), feedback, content));
+    el('p', {class:'muted'}, '动作字典为只读。九个 CybORG 动作由执行引擎真执行（命令在源节点 Kali 容器内运行，判据为输出匹配）；成功判据中 re: 前缀为正则、| 分隔任一命中。'), feedback, content));
   }
 
   async function showValidation(deploymentId) {
