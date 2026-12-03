@@ -115,17 +115,28 @@
       const image = images.find(item => item.ref === work.image_tag);
       const matchesImage = item => image?.image_digest && item.image_digest ?
         item.image_digest === image.image_digest : item.image_ref === work.image_tag;
-      const matches = registry.filter(matchesImage);
-      const candidate = matches.find(item => item.name === work.target_name) || matches[0];
-      if (!candidate) {
+      const ordered = [...registry.filter(matchesImage)]
+        .sort((a, b) => Number(b.name === work.target_name) - Number(a.name === work.target_name));
+      // 同一镜像可能挂新旧两份清单（legacy 无 catalog）：有 applied 版本的候选优先，默认落最新 applied 修订
+      let pick = null;
+      for (const item of ordered) {
+        // 全面新版（2026-12-02 定稿）：legacy 修订不再出现在候选与修订下拉里
+        const vs = (await api('/versions/target/' + encodeURIComponent(item.name))).filter(v =>
+          v.activation_state !== 'pending' && v.activation_state !== 'legacy' && matchesImage(v));
+        if (!vs.length) continue;
+        const hasApplied = vs.some(v => v.activation_state === 'applied');
+        if (!pick || (hasApplied && !pick.hasApplied)) pick = { item, versions: vs, hasApplied };
+        if (pick.hasApplied) break;
+      }
+      if (token !== bindToken) return;
+      if (!pick) {
         servicesArea.append(el('p', {class:'notice'}, '请先在镜像管理里确认服务清单并生效。空服务清单也可确认。'));
         return;
       }
-      const versions = (await api('/versions/target/' + encodeURIComponent(candidate.name))).filter(v =>
-        v.activation_state !== 'pending' && matchesImage(v));
-      if (token !== bindToken) return;
-      if (!versions.length) throw Error('镜像配置尚未生效');
-      target = versions.find(v => v.version === Number(version || candidate.version)) || versions[0];
+      const candidate = pick.item;
+      const versions = pick.versions;
+      const appliedVersions = versions.filter(v => v.activation_state === 'applied');
+      target = (version ? versions.find(v => v.version === Number(version)) : null) || appliedVersions[0] || versions[0];
       work.target_name = candidate.name; work.target_version = target.version;
       bound.append(field('镜像配置修订', select(versions.map(v => [String(v.version), '修订 ' + v.version]), String(target.version), guarded(async value => {
         version = Number(value); selection = {}; await bind();

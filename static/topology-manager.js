@@ -359,16 +359,20 @@
     async function showMappings() {
       const {items, dictionary_version} = await api(route);
       version.textContent = '字典版本 ' + dictionary_version + '（只读）';
-      // 词表固定原则：九个接口动作在前，内部选择器与 legacy 在后并分组标注
-      const core = items.filter(i => !i.action_name.startsWith('ExploitCsle') && i.action_name !== 'HttpServiceCheck');
-      const selectors = items.filter(i => i.action_name.startsWith('ExploitCsle'));
+      // 词表固定原则（用户定稿）：映射表主表只呈现固定九动作；按白名单取行，
+      // 其余（Exploit* 选择器/legacy）一律归入"内部选择器"组——新增选择器永不漏进词表
+      const NINE = ['DiscoverRemoteSystems', 'ServiceDiscovery', 'DiscoverDeception', 'ExploitRemoteService',
+        'PrivilegeEscalate', 'DegradeServices', 'Impact', 'Withdraw', 'Sleep'];
+      const byName = {};
+      for (const i of items) byName[i.action_name] = i;
+      const core = NINE.map(n => byName[n]).filter(Boolean);
       const legacy = items.filter(i => i.action_name === 'HttpServiceCheck');
       content.replaceChildren(
-        el('h4', {}, '接口动作（CybORG 红方词表，IF-01 直接受理）'),
-        core.length ? table(columns, core.map(row)) : el('p', {class:'muted'}, '暂无。'),
-        el('h4', {style:'margin-top:14px'}, '内部选择器（ExploitRemoteService 按 params.exploit_id 引用，不进接口词表）'),
-        selectors.length ? table(columns, selectors.map(row)) : el('p', {class:'muted'}, '暂无。'),
-        legacy.length ? el('div', {}, el('h4', {style:'margin-top:14px'}, '预置动作'), table(columns, legacy.map(row))) : null);
+        el('h4', {}, '接口动作（CybORG 红方词表，固定 9 个，IF-01 直接受理）'),
+        core.length === 9 ? table(columns, core.map(row)) : el('p', {class:'muted'}, '词表异常：' + core.length + '/9。'),
+        legacy.length ? el('div', {}, el('h4', {style:'margin-top:14px'}, '预置动作'), table(columns, legacy.map(row))) : null,
+        el('p', {class:'muted', style:'margin-top:14px'},
+          '漏洞利用能力（exploit_id）不在动作字典中：按靶标查询清单（镜像详情 / GET /targets/manifest/{name}），services[].exploit_id 即 ExploitRemoteService 参数取值。'));
     }
 
     // 编辑功能已关闭（字典只读）：IF-01 受理语义依赖稳定的字典版本, 线上不接受运行期增删。
@@ -382,28 +386,41 @@
     const route = '/deployments/' + encodeURIComponent(deploymentId) + '/validation-sequences';
     const state = {accepted:'已受理', executing:'执行中', finished:'已归档', pending:'待发送',
       confirmed:'已确认', blocked:'需处理', SUCCESS:'成功', FAIL:'失败', SKIPPED:'跳过', running:'执行中'};
-    const observed = {complete:'完整', partial:'部分覆盖', unavailable:'不可用'};
+    const actionNames = {DiscoverRemoteSystems:'远端主机发现', ServiceDiscovery:'服务发现', DiscoverDeception:'诱饵探测',
+      ExploitRemoteService:'漏洞利用', PrivilegeEscalate:'权限提升', DegradeServices:'服务降级',
+      Impact:'影响破坏', Withdraw:'清理现场', Sleep:'等待'};
+    const badge = s => s === 'SUCCESS' ? '✅ 成功' : s === 'FAIL' ? '❌ 失败' : s === 'SKIPPED' ? '⏭️ 跳过'
+      : s === 'running' ? '⏳ 执行中' : s === 'pending' ? '待执行' : (state[s] || s);
     const content = el('div');
     async function refreshValidation() {
-      const {items, callback_configured} = await api(route);
+      const {items} = await api(route);
       content.replaceChildren();
-      if (!callback_configured) content.append(el('p', {class:'muted'}, '回调地址未配置，报文保存在本机。'));
       if (!items.length) content.append(el('p', {class:'muted'}, '暂无序列验证记录。'));
       for (const item of items) {
-        const deliveries = item.deliveries.map(row => [row.interface, row.batch_no || '—',
-          row.status === 'pending' && !row.attempts ? '待发送' : state[row.status], row.attempts, row.error || '—']);
-        const retry = item.deliveries.some(row => row.status === 'blocked') ? button('补发阻塞报文', async () => {
-          await api(route + '/' + encodeURIComponent(item.task_id) + '/retry', 'POST');
-          await refreshValidation();
-        }) : null;
+        const steps = item.steps || [];
+        // 输出列：关键行平铺（最多 3 行），完整输出折叠展开（pre-wrap 防溢出）
+        const outputCell = s => {
+          const lines = (s.summary || []).slice(0, 3);
+          const full = s.output || '';
+          const fold = full && full.trim() !== lines.join('\n').trim() ? el('details', {style:'margin-top:3px'},
+            el('summary', {class:'muted', style:'cursor:pointer'}, '展开完整输出（' + full.length + ' 字符）'),
+            el('div', {style:'white-space:pre-wrap;word-break:break-all;max-height:260px;overflow:auto;' +
+              'font-family:monospace;font-size:12px;background:rgba(127,127,127,.08);padding:6px;border-radius:4px'}, full)) : null;
+          return el('div', {style:'max-width:420px'},
+            lines.length ? lines.map((l, i) => el('div', {class:'muted',
+              style:'font-family:monospace;font-size:12px;white-space:pre-wrap;word-break:break-all'}, (i ? '' : '') + l)) : null,
+            lines.length ? null : el('span', {class:'muted'}, '—'), fold,
+            s.reason && s.state === 'FAIL' ? el('div', {class:'muted', style:'margin-top:2px'},
+              '失败原因：' + String(s.reason).split('\n')[0]) : null);
+        };
         content.append(propertyGroup(item.sequence_id,
-          el('p', {}, '会话 ' + item.scenario_id + ' · ' + state[item.state] + ' · ' +
-            nodeName(item.source_node_id) + ' → ' + nodeName(item.target_node_id) + ' · 观测 ' +
-            (observed[item.observation_status] || '待归档')),
-          table(['步骤','状态','HTTP 状态','耗时（秒）','原因'], item.steps.map(step => [step.seq,
-            step.state === 'pending' ? '待执行' : state[step.state], step.http_status ?? '—',
-            step.duration_sec ?? '—', step.reason || '—'])),
-          deliveries.length ? table(['接口','批次','回传状态','尝试次数','最近错误'], deliveries) : null, retry));
+          el('p', {class:'muted', style:'margin:2px 0 6px'}, (item.created_at || '') + ' · ' + (state[item.state] || item.state)),
+          table(['序号', '动作编码', '名称', '结果', '输出'], steps.map(s => [
+            String(s.seq),
+            s.action_name + (s.exploit_id ? '\n(' + s.exploit_id + ')' : ''),
+            actionNames[s.action_name] || s.action_name || '—',
+            badge(s.state),
+            outputCell(s)]))));
       }
     }
     await refreshValidation();

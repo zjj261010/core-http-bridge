@@ -110,6 +110,38 @@
     const draftDirty=()=>draft && JSON.stringify(draft.value)!==draft.initial;
     modal.guard(()=>dirty || !!draftDirty());
     const close=modal.close;
+    /* exploit_id（2026-12-03 拆分）：模式级属性，入口只在启动模式弹窗（exploits 上下文经参数传入 modesDialog）。
+     * 显示取自清单读取（含运行时 CVE 注入），键=mode_id；
+     * 手动绑定走清单编辑接口（POST /targets/manifest/{name}）——不触发服务重编译，imgmode 执行名保持稳定 */
+    const manifestMap={};   // {mode_id: exploit_id}
+    const manifestName=work.target_name||'';
+    if(manifestName)api('/targets/manifest/'+encodeURIComponent(manifestName)).then(man=>{
+      for(const s of man.services||[])if(s.exploit_id&&s.mode_id&&!manifestMap[s.mode_id])manifestMap[s.mode_id]=s.exploit_id;
+      if(!draft)render();   // 用户已在编辑表单/模式弹窗时不打断
+    }).catch(()=>{});
+    const exploitContext={map:manifestMap,set:setExploit};
+    function setExploit(mode,done){
+      api('/validation/exploits').then(list=>{
+        const exploits=list.exploits||[],msg=noticeArea();
+        const pick=select([['','（空 = 按 CVE 自动匹配）']].concat(exploits.map(x=>[x.exploit_id,x.exploit_id+(x.cve&&x.cve.length?' · '+x.cve.join('/'):'')])),manifestMap[mode.id]||'');
+        const pane=el('div',{},
+          el('p',{class:'muted'},'为漏洞模式显式绑定利用实现（exploit_id）。有 CVE 编号的模式留空即可自动匹配；无 CVE 编号的漏洞在此手动绑定。绑定只写入清单声明，不影响服务定义、已注册执行名与已部署节点。'),
+          field('exploit_id',pick),msg);
+        const box=P.modal('设定 exploit_id · '+(mode.name||'模式'),pane);
+        box.footer.append(button('取消',box.close),button('保存',guarded(msg,async()=>{
+          if(!manifestName)throw Error('该镜像没有关联清单，无法绑定');
+          const man=await api('/targets/manifest/'+encodeURIComponent(manifestName));
+          const rows=(man.services||[]).filter(s=>s.mode_id===mode.id);
+          if(!rows.length)throw Error('清单中未找到该模式的条目');
+          for(const row of rows){if(pick.value)row.exploit_id=pick.value;else delete row.exploit_id;}
+          await api('/targets/manifest/'+encodeURIComponent(manifestName),'POST',{manifest:man});
+          if(pick.value)manifestMap[mode.id]=pick.value;else delete manifestMap[mode.id];
+          box.close();
+          P.localMessage(message,'exploit_id 已写入清单：'+(pick.value||'（已清除，恢复按 CVE 自动匹配）'));
+          if(done)done();
+        },true)));
+      }).catch(error=>P.localMessage(message,error.message,true));
+    }
     function render(){
       draft=null;
       const metadata=P.fields({镜像:ref,镜像标识:work.image_id,平台:work.info.platform,本地大小:P.bytes(work.info.size),工作目录:work.info.workdir,启动入口:work.info.entrypoint,启动命令:work.info.command,标签:work.info.tags,配置状态:stateName(work.state),处理阶段:work.failed_stage||work.stage||'—'});
@@ -136,7 +168,7 @@
         imports.length?imageSection('已接收的导入记录',el('div',{class:'actions'},imports)):null);
       modal.footer.replaceChildren(button('取消',close),button('确定',guarded(message,review),true));
     }
-    function serviceDetailsButton(service){const action=button('详情',()=>{if(draftDirty()&&!confirm('放弃当前服务表单尚未暂存的修改？'))return;if(draft)render();modesDialog(service,work,updated=>{work.services[work.services.findIndex(s=>s.id===service.id)]=updated;changed();render();});});action.dataset.returnId=service.id;return action;}
+    function serviceDetailsButton(service){const action=button('详情',()=>{if(draftDirty()&&!confirm('放弃当前服务表单尚未暂存的修改？'))return;if(draft)render();modesDialog(service,work,updated=>{work.services[work.services.findIndex(s=>s.id===service.id)]=updated;changed();render();},exploitContext);});action.dataset.returnId=service.id;return action;}
     function acceptPreview(value){work=value;changed();render();P.localMessage(message,'导入内容已合入本次编辑，尚未保存或注册。');}
     function editService(service){
       if(draftDirty()&&!confirm('放弃当前服务表单尚未暂存的修改？'))return;
@@ -184,7 +216,7 @@
     }
     render();
   }
-  function modesDialog(service,catalog,saved){
+  function modesDialog(service,catalog,saved,exploits){
     const work=P.clone(service),initial=JSON.stringify(service),message=noticeArea(),body=el('div'),modal=P.modal(service.name+' · 启动模式',body);
     modal.dialog.classList.add('image-dialog');
     let editing=null;
@@ -209,10 +241,19 @@
         if(mode.vulnerable===false)return el('span',{class:'cve-tag cve-baseline'},'无');
         return el('span',{class:'muted'},'未知');
       };
+      // exploit_id 仅漏洞模式可绑定（模式级属性）；设定走清单接口，不随本弹窗的暂存/commit 链
+      const exploitTag=mode=>{
+        if(mode.vulnerable!==true)return el('span',{class:'muted'},'—');
+        const xid=exploits?.map?.[mode.id];
+        return el('div',{class:'actions'},
+          xid?el('span',{class:'mono'},xid):el('span',{class:'muted'},'未设定'),
+          exploits?.set?button('设定',()=>exploits.set(mode,()=>render())):null);
+      };
       const rows=work.modes.map(mode=>[
         el('span',{class:mode.id===editing?'mode-row-active':''},mode.name),
         ({script:'脚本',manual:'手动',legacy:'原有实现附件'})[mode.strategy],
         vulnTag(mode),
+        exploitTag(mode),
         el('div',{},mode.files.filter(file=>file.role==='startup').map(file=>el('div',{},file.name))),
         checkbox(mode.default,checked=>{work.modes.forEach(item=>item.default=checked&&item.id===mode.id);render();}),
         el('div',{class:'actions'},
@@ -222,8 +263,8 @@
       const mode=work.modes.find(item=>item.id===editing);
       const form=mode?editor(mode):null;
       P.replace(body,message,imageSection('模式列表',[
-        el('p',{class:'muted'},'节点每次只选择此服务的一种启动模式。'),
-        table(['模式','启动方式','漏洞标注','启动脚本','默认','操作'],rows)
+        el('p',{class:'muted'},'节点每次只选择此服务的一种启动模式。exploit_id 是漏洞模式的属性——仅漏洞模式可绑定利用实现，保存写入清单声明，不影响服务定义。'),
+        table(['模式','启动方式','漏洞标注','exploit_id','启动脚本','默认','操作'],rows)
       ],add),form,moveEditor());
       validateLocal();
       if(focusEditor && form){
