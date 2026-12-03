@@ -139,9 +139,14 @@ def test_reference_catalog_migrates_once_and_unmapped_actions_cannot_execute(cli
     result = client.get(route).json()['data']
     assert result['dictionary_version'] == 'validation/8'
     items = {item['action_name']: item for item in result['items']}
+    # 2026-12-03 口径拆分：exploit 选择器不进动作字典（存量一并清退），
+    # exploit_id 由靶标清单发布——受理层 route_exploit 与字典解耦
     assert set(items) == {'DiscoverRemoteSystems', 'ServiceDiscovery', 'DiscoverDeception',
                           'ExploitRemoteService', 'PrivilegeEscalate', 'DegradeServices', 'Impact',
-                          'Withdraw', 'Sleep', 'LabCheck'} | set(actions.CSLE_EXPLOIT_ENTRIES)
+                          'Withdraw', 'Sleep', 'LabCheck'}
+    assert not [n for n in items if n.startswith('Exploit') and n != 'ExploitRemoteService']
+    assert actions.route_exploit(exploit_id='haraka-rce') is not None
+    assert actions.route_exploit(exploit_id='no-such-exploit') is None
     assert items['ServiceDiscovery']['simulation_steps'] == '激进 1 / 隐蔽 3'
     assert items['ServiceDiscovery']['label'] == '本地显示名'
     assert 'simulation_steps' not in items['LabCheck']

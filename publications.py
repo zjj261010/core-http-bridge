@@ -21,6 +21,11 @@ def target_issues(body):
     from core.services.manager import ServiceManager
     builtins=ServiceManager();builtins.load_locals()
     for service in manifest['services']:
+        # v3 目录模型：imgmode-* 是镜像内置服务（包自治，定义烘焙在镜像里），
+        # 宿主无附件源码——与 _pieces 同口径豁免（2026-12-03：sqli 旧清单被此问题压在 draft 态，
+        # 导致 _manifest_index 用无 exploit_id 的模板快照替换、批量索引路径发现不了 exploit_id）
+        if str(service['name']).startswith('imgmode-'):
+            continue
         if service['name'] not in declared and service['name'] not in builtins.services:
             issues.append('缺少服务实现: '+service['name'])
     return issues

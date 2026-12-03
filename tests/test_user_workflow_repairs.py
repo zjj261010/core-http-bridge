@@ -112,3 +112,38 @@ def test_missing_image_inspection_keeps_existing_image_list_usable(client,monkey
     response=client.get('/targets')
     assert response.status_code==200
     assert response.json()['data']['images'][0]['size']=='186MB'
+
+
+def test_image_detail_injects_exploit_id_without_target_name(client, monkeypatch):
+    """2026-12-03 批量索引路径（对接指南 ③）：GET /targets → 逐镜像
+    POST /targets/image/detail（不带 target_name）也必须注入 exploit_id，
+    manifest 与 service_pairs 两处口径一致——否则数字平台按 detail 聚合发现不了。"""
+    import target_admin as ta
+    manifest = {'name': 'fixture-exp', 'cve': ['CVE-2014-6271'], 'services': [
+        {'name': 'imgmode-x1', 'display_name': 'svc-f-shellshock',
+         'service_id': 'service-x1', 'mode_id': 'mode-x1', 'mode_name': 'vuln',
+         'cve': ['CVE-2014-6271'], 'vulnerable': True, 'ports': []}]}
+    monkeypatch.setattr(ta, '_docker', lambda command, timeout: (
+        '{"Config":{"WorkingDir":"/","Cmd":null,"Entrypoint":null,"Env":["A=1"],'
+        '"ExposedPorts":{"80/tcp":{}},"Labels":{}},"Os":"linux","Architecture":"amd64",'
+        '"Id":"sha256:abc","Created":"2026-12-03","RepoTags":["fixture:v1"]}', 0))
+    monkeypatch.setattr(ta, '_manifest_index', lambda: {'fixture:v1': dict(manifest)})
+    data = client.post('/targets/image/detail', json={'ref': 'fixture:v1'}).json()['data']
+    for svc in data['manifest']['services']:
+        assert svc.get('exploit_id') == 'csle-shellshock', svc
+    pairs = data['service_pairs']
+    assert pairs and all(p.get('exploit_id') == 'csle-shellshock' for p in pairs), pairs
+
+
+def test_validation_exploits_endpoint_lists_registry(client):
+    """2026-12-03 exploit_id/九词表拆分：/validation/exploits 是镜像管理页
+    exploit_id 下拉的数据源——只读代码字典（CSLE_EXPLOIT_ENTRIES），
+    动作字典（/validation/action-mappings）不含 Exploit* 选择器。"""
+    data = client.get('/validation/exploits').json()['data']
+    items = data['exploits']
+    ids = {x['exploit_id'] for x in items}
+    assert 'haraka-rce' in ids and 'csle-shellshock' in ids
+    assert len(ids) >= 8 and all(x.get('description') for x in items)
+    # 与动作字典口径互斥：映射表不出现选择器
+    mappings = client.get('/validation/action-mappings').json()['data']
+    assert not [i for i in mappings['items'] if i['action_name'].startswith('ExploitCs')]

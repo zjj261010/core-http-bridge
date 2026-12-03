@@ -954,16 +954,46 @@ def list_sequences(deployment_id: str):
         for row in rows:
             context = json.loads(row['context'])
             steps = []
+            step_bodies = []
             for step in _steps(connection, row):
                 body = json.loads(step['body'])
+                step_bodies.append(body)
+                result = body.get('result') or {}
                 steps.append(dict(seq=step['seq'], state=step['state'], reason=body.get('reason'),
-                                  duration_sec=body.get('duration'), http_status=body.get('result', {}).get('http_status')))
+                                  duration_sec=body.get('duration') or result.get('duration_sec'),
+                                  http_status=result.get('http_status'),
+                                  action_name=(body.get('request') or {}).get('action_name'),
+                                  exploit_id=(body.get('request') or {}).get('params', {}).get('exploit_id'),
+                                  summary=_digest_summary(result.get('stdout_digest')),
+                                  output=result.get('stdout_digest')))
+            # 告警概要（复用 Q3 归步逻辑：total + 归步明细前 10 条）
+            try:
+                matched = list(_alerts(connection, context, step_bodies) or [])
+            except Exception:
+                matched = []
+            alerts = [dict(seq=a.get('seq'), sid=a.get('sid'), msg=(a.get('msg') or '')[:80],
+                           src_ip=a.get('src_ip'), dst_ip=a.get('dst_ip'), dst_port=a.get('dst_port'))
+                      for a in matched[:10]]
             deliveries = [dict(entry) for entry in connection.execute("""SELECT interface,batch_no,status,attempts,error
                 FROM validation_deliveries WHERE task_id=? ORDER BY batch_no""", (row['task_id'],))]
             items.append({**_key(row), 'task_id': row['task_id'], 'state': row['execution_state'], 'steps': steps,
+                          'alerts': alerts, 'alert_total': len(matched),
                           'deliveries': deliveries, 'observation_status': context.get('observation_status'),
+                          'created_at': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(row['created_at'])),
                           'source_node_id': context['source_id'], 'target_node_id': context['target_id']})
     return {'ok': True, 'data': {'items': items, 'callback_configured': bool(os.environ.get('BRIDGE_VALIDATION_CALLBACK_URL'))}}
+
+
+_DIGEST_INTERESTING = re.compile(r'DRILL_RCE_OK|FLAG\{|uid=|VULNERABLE|220 |open +\w*(smtp|http|ftp|ssh)|\d{1,5}/tcp +open', re.I)
+
+
+def _digest_summary(stdout, limit=4):
+    """从命令输出提取有信息量的行（判据标记/开放端口/banner），供记录页直接展示"""
+    if not stdout:
+        return []
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    hits = [line[:110] for line in lines if _DIGEST_INTERESTING.search(line)]
+    return hits[:limit] or lines[:2]
 
 
 @router.post('/deployments/{deployment_id}/validation-sequences/{task_id}/retry')

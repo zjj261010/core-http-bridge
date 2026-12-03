@@ -323,6 +323,21 @@ def mode_name(service, mode):
     return 'imgmode-' + key(service['id'])[:12] + '-' + key(mode['id'])[:12]
 
 
+def _builtin_service_class(name):
+    """CORE 内置服务（DefaultRoute/SSH/NAT 等）→ (模块路径, 类名)；非内置/不可用返回 None"""
+    try:
+        from core.services.manager import ServiceManager
+        mgr = ServiceManager()
+        mgr.load_locals()
+        svc = mgr.services.get(name)
+        if svc is None:
+            return None
+        cls = svc if isinstance(svc, type) else type(svc)
+        return cls.__module__, cls.__name__
+    except Exception:
+        return None
+
+
 def compile_sources(catalog, selection=None, prefix=''):
     """Generate exact script bytes, avoiding template interpolation of shell text."""
     sources = copy.deepcopy(catalog.get('legacy_sources') or {})
@@ -352,7 +367,16 @@ def compile_sources(catalog, selection=None, prefix=''):
                         sources[filename]=source+suffix
                         found=True
                         break
-                if not found: raise ValueError('缺少原有服务实现：'+str(original))
+                if not found and not (builtin := _builtin_service_class(original)):
+                    raise ValueError('缺少原有服务实现：'+str(original))
+                if not found:
+                    # 纯内置声明（如 kali 的 DefaultRoute，包内无附件源码）：生成委托子类，
+                    # 与上方 ImageLegacy 别名机制同构（2026-12-02：校验豁免修了但物化层漏了）
+                    mod, cname = builtin
+                    suffix = ('\nfrom %s import %s\n\nclass ImageLegacy_%s(%s):\n    name = %r\n    group = "Image services"\n    dependencies = []\n'
+                              % (mod, cname, key(name), cname, name))
+                    sources['builtin_' + key(name) + '.py'] = generated[0] + suffix
+                    found = True
                 continue
             commands = {'startup': [], 'shutdown': [], 'validate': []}
             contents = {}
@@ -382,7 +406,11 @@ def compile_sources(catalog, selection=None, prefix=''):
                              ('    validation_mode = ServiceMode.NON_BLOCKING\n' if commands['validate'] else '') +
                              '    def create_files(self):\n' +
                              (''.join('        self.node.create_file(Path(' + repr(path) + '), ' + repr(content) + ')\n' for path, content in contents.items()) or '        pass\n'))
-    sources['image_modes.py'] = '\n'.join(generated)
+    # legacy 附件可能本身就叫 image_modes.py（镜像模式导入落位名，如 kali）——
+    # 不能覆盖：追加的 ImageLegacy 子类在里面（2026-12-02 现场：覆盖致 SSH 类丢失 → KeyError imgmode-*）
+    base = sources.pop('image_modes.py', None)
+    body = '\n'.join(generated[1:])
+    sources['image_modes.py'] = (base or generated[0]) + ('\n' + body if body else '')
     return sources
 
 
@@ -510,7 +538,9 @@ def commit(cid, body):
         builtin_names = set()
         try:
             from core.services.manager import ServiceManager
-            builtin_names = set(ServiceManager().load_locals().services)
+            mgr = ServiceManager()
+            mgr.load_locals()
+            builtin_names = set(mgr.services)  # 管理器属性；load_locals() 返回值是 list，取其 .services 会 AttributeError（2026-12-02 定障：kali DefaultRoute 豁免从未生效）
         except Exception:
             pass  # CORE 不可用时保持原校验口径
         source_names = {n for text in sources.values() for n in delivery.names(text)}

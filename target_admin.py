@@ -303,12 +303,22 @@ def _pieces(ref: str, mindex: dict) -> dict:
     man = mindex.get(ref) or mindex.get(repo)
     svcs_ok = True
     svc_list = []
+    import validation_actions as _va
     for s in (man or {}).get("services") or []:
         # 漏洞标注（纯声明元数据）随 service_pairs 带出
         pair = {"name": s.get("name"), "mode": s.get("mode")}
         if s.get("cve") is not None: pair["cve"] = s.get("cve")
         if s.get("vulnerable") is not None: pair["vulnerable"] = s.get("vulnerable")
+        if s.get("exploit_id"): pair["exploit_id"] = s["exploit_id"]   # 显式绑定直接透传（无 CVE 漏洞的发布通道）
+        # exploit_id 随清单发布（2026-12-03 口径拆分：动作字典只含九动作，exploit 能力归靶标清单）
+        pair_cve = s.get("cve") or (man or {}).get("cve") or []
+        xid = _va.exploit_id_for_cves(pair_cve if isinstance(pair_cve, list) else [pair_cve])
+        if xid: pair["exploit_id"] = xid
         svc_list.append(pair)
+        # v3 目录模型：imgmode-* 是镜像内置服务（包自治，定义烘焙在镜像里），
+        # 宿主机无 custom_services 目录——不算缺失（2026-12-02 现场：v3 包全部误报待完善）
+        if str(s.get("name", "")).startswith("imgmode-"):
+            continue
         if not _svc_dir_exists(s.get("name", "")):
             svcs_ok = False
     has_svcs = bool(svc_list)
@@ -564,12 +574,35 @@ def targets_import_manifest(body: dict):
     return _import_delivery({**body, 'manifest_only': True})
 
 
+@router.get("/validation/exploits")
+def validation_exploits():
+    """平台收录的利用实现列表（镜像管理页 exploit_id 下拉数据源）。
+    exploit_id 与九动作词表分离（2026-12-03 拆分）：此处只读代码字典，动作字典不受影响。"""
+    import validation_actions as _va
+    items = []
+    for name, entry in _va.CSLE_EXPLOIT_ENTRIES.items():
+        merged = dict(entry)
+        merged.update(_va.CSLE_MACHINE.get(name, {}))
+        items.append({"exploit_id": merged.get("exploit_id"), "cve": merged.get("cve") or [],
+                      "description": merged.get("description") or name})
+    items.sort(key=lambda x: x["exploit_id"] or "")
+    return JSONResponse({"ok": True, "data": {"exploits": items}})
+
+
 @router.get("/targets/manifest/{name}")
 def targets_get_manifest(name: str):
     store = _load_manifests()
     if name not in store:
         return _err("NOT_FOUND", f"未编目: {name}", status=404)
-    return JSONResponse({"ok": True, "data": store[name]})
+    manifest = store[name]
+    # exploit_id 随清单发布（动作字典只含九动作——发现口径见对接指南 ③）
+    import validation_actions as _va
+    for svc in manifest.get('services') or []:
+        if not svc.get('exploit_id'):
+            xid = _va.exploit_id_for_cves(svc.get('cve') or manifest.get('cve'))
+            if xid:
+                svc['exploit_id'] = xid
+    return JSONResponse({"ok": True, "data": manifest})
 
 
 @router.post("/targets/manifest/{name}")
@@ -604,7 +637,10 @@ def targets_image_detail(body: dict):
         t=repository.revision('target',name,body.get('target_version'))
         if not t or not versions.matches_image(t,ref): return _err('TARGET_INVALID','靶标版本与镜像不一致')
         pc['manifest_data']=t['manifest'];pc['manifest']=True
-        pc['service_pairs']=t['manifest']['services']
+        import validation_actions as _va
+        pc['service_pairs']=[{**s, **({'exploit_id': _va.exploit_id_for_cves(s.get('cve') or (t['manifest'].get('cve')))}
+                            if not s.get('exploit_id') and _va.exploit_id_for_cves(s.get('cve') or (t['manifest'].get('cve'))) else {})}
+                            for s in t['manifest']['services']]
         selected={'name':name,'version':t['version']}
     elif pc.get('manifest_data'):
         name=pc['manifest_data'].get('name')
@@ -632,6 +668,21 @@ def targets_image_detail(body: dict):
         }
     except (json.JSONDecodeError, IndexError):
         return _err("INSPECT_FAILED", "docker inspect 输出解析失败", status=500)
+    # exploit_id 随清单发布（与 targets_get_manifest 同口径，2026-12-03）：
+    # 批量索引路径（GET /targets → 逐镜像 detail，不带 target_name）同样可见
+    import validation_actions as _va
+    _md = pc.get("manifest_data")
+    if isinstance(_md, dict):
+        for _svc in _md.get("services") or []:
+            if not _svc.get("exploit_id"):
+                _xid = _va.exploit_id_for_cves(_svc.get("cve") or _md.get("cve"))
+                if _xid:
+                    _svc["exploit_id"] = _xid
+        for _pair in pc.get("service_pairs") or []:
+            if not _pair.get("exploit_id"):
+                _xid = _va.exploit_id_for_cves(_pair.get("cve") or _md.get("cve"))
+                if _xid:
+                    _pair["exploit_id"] = _xid
     return JSONResponse({"ok": True, "data": {"ref": ref, "pieces": pc, "manifest": pc["manifest_data"],
                                               "service_pairs": _enrich_pairs(pc["service_pairs"]), "inspect": info,
                                               "selected_target": selected}})
@@ -974,9 +1025,15 @@ def _instance_refs(name: str, topologies: dict) -> list:
         if d.get('status') in ('superseded','failed','closed','interrupted'):
             return False
         return platform_db.drill_status(d.get('drill_id')) not in (None,'closed','interrupted')
+    # 拓扑修订版仅在父拓扑仍存在时才有否决权；拓扑删除后残留的孤儿修订不锁模板
+    # （2026-12-02 现场：拓扑管理删了拓扑，topology_revisions 里的已发布修订永久锁死模板且无清除手段）
+    def _revision_owner_alive(doc_name):
+        parent = doc_name.rsplit(':',1)[0]
+        return bool(repository.read('topologies', parent))
     refs += [f"{r['collection']}/{r['name']}（v{r['version']}）" for r in history['documents']
              if r['collection'] not in ('instances','manifests')
-             and (r['collection'] != 'deployments' or _deployment_live(r['name']))]
+             and (r['collection'] != 'deployments' or _deployment_live(r['name']))
+             and (r['collection'] != 'topology_revisions' or _revision_owner_alive(r['name']))]
     return sorted(set(refs))
 
 

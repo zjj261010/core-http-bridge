@@ -2,6 +2,7 @@
 import sys
 sys.path.insert(0, '/opt/core-http-bridge')
 import action_executor as ae
+import validation_actions
 
 
 class FakeRunner:
@@ -290,3 +291,116 @@ def test_timeout_is_fail_not_success():
     runner = lambda cmd, timeout=None: (124, '[step timeout after 300s]')
     r = ae.execute_step(FakeStep(1, 'Sleep', {'duration': '400'}), entry, {}, runner)
     assert r.actual == ae.FAIL and r.exit_code == 124 and '超时' in r.reason
+
+
+def test_haraka_template_renders_and_decodes():
+    """C6-2（2026-12-02）：ExploitHarakaRce 模板渲染 + base64 解码 + 编译完整性。"""
+    import base64, re
+    import validation_actions as va
+    t = va.CSLE_MACHINE['ExploitHarakaRce']['command_template']
+    rendered, missing = ae.render(t, {'target_ip': '10.0.9.20'})
+    assert missing == [] or None is missing or not missing, missing
+    m = re.search(r'echo ([A-Za-z0-9+/=]+) \| base64 -d \| sed "s/__TIP__/10\.0\.9\.20\/g" \| python3 -', rendered)
+    assert m, rendered[:120]
+    code = base64.b64decode(m.group(1)).decode().replace('__TIP__', '10.0.9.20')
+    assert '__TIP__' not in code and "TARGET = '10.0.9.20'" in code
+    compile(code, 'haraka_payload', 'exec')  # 语法完整
+    assert 'DRILL_RCE_OK' in code and '18080' in code
+
+
+def test_haraka_judge_on_callback_output():
+    """judge 子串判定：监听捕获的回连请求行 → SUCCESS；空输出 → FAIL。"""
+    entry = {'action_name': 'ExploitHarakaRce', 'command_template': 'echo x',
+             'success_judge': 'DRILL_RCE_OK'}
+    class R:
+        def __init__(self, rc, out):
+            self.rc, self.out = rc, out
+        def __call__(self, command, timeout=None):
+            return self.rc, self.out
+    step = FakeStep(seq=1, action_name='ExploitRemoteService',
+                    params={'exploit_id': 'haraka-rce'}, target_ip='10.0.9.20')
+    res = ae.execute_step(step, entry, {'target_ip': '10.0.9.20'}, R(0, 'GET /DRILL_RCE_OK HTTP/1.1'))
+    assert res.actual == 'SUCCESS', res
+    res = ae.execute_step(step, entry, {'target_ip': '10.0.9.20'}, R(0, ''))
+    assert res.actual == 'FAIL', res
+
+
+def test_vsftpd_template_renders_and_decodes():
+    """C7-2（2026-12-03）：ExploitVsftpdBackdoor 模板渲染 + base64 解码 + 编译完整性。
+    序列=USER x:)+PASS 触发 6200 后门（CVE-2011-2523），判据 uid=0。"""
+    import base64, re
+    import validation_actions as va
+    entry = va.route_exploit(exploit_id='vsftpd-234-backdoor')
+    assert entry and entry['success_judge'] == 'uid=0'
+    assert va.exploit_id_for_cves(['CVE-2011-2523']) == 'vsftpd-234-backdoor'   # 清单自动匹配通道
+    t = entry['command_template']
+    rendered, missing = ae.render(t, {'target_ip': '10.0.9.30'})
+    assert not missing, missing
+    m = re.search(r'echo ([A-Za-z0-9+/=]+) \| base64 -d \| sed "s/__TIP__/10\.0\.9\.30\/g" \| python3 -', rendered)
+    assert m, rendered[:120]
+    code = base64.b64decode(m.group(1)).decode()
+    compile(code, 'vsftpd_payload', 'exec')   # 语法完整
+    assert '__TIP__' in code and ':)' .encode() and b'USER x:)' in code.encode() and b'6200' in code.encode()
+
+
+def test_vsftpd_judge_on_backdoor_output():
+    """judge 子串判定 + execute_step：6200 shell 返回 uid=0(root) → SUCCESS；非 root/空 → FAIL。"""
+    import validation_actions
+    entry = {
+        'action_name': 'ExploitVsftpdBackdoor',
+        'command_template': validation_actions.CSLE_MACHINE['ExploitVsftpdBackdoor']['command_template'],
+        'success_judge': 'uid=0'}
+
+    class R:
+        def __init__(self, rc, out):
+            self.rc, self.out = rc, out
+        def __call__(self, command, timeout=None):
+            return self.rc, self.out   # execute_step 约定 run_command -> (rc, output)
+
+    class FakeStep:
+        seq = 1
+        action_name = 'ExploitRemoteService'
+        params = {'exploit_id': 'vsftpd-234-backdoor'}
+        target_ip = '10.0.9.30'
+
+    res = ae.execute_step(FakeStep(), entry, {'target_ip': '10.0.9.30'}, R(0, 'uid=0(root) gid=0(root) groups=0(root)\nx86_64'))
+    assert res.actual == 'SUCCESS', res
+    res = ae.execute_step(FakeStep(), entry, {'target_ip': '10.0.9.30'}, R(0, 'uid=33(www-data)'))
+    assert res.actual == 'FAIL', res
+    res = ae.execute_step(FakeStep(), entry, {'target_ip': '10.0.9.30'}, R(0, ''))
+    assert res.actual == 'FAIL', res
+
+
+def test_dvwa_rfi_template_renders_and_executes():
+    """C8-2（2026-12-03）：ExploitDvwaRfi 模板渲染 + base64 解码 + 编译 + execute_step 判定。
+    无 CVE 设计（cve=[]）——exploit_id 走清单显式预写通道；判据 uid=（www-data）。"""
+    import base64, re
+    import validation_actions
+    entry_full = validation_actions.route_exploit(exploit_id='dvwa-rfi')
+    assert entry_full and entry_full['success_judge'] == 'uid='
+    assert entry_full['cve'] == []   # 无 CVE——不能走 CVE 自动通道
+    t = entry_full['command_template']
+    rendered, missing = ae.render(t, {'target_ip': '10.0.11.20'})
+    assert not missing, missing
+    m = re.search(r'echo ([A-Za-z0-9+/=]+) \| base64 -d \| sed "s/__TIP__/10\.0\.11\.20\/g" \| python3 -', rendered)
+    assert m, rendered[:120]
+    code = base64.b64decode(m.group(1)).decode()
+    compile(code, 'rfi_payload', 'exec')
+    assert b'fi/index.php' in code.encode() and b'shell.txt' in code.encode()
+
+    class R:
+        def __init__(self, rc, out):
+            self.rc, self.out = rc, out
+        def __call__(self, command, timeout=None):
+            return self.rc, self.out   # execute_step 约定 run_command -> (rc, output)
+
+    class FakeStep:
+        seq = 1
+        action_name = 'ExploitRemoteService'
+        params = {'exploit_id': 'dvwa-rfi'}
+        target_ip = '10.0.11.20'
+
+    res = ae.execute_step(FakeStep(), entry_full, {'target_ip': '10.0.11.20'}, R(0, 'uid=33(www-data) gid=33(www-data)'))
+    assert res.actual == 'SUCCESS', res
+    res = ae.execute_step(FakeStep(), entry_full, {'target_ip': '10.0.11.20'}, R(0, 'FI-PAGE-END'))
+    assert res.actual == 'FAIL', res
