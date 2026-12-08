@@ -49,7 +49,7 @@ input[type=text],select{width:100%;padding:7px 10px;background:var(--bg);color:v
 .empty{color:var(--fg2);text-align:center;padding:28px}
 .note{padding:0 24px 8px;color:var(--fg2);font-size:12px}
 </style>
-<link rel="stylesheet" href="/static/workbench.css?v=20261201-1">
+<link rel="stylesheet" href="/static/workbench.css?v=20261208-4">
 <script>if(window.self!==window.top)document.documentElement.classList.add('embedded');</script>
 <script defer src="/static/workbench.js?v=20261201-1"></script>
 </head>
@@ -65,11 +65,26 @@ input[type=text],select{width:100%;padding:7px 10px;background:var(--bg);color:v
 <nav class="nav" aria-label="工作区导航"><a class="nav-home" href="/">CORE BRIDGE</a><a href="/static/target-admin.html">镜像管理</a><a class="on" aria-current="page" href="/static/containers.html">容器管理</a><a href="/static/instances.html">节点模板</a><a href="/static/topologies.html">拓扑管理</a><a href="/static/monitor.html">数据监测</a><a href="/static/audit.html">审计日志</a></nav>
 <div class="table-wrap">
 <table>
-<thead><tr><th>容器名</th><th>镜像</th><th>状态</th><th>操作</th></tr></thead>
-<tbody id="ctList"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody>
+<thead><tr><th style="width:36px"><input type="checkbox" id="ctAll" aria-label="全选本列表" title="全选 / 清空本列表" onclick="ctAll(this)"></th><th>容器名</th><th>镜像</th><th>状态</th><th>操作</th></tr></thead>
+<tbody id="ctList"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody>
 </table>
 </div>
+<div id="ctBatchBar" class="batch-bar" style="display:none;margin:10px 24px" role="status"></div>
 <div class="note">此处管理独立容器。拓扑内的运行节点请在「运行拓扑」中管理；命令和终端操作可在审计日志中查询。</div>
+
+<!-- 批量删除确认 / 结果弹窗（每次批量删除都必须确认，2026-12-08 定稿） -->
+<div class="modal-bg" id="batchModal">
+<div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="batchModalTitle">
+<div class="modal-header">
+  <h3 id="batchModalTitle">批量删除容器</h3>
+  <button type="button" class="btn" onclick="hideModal('batchModal')">关闭</button>
+</div>
+<div class="modal-body"><div id="batchBody"></div></div>
+<div class="modal-footer">
+  <button class="btn" onclick="hideModal('batchModal')">取消</button>
+  <button class="btn danger" id="batchGo" onclick="ctBatchGo()">确认删除</button>
+</div>
+</div></div>
 
 <div class="execout" id="execOut"></div>
 <div class="execbar" id="execBar">
@@ -141,14 +156,16 @@ async function api(method, path, body) {
 // ── 列表 ──
 async function loadContainers() {
   var tb = $('ctList');
-  tb.innerHTML = '<tr><td colspan="4" class="empty">加载中…</td></tr>';
+  tb.innerHTML = '<tr><td colspan="5" class="empty">加载中…</td></tr>';
   try {
     var items = await api('GET', '/containers/standalone');
-    if (!items.length) { tb.innerHTML = '<tr><td colspan="4" class="empty">暂无独立容器，点右上角「新建容器」</td></tr>'; return; }
+    if (!items.length) { tb.innerHTML = '<tr><td colspan="5" class="empty">暂无独立容器，点右上角「新建容器」</td></tr>'; renderCtBar(); return; }
     tb.innerHTML = items.map(function(c) {
       var up = c.status.indexOf('Up') === 0;
       var n = esc(c.name);
       return '<tr>'
+        + '<td><input type="checkbox" data-name="' + esc(c.name) + '" aria-label="选中 ' + n + '" title="勾选加入批量删除"'
+        + (ctPicked[c.name] ? ' checked' : '') + ' onclick="ctPick(this)"></td>'
         + '<td class="mono">' + n + '</td>'
         + '<td class="mono">' + esc(c.image) + '</td>'
         + '<td><span class="st ' + (up ? 'up' : 'down') + '">' + esc(c.status) + '</span></td>'
@@ -161,10 +178,70 @@ async function loadContainers() {
         + '<a class="danger" href="javascript:void(0)" onclick="ctDelete(\'' + n + '\')">删除</a>'
         + '</td></tr>';
     }).join('');
+    renderCtBar();
   } catch (e) {
     console.error(e);
-    tb.innerHTML = '<tr><td colspan="4" class="empty" style="color:#ef4444">✗ 加载失败: ' + esc(e.message) + '</td></tr>';
+    tb.innerHTML = '<tr><td colspan="5" class="empty" style="color:#ef4444">✗ 加载失败: ' + esc(e.message) + '</td></tr>';
   }
+}
+
+// ── 批量删除（2026-12-08）：勾选 + 浮条 + 每次必须确认 + 逐项执行 + 结果汇总 ──
+var ctPicked = {};        // name -> true
+var ctDeleting = false;
+function ctPick(box) {
+  var n = box.getAttribute('data-name');
+  if (box.checked) ctPicked[n] = true; else delete ctPicked[n];
+  renderCtBar();
+}
+function ctAll(master) {
+  document.querySelectorAll('#ctList input[type=checkbox][data-name]').forEach(function(b) {
+    b.checked = master.checked;
+    var n = b.getAttribute('data-name');
+    if (master.checked) ctPicked[n] = true; else delete ctPicked[n];
+  });
+  renderCtBar();
+}
+function renderCtBar() {
+  var names = Object.keys(ctPicked), bar = $('ctBatchBar');
+  if (!names.length) { bar.style.display = 'none'; return; }
+  bar.style.display = 'flex';
+  bar.innerHTML = '<span>' + (ctDeleting ? '正在删除 ' + names.length + ' 项…' : '已选 ' + names.length + ' 项') + '</span>'
+    + '<button class="btn" onclick="ctClear()">取消选择</button>'
+    + '<button class="btn danger" onclick="ctBatchAsk()">🗑 删除选中</button>';
+}
+function ctClear() {
+  if (ctDeleting) return;
+  ctPicked = {};
+  document.querySelectorAll('#ctList input[type=checkbox][data-name]').forEach(function(b) { b.checked = false; });
+  var all = $('ctAll'); if (all) all.checked = false;
+  renderCtBar();
+}
+function ctBatchAsk() {
+  if (ctDeleting) return;
+  var names = Object.keys(ctPicked);
+  if (!names.length) return;
+  var preview = names.slice(0, 5).join('、') + (names.length > 5 ? ' …等 ' + names.length + ' 项' : '');
+  $('batchBody').innerHTML = '<p>将删除以下 ' + names.length + ' 个容器：</p>'
+    + '<p style="word-break:break-all;background:var(--bg);padding:8px 10px;border-radius:6px;font-size:12px">' + esc(preview) + '</p>'
+    + '<p style="color:var(--warn)">运行中的容器将被强制删除。逐项执行；受保护或失败的项会保留并列出原因。</p>';
+  showModal('batchModal');
+}
+async function ctBatchGo() {
+  if (ctDeleting) return;
+  var names = Object.keys(ctPicked);
+  if (!names.length) { hideModal('batchModal'); return; }
+  ctDeleting = true; renderCtBar();
+  var go = $('batchGo'); go.disabled = true; go.textContent = '删除中…';
+  var ok = 0, fails = [];
+  for (var i = 0; i < names.length; i++) {
+    try { await api('DELETE', '/containers/standalone/' + encodeURIComponent(names[i])); ok++; }
+    catch (e) { fails.push(names[i] + '：' + e.message); }
+  }
+  ctDeleting = false; go.disabled = false; go.textContent = '确认删除';
+  ctPicked = {};
+  $('batchBody').innerHTML = '<p>批量删除完成：成功 ' + ok + ' / 失败 ' + fails.length + '</p>'
+    + (fails.length ? '<div style="max-height:240px;overflow:auto">' + fails.map(function(f) { return '<p style="color:var(--err);margin:4px 0">✗ ' + esc(f) + '</p>'; }).join('') + '</div>' : '');
+  loadContainers();
 }
 
 function ctStop(n)   { api('POST', '/containers/standalone/' + encodeURIComponent(n) + '/stop').then(function(){ toast('已停止 ✓', true); loadContainers(); }).catch(function(e){ toast(e.message, false); }); }

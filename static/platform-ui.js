@@ -157,5 +157,72 @@ window.Platform = (() => {
   function navigation(active){const nav=document.querySelector('nav.nav');if(!nav)return;nav.replaceChildren(el('a',{href:'/',class:'nav-home'},'CORE BRIDGE'),...[['overview.html','概览'],['target-admin.html','镜像管理'],['containers.html','容器管理'],['instances.html','节点模板'],['topologies.html','拓扑管理'],['monitor.html','数据监测'],['audit.html','审计日志']].map(([page,name])=>el('a',{href:'/static/'+page,class:page===active?'on':'','aria-current':page===active?'page':null},name)));}
   function describe(value){if(value===null||value===undefined)return '无';if(Array.isArray(value))return value.map(describe).join('；');if(typeof value==='object')return Object.entries(value).map(([key,item])=>key+'：'+describe(item)).join('；');return String(value);}
   function describeText(text){try{return describe(JSON.parse(text));}catch{return String(text);}}
-  return {clone,el,api,button,field,input,select,checkbox,table,notice,localMessage,modal,fields,download,downloadConfig,ports,keyValues,navigation,errorText,describe,describeText,guardNavigation,workspaceContext,replace,bytes};
+  /* ── 批量删除通用件（2026-12-08，用户定稿：每处批量删除都必须过确认弹窗）──
+     config: {keyOf(item), labelOf(item), deletable(item)->''|不可删原因, deleteOne(item)->Promise,
+              done() 刷新回调, hint 确认弹窗附加提示}
+     返回 {cell(item,rerender) 行选择框, headCell(items,rerender) 全选框, bar(rerender) 批量浮条,
+           clear() 清空选中, isEmpty()}。
+     执行语义：逐项调用 deleteOne（复用单删守卫与审计），部分成功——失败项汇总弹窗逐条列原因。 */
+  function batchDeleter(config) {
+    const picked = new Map();                    // key -> item 快照（含删除所需字段，列表刷新后仍可执行）
+    let running = false;
+    const reason = item => (config.deletable ? config.deletable(item) : '') || '';
+    function rerenderTick(rerender){ if (rerender) rerender(); }
+    function cell(item, rerender) {
+      const blocked = reason(item);
+      return el('input', {type:'checkbox',
+        'aria-label':'选中 ' + config.labelOf(item), disabled:!!blocked,
+        title:blocked || '勾选加入批量删除', checked:picked.has(config.keyOf(item)),
+        onchange:event => {if (running) {event.target.checked = picked.has(config.keyOf(item)); return;}
+          if (event.target.checked) picked.set(config.keyOf(item), item); else picked.delete(config.keyOf(item));
+          rerenderTick(rerender);}});
+    }
+    function headCell(items, rerender) {
+      const eligible = items.filter(item => !reason(item));
+      const allOn = eligible.length > 0 && eligible.every(item => picked.has(config.keyOf(item)));
+      return el('input', {type:'checkbox', 'aria-label':'全选本列表', checked:allOn,
+        title:'全选 / 清空本列表（不可删项自动跳过）',
+        onchange:event => {if (running) {event.target.checked = allOn; return;}
+          for (const item of eligible) event.target.checked ? picked.set(config.keyOf(item), item) : picked.delete(config.keyOf(item));
+          rerenderTick(rerender);}});
+    }
+    function bar(rerender) {
+      if (!picked.size) return null;
+      return el('div', {class:'batch-bar', role:'status'},
+        el('span', {}, running ? '正在删除 ' + picked.size + ' 项…' : '已选 ' + picked.size + ' 项'),
+        button('取消选择', () => {if (!running) {picked.clear(); rerenderTick(rerender);}}),
+        button('🗑 删除选中', () => run(rerender), true));
+    }
+    async function run(rerender) {
+      if (running || !picked.size) return;
+      const items = [...picked.values()];
+      const names = items.map(item => config.labelOf(item));
+      const preview = names.slice(0, 5).join('、') + (names.length > 5 ? ' …等 ' + names.length + ' 项' : '');
+      // 确认弹窗为硬要求：任何批量删除都必须先确认，无跳过通道
+      const box = modal('确认批量删除', el('div', {},
+        el('p', {}, '将删除以下 ' + items.length + ' 项：'),
+        el('p', {class:'mono batch-preview'}, preview),
+        el('p', {class:'notice'}, config.hint || '逐项执行；受保护（占用 / 被引用 / 非终态）的项会失败并保留，其余照常删除。')));
+      box.footer.append(button('取消', box.close), button('确认删除', async () => {
+        box.finish(); running = true; rerenderTick(rerender);
+        const results = [];
+        for (const item of items) {
+          try { await config.deleteOne(item); results.push({label:config.labelOf(item), ok:true}); }
+          catch (error) { results.push({label:config.labelOf(item), ok:false, error:error.message}); }
+        }
+        running = false;
+        const failed = results.filter(result => !result.ok);
+        const summary = el('div', {},
+          el('p', {class:'notice' + (failed.length ? '' : ' ok')},
+            '批量删除完成：成功 ' + (results.length - failed.length) + ' / 失败 ' + failed.length),
+          failed.length ? el('div', {class:'batch-failures'},
+            failed.map(result => el('p', {}, '✗ ' + result.label + '：' + result.error))) : null);
+        modal('批量删除结果', summary, [], () => {
+          picked.clear(); rerenderTick(rerender); if (config.done) config.done();
+        });
+      }, true));
+    }
+    return {cell, headCell, bar, clear:() => picked.clear(), isEmpty:() => !picked.size};
+  }
+  return {clone,el,api,button,field,input,select,checkbox,table,notice,localMessage,modal,fields,download,downloadConfig,ports,keyValues,navigation,errorText,describe,describeText,guardNavigation,workspaceContext,replace,bytes,batchDeleter};
 })();

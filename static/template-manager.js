@@ -19,7 +19,20 @@
     P.replace(app, el('header', {class:'page-heading'}, el('h1', {}, '节点模板')), templateTabs(templates),
       legacy.length ? el('details', {class:'template-section template-legacy'},
         el('summary', {}, '待修正的旧模板（' + legacy.length + '）'),
-        el('div', {class:'template-section-body'}, templateTable(legacy, '运行时', t => t.runtime_type || '未声明'))) : null);
+        el('div', {class:'template-section-body'}, templateList(legacy, '运行时', t => t.runtime_type || '未声明'))) : null);
+  }
+
+  // 批量删除（2026-12-08）：模板列表——逐项走单删接口，被引用/有历史的模板失败并保留。
+  // batcher 在列表容器级别创建（搜索/重渲不清空勾选）；返回带批量条的容器。
+  function templateList(templates, configLabel, configSummary) {
+    const batcher = P.batchDeleter({keyOf:t => t.name, labelOf:t => t.name,
+      deleteOne:t => api('/instances/' + encodeURIComponent(t.name), 'DELETE'), done:load,
+      hint:'有历史或拓扑引用的模板会被拒绝并保留，其余照常删除。'});
+    const area = el('div');
+    const rerender = () => P.replace(area, templateTable(templates, configLabel, configSummary, batcher, rerender),
+      batcher.bar(rerender));
+    rerender();
+    return area;
   }
 
   function templateTabs(templates) {
@@ -59,9 +72,13 @@
     const search = input(queries[type], value => {queries[type] = value; updateResults();}, 'search');
     search.placeholder = '按模板名称搜索';
     search.setAttribute('aria-label', '搜索模板');
+    const batcher = P.batchDeleter({keyOf:t => t.name, labelOf:t => t.name,
+      deleteOne:t => api('/instances/' + encodeURIComponent(t.name), 'DELETE'), done:load,
+      hint:'有历史或拓扑引用的模板会被拒绝并保留，其余照常删除。'});
+    const batchArea = el('div');
     panel.append(el('div', {class:'template-toolbar'},
       el('div', {class:'template-search'}, search, status),
-      button(createNames[type], () => edit(null, type), true)), body);
+      button(createNames[type], () => edit(null, type), true)), batchArea, body);
     const configLabel = type === 'docker' ? '镜像' : '节点型号';
     const configSummary = type === 'docker' ? t => t.image_tag || '—' : t => {
       const model = t.model || 'bare';
@@ -71,13 +88,14 @@
       const keyword = queries[type].trim().toLowerCase();
       const matches = keyword ? templates.filter(t => t.name.toLowerCase().includes(keyword)) : templates;
       status.textContent = keyword ? matches.length + ' 条匹配 / 共 ' + templates.length + ' 个模板' : templates.length + ' 个模板';
-      body.replaceChildren(matches.length ? templateTable(matches, configLabel, configSummary)
+      P.replace(body, matches.length ? templateTable(matches, configLabel, configSummary, batcher, updateResults)
         : el('p', {class:'muted template-empty'}, keyword ? '没有匹配的模板' : '暂无' + typeNames[type]));
+      P.replace(batchArea, batcher.bar(updateResults));
     }
     updateResults();
   }
 
-  function templateTable(templates, configLabel, configSummary) {
+  function templateTable(templates, configLabel, configSummary, batcher, rerender) {
     const rows = templates.map(t => {
       const url = '/instances/' + encodeURIComponent(t.name);
       const actions = el('div', {class:'actions'},
@@ -90,9 +108,9 @@
       const name = el('div', {}, t.name, t.migration_error ? el('small', {class:'template-migration muted'}, t.migration_error) : null);
       const services = (Array.isArray(t.services) ? t.services : []).filter(Boolean)
         .map(s => el('div', {}, s.service_name || s.name, s.mode_name ? ' / ' + s.mode_name : ''));
-      return [name, configSummary(t), services.length ? el('div', {}, services) : '—', String(t.version || '未迁移'), actions];
+      return [batcher.cell(t, rerender), name, configSummary(t), services.length ? el('div', {}, services) : '—', String(t.version || '未迁移'), actions];
     });
-    return table(['模板', configLabel, '默认服务', '固定修订', '操作'], rows);
+    return table([batcher.headCell(templates, rerender), '模板', configLabel, '默认服务', '固定修订', '操作'], rows);
   }
 
   async function edit(original, type) {

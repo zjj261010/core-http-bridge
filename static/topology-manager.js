@@ -9,6 +9,17 @@
   let current = null, definition = null, dirty = false, selected = null, selectedLink = null;
   let view = 'edit', context = null, connect = false, firstEndpoint = null, optionsToken = 0;
   let query = '', filter = 'all', paletteQuery = '', auxiliary = false, opening = 0;
+  // 拓扑列表批量删除（2026-12-08）：已保存配置 + 历史记录可勾选；活动会话不可（详情里停止后删）。
+  // batcher 在模块级创建——列表刷新/筛选重渲不清空勾选；逐项走单删接口，活跃部署 409 失败并保留。
+  const listBatcher = P.batchDeleter({
+    keyOf:item => item.kind + ':' + (item.kind === 'history' ? item.run?.deployment_id : item.record?.topology_id),
+    labelOf:item => item.name + (item.kind === 'history' ? '（历史）' : ''),
+    deletable:item => item.kind === 'session' ? '活动会话请打开后在详情里停止并删除' : '',
+    deleteOne:item => item.kind === 'history'
+      ? api('/deployments/' + encodeURIComponent(item.run.deployment_id), 'DELETE')
+      : api('/topologies/' + encodeURIComponent(item.record.topology_id), 'DELETE'),
+    done:refresh,
+    hint:'历史记录里的活跃部署会被拒绝并保留；删除已保存配置后，现有会话与运行历史继续保留。'});
   const paletteGroups = [
     {kind:'docker', label:'Docker 模板', state:{open:true, scrollTop:0}},
     {kind:'netns', label:'原生模板', state:{open:true, scrollTop:0}},
@@ -181,16 +192,21 @@
     const search = input(query, value => { query = value; updateCards(); }); search.placeholder = '按名称搜索';
     const choice = select([['all','全部拓扑'],['saved','已保存配置'],['session','未保存的活动会话'],['history','历史拓扑']], filter, value => {filter = value; updateCards();});
     const container = el('div', {class:'topology-cards'});
+    const batchArea = el('div');
     app.append(el('section', {class:'topology-panel'},
       panelHeader('拓扑列表', el('span', {class:'muted'}, data.topologies.length + ' 个保存配置 · ' + data.sessions.length + ' 个活动会话')),
       el('div', {class:'topology-list-controls'},
         el('div', {class:'form-grid topology-list-filters'}, field('搜索拓扑', search), field('显示范围', choice)),
-        el('small', {class:'muted'}, '状态更新 ' + stamp(data.updated_at))),
+        el('small', {class:'muted'}, '状态更新 ' + stamp(data.updated_at)),
+        batchArea),
       el('div', {class:'topology-panel-body'}, container)));
     function updateCards() {
       const visible = entries.filter(item => (filter === 'all' || item.kind === filter) && item.name.toLowerCase().includes(query.toLowerCase()));
       container.replaceChildren(...visible.map(item => {
-        const card = el('article', {class:'topology-card'}, el('div', {class:'page-heading'}, el('h3', {}, item.name),
+        const pickable = item.kind !== 'session';
+        const card = el('article', {class:'topology-card'}, el('div', {class:'page-heading'},
+          pickable ? listBatcher.cell(item, updateCards) : null,
+          el('h3', {}, item.name),
           el('span', {class:'tag ' + (item.session?.state === 4 ? 'ok' : 'ot')}, item.status)),
           el('p', {class:'muted'}, (item.kind === 'saved' ? '已保存配置' : item.kind === 'session' ? '未保存配置 · 会话 ' + item.session.id : '历史配置') + ' · ' + item.nodes + ' 个节点'),
           el('p', {class:'muted'}, '更新于 ' + stamp(item.time)));
@@ -208,6 +224,7 @@
         card.append(actions); return card;
       }));
       if (!visible.length) container.append(el('div', {class:'empty'}, entries.length ? '没有匹配的拓扑，请调整筛选。' : '还没有拓扑。点击“新建拓扑”添加节点，或导入已有文件。'));
+      P.replace(batchArea, listBatcher.bar(updateCards));
     }
     updateCards();
     const history = historyPanel('全部运行历史');
@@ -874,18 +891,30 @@
           } catch (error) {P.localMessage(feedback, error.message, true);}
         }, true))),
       feedback, list));
+    // 凭据批量删除（2026-12-08）：勾选 + 一次确认；被活跃部署引用的凭据删除失败并保留
+    const credentialBatch = P.batchDeleter({keyOf:item => item.name, labelOf:item => item.name,
+      deleteOne:item => api('/realhosts/credentials/' + encodeURIComponent(item.name), 'DELETE'),
+      done:load,
+      hint:'被活跃部署引用的凭据会被拒绝并保留；删除后引用它的真机需重新选择凭据。'});
     async function load() {
       try {
         const result = await api('/realhosts/credentials');
-        const rows = (Array.isArray(result) ? result : result.data || []).map(item => {
-          const drop = button('删除', async () => {
-            if (!confirm('删除凭据“' + item.name + '”？被活跃部署引用时会拒绝。')) return;
-            try { await api('/realhosts/credentials/' + encodeURIComponent(item.name), 'DELETE'); P.notice('已删除'); load(); }
-            catch (error) { P.notice(error.message, true); }
+        const items = (Array.isArray(result) ? result : result.data || []);
+        const renderRows = () => {
+          const rows = items.map(item => {
+            const drop = button('删除', async () => {
+              if (!confirm('删除凭据“' + item.name + '”？被活跃部署引用时会拒绝。')) return;
+              try { await api('/realhosts/credentials/' + encodeURIComponent(item.name), 'DELETE'); P.notice('已删除'); load(); }
+              catch (error) { P.notice(error.message, true); }
+            });
+            return [credentialBatch.cell(item, renderRows), item.name, item.address || '—',
+              el('div', {class:'actions'}, button('查看公钥', () => showKey(item)), drop)];
           });
-          return [item.name, item.address || '—', el('div', {class:'actions'}, button('查看公钥', () => showKey(item)), drop)];
-        });
-        list.replaceChildren(el('h3', {}, '已登记凭据'), table(['凭据', '地址', '操作'], rows));
+          P.replace(list, el('h3', {}, '已登记凭据'),
+            table([credentialBatch.headCell(items, renderRows), '凭据', '地址', '操作'], rows),
+            credentialBatch.bar(renderRows));
+        };
+        renderRows();
       } catch (error) {P.localMessage(feedback, error.message, true); }
     }
     function showKey(item) {

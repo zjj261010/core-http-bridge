@@ -47,11 +47,19 @@
     })) : null;
   }
   let imageQuery='';
+  // 批量删除（2026-12-08）：镜像 / 导入任务记录——逐项走单删接口，占用中的镜像失败并保留
+  const imageBatch=P.batchDeleter({keyOf:im=>im.ref,labelOf:im=>im.ref,
+    deleteOne:im=>api('/targets/image/delete','POST',{ref:im.ref}),done:load,
+    hint:'已被容器或部署使用的镜像会被拒绝并保留，其余照常删除。'});
+  const jobBatch=P.batchDeleter({keyOf:job=>job.job_id,labelOf:job=>(job.created_at||'')+' · '+String(job.job_id||'').slice(0,12),
+    deletable:job=>['succeeded','failed','partial','interrupted'].includes(job.status)?'':'任务进行中，完成后才能删除',
+    deleteOne:job=>api('/jobs/'+job.job_id,'DELETE'),done:loadJobs,
+    hint:'只删除任务记录，不影响已导入的镜像；进行中的任务不可删。'});
   function renderInventory(){
     const area=document.getElementById('imageInventory');if(!area)return;
     const q=(imageQuery||'').trim().toLowerCase();
     const list=q?images.filter(im=>im.ref.toLowerCase().includes(q)):images;
-    area.replaceChildren(imageTable(list),
+    P.replace(area,imageTable(list),imageBatch.bar(renderInventory),
       el('p',{class:'muted'},q?('匹配 '+list.length+' / '+images.length+' 个镜像'):''));
   }
   async function load(){
@@ -59,11 +67,13 @@
     const search=input(imageQuery,()=>{imageQuery=search.value;renderInventory();});
     app.replaceChildren(el('header',{class:'page-heading'},el('div',{},el('h1',{},'镜像管理'),el('p',{class:'muted'},'声明镜像提供的完整服务，在模板与节点中选择实际启用项。')),button('导入',importImage,true)),
       el('div',{class:'form-grid'},field('搜索镜像（名称 / 标签）',search)),
-      el('div',{id:'imageInventory'},imageTable(images)),el('section',{id:'jobs',class:'surface'}));
+      el('div',{id:'imageInventory'}),el('section',{id:'jobs',class:'surface'}));
+    renderInventory();
     await loadJobs();
   }
   function imageTable(items){
-    return table(['镜像 / 标签','本地大小','导入时间','操作'],items.map(image=>[
+    return table([imageBatch.headCell(items,renderInventory),'镜像 / 标签','本地大小','导入时间','操作'],items.map(image=>[
+      imageBatch.cell(image,renderInventory),
       image.ref,P.bytes(image.size_bytes),image.import_time||'未记录',
       el('div',{class:'actions'},button('详情',()=>openImage(image.ref),true),button('导出',()=>exportImage(image.ref)),
         button('删除镜像',()=>removeImage(image.ref)))
@@ -73,27 +83,32 @@
   async function loadJobs(){
     clearTimeout(jobTimer);const area=document.getElementById('jobs');if(!area)return;
     const [jobs,exports]=await Promise.all([api('/jobs'),api('/image-services/exports')]);if(!area.isConnected)return;
-    const imports=table(['时间','状态 / 阶段','结果','操作'],jobs.slice().reverse().map(job=>{
-      const refs=Object.keys(job.result?.pieces?.image?.receipt?.images||{});
-      return [
-        job.created_at,(importStatus[job.status]||job.status)+' · '+(importStage[job.stage]||job.stage||'等待处理'),
-        el('div',{},job.message||'',Object.entries(job.result?.pieces||{}).map(([name,item])=>el('p',{},name+'：'+item.detail))),
-        el('div',{class:'actions'},
-          ['failed','partial','interrupted'].includes(job.status)?button('续办',()=>resumeImport(job)):
-            button('查看结果',()=>P.modal('任务结果',P.fields(job.result||{}),[button('刷新',loadJobs)])),
-          ['succeeded','failed','partial','interrupted'].includes(job.status)?button('删除任务',async()=>{if(!confirm('删除该导入任务记录？不影响已导入的镜像。'))return;await api('/jobs/'+job.job_id,'DELETE');await loadJobs();}):null,
-          refs.length === 1 ? button('打开镜像详情',()=>openImage(refs[0])) : null)
-      ];
-    }));
-    const exported=table(['镜像','状态 / 阶段','结果','操作'],exports.slice().reverse().map(job=>[
-      job.image_ref,job.state+' / '+(job.stage||'等待处理'),job.message||'',
-      job.state==='succeeded'?el('a',{href:job.download},'下载完整镜像包'):['failed','interrupted'].includes(job.state)?button('重新导出',()=>exportImage(job.image_ref,null,'full')):'后台处理中'
-    ]));
-    area.replaceChildren(el('h2',{},'导入任务'),imports,el('h2',{},'完整包导出任务'),exported);
+    const finished=jobs.filter(job=>['succeeded','failed','partial','interrupted'].includes(job.status));
+    const renderJobs=()=>{                    // 批量勾选的就地重渲（不重新拉数据，轮询才拉）
+      const imports=table([jobBatch.headCell(finished,renderJobs),'时间','状态 / 阶段','结果','操作'],jobs.slice().reverse().map(job=>{
+        const refs=Object.keys(job.result?.pieces?.image?.receipt?.images||{});
+        return [
+          jobBatch.cell(job,renderJobs),
+          job.created_at,(importStatus[job.status]||job.status)+' · '+(importStage[job.stage]||job.stage||'等待处理'),
+          el('div',{},job.message||'',Object.entries(job.result?.pieces||{}).map(([name,item])=>el('p',{},name+'：'+item.detail))),
+          el('div',{class:'actions'},
+            ['failed','partial','interrupted'].includes(job.status)?button('续办',()=>resumeImport(job)):
+              button('查看结果',()=>P.modal('任务结果',P.fields(job.result||{}),[button('刷新',loadJobs)])),
+            ['succeeded','failed','partial','interrupted'].includes(job.status)?button('删除任务',async()=>{if(!confirm('删除该导入任务记录？不影响已导入的镜像。'))return;await api('/jobs/'+job.job_id,'DELETE');await loadJobs();}):null,
+            refs.length === 1 ? button('打开镜像详情',()=>openImage(refs[0])) : null)
+        ];
+      }));
+      const exported=table(['镜像','状态 / 阶段','结果','操作'],exports.slice().reverse().map(job=>[
+        job.image_ref,job.state+' / '+(job.stage||'等待处理'),job.message||'',
+        job.state==='succeeded'?el('a',{href:job.download},'下载完整镜像包'):['failed','interrupted'].includes(job.state)?button('重新导出',()=>exportImage(job.image_ref,null,'full')):'后台处理中'
+      ]));
+      P.replace(area,el('h2',{},'导入任务'),imports,jobBatch.bar(renderJobs),el('h2',{},'完整包导出任务'),exported);
+    };
+    renderJobs();
     const importing=jobs.some(job=>['queued','running'].includes(job.status));
     if(area.dataset.importing==='true' && !importing){
       const data=await api('/targets');
-      if(area.isConnected){images=data.images;document.getElementById('imageInventory').replaceChildren(imageTable(images));}
+      if(area.isConnected){images=data.images;renderInventory();}
     }
     area.dataset.importing=String(importing);
     if(importing||exports.some(job=>['queued','running'].includes(job.state)))jobTimer=setTimeout(()=>loadJobs().catch(error=>P.notice(error.message,true)),2000);

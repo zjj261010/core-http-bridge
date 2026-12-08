@@ -286,3 +286,11 @@ td.empty::before { content: '◇'; display: block; margin-bottom: 9px; color: #9
 
 .bridge-page .controls { flex-wrap: wrap; }
 .bridge-page .section { overflow-x: auto; }
+
+/* ── 批量删除（2026-12-08）：浮条 + 结果汇总 ── */
+.batch-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 8px 14px; margin: 8px 0; border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: 8px; background: var(--bg2); }
+.batch-bar > span:first-child { font-weight: 600; }
+.batch-preview { font-size: 12px; word-break: break-all; background: var(--muted); padding: 6px 10px; border-radius: 6px; }
+.batch-failures { max-height: 240px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px; }
+.batch-failures p { color: var(--err); margin: 4px 0; font-size: 13px; }
+.notice.ok { color: var(--ok); }
