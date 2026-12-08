@@ -911,8 +911,8 @@
               el('div', {class:'actions'}, button('查看公钥', () => showKey(item)), drop)];
           });
           P.replace(list, el('h3', {}, '已登记凭据'),
-            table([credentialBatch.headCell(items, renderRows), '凭据', '地址', '操作'], rows),
-            credentialBatch.bar(renderRows));
+            credentialBatch.bar(renderRows),
+            table([credentialBatch.headCell(items, renderRows), '凭据', '地址', '操作'], rows));
         };
         renderRows();
       } catch (error) {P.localMessage(feedback, error.message, true); }

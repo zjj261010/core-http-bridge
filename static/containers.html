@@ -63,13 +63,13 @@ input[type=text],select{width:100%;padding:7px 10px;background:var(--bg);color:v
   </div>
 </div>
 <nav class="nav" aria-label="工作区导航"><a class="nav-home" href="/">CORE BRIDGE</a><a href="/static/target-admin.html">镜像管理</a><a class="on" aria-current="page" href="/static/containers.html">容器管理</a><a href="/static/instances.html">节点模板</a><a href="/static/topologies.html">拓扑管理</a><a href="/static/monitor.html">数据监测</a><a href="/static/audit.html">审计日志</a></nav>
+<div id="ctBatchBar" class="batch-bar" style="margin:10px 24px 0" role="status"></div>
 <div class="table-wrap">
 <table>
 <thead><tr><th style="width:36px"><input type="checkbox" id="ctAll" aria-label="全选本列表" title="全选 / 清空本列表" onclick="ctAll(this)"></th><th>容器名</th><th>镜像</th><th>状态</th><th>操作</th></tr></thead>
 <tbody id="ctList"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody>
 </table>
 </div>
-<div id="ctBatchBar" class="batch-bar" style="display:none;margin:10px 24px" role="status"></div>
 <div class="note">此处管理独立容器。拓扑内的运行节点请在「运行拓扑」中管理；命令和终端操作可在审计日志中查询。</div>
 
 <!-- 批量删除确认 / 结果弹窗（每次批量删除都必须确认，2026-12-08 定稿） -->

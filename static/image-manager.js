@@ -59,7 +59,7 @@
     const area=document.getElementById('imageInventory');if(!area)return;
     const q=(imageQuery||'').trim().toLowerCase();
     const list=q?images.filter(im=>im.ref.toLowerCase().includes(q)):images;
-    P.replace(area,imageTable(list),imageBatch.bar(renderInventory),
+    P.replace(area,imageBatch.bar(renderInventory),imageTable(list),
       el('p',{class:'muted'},q?('匹配 '+list.length+' / '+images.length+' 个镜像'):''));
   }
   async function load(){
@@ -102,7 +102,7 @@
         job.image_ref,job.state+' / '+(job.stage||'等待处理'),job.message||'',
         job.state==='succeeded'?el('a',{href:job.download},'下载完整镜像包'):['failed','interrupted'].includes(job.state)?button('重新导出',()=>exportImage(job.image_ref,null,'full')):'后台处理中'
       ]));
-      P.replace(area,el('h2',{},'导入任务'),imports,jobBatch.bar(renderJobs),el('h2',{},'完整包导出任务'),exported);
+      P.replace(area,el('h2',{},'导入任务'),jobBatch.bar(renderJobs),imports,el('h2',{},'完整包导出任务'),exported);
     };
     renderJobs();
     const importing=jobs.some(job=>['queued','running'].includes(job.status));
