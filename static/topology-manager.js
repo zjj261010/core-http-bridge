@@ -776,6 +776,7 @@
     const subnet = field('转发网段（留空自动推导）', input(source.forward_subnet || '', value => {
       value.trim() ? (source.forward_subnet = value.trim()) : delete source.forward_subnet; changed();
     }));
+    subnet.append(el('small', {class:'muted'}, '宿主网关自动取网段内首个空闲地址（优先 .1，被节点占用则顺延）；真机地址不得落在拓扑编址网段内，保存时会校验'));
     // select 单独持有：field() 返回的是 <label>，对 label 做 replaceChildren 会连标签文字一起替换掉
     const credentialSelect = select([], source.credential || '', value => {source.credential = value; changed();});
     const credential = field('凭据（隧道模式，须已生成）', credentialSelect);
@@ -788,7 +789,7 @@
 
     // ── 模式相关区：说明文字 + 凭据行。切换模式只更新这一块，不整页 render（避免面板重建/滚动跳顶/焦点丢失）──
     const MODE_HELP = {
-      tunnel: '隧道模式：经 SSH 隧道接入（走 22 端口，跨公网可用）。需先生成密钥凭据（本面板下方「管理真机凭据」），并把公钥装到真机的 root ~/.ssh/authorized_keys。部署时平台自动起隧道并配好真机侧路由。',
+      tunnel: '隧道模式：经 SSH 隧道接入（走 22 端口，跨公网可用）。需先生成密钥凭据（本面板下方「管理真机凭据」），并把公钥装到真机的 root ~/.ssh/authorized_keys。部署时平台自动起隧道并配好真机侧路由。仿真节点访问真机：地址在真机网卡上时用真实地址直达；云主机 EIP 型公网地址不在网卡上，节点侧走隧道对端地址（见接管状态 tunnel_remote）。',
       routed: '路由模式：内网直连转发，不建隧道（须真机与平台宿主 IP 互通）。无需凭据，但要在真机上加一条回程路由：ip route add <转发网段> via <平台宿主IP>。',
     };
     const modeHelp = el('p', {class:'muted real-host-mode-help'}, MODE_HELP[source.mode || 'tunnel']);

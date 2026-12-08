@@ -28,7 +28,9 @@ MODES = ('tunnel', 'routed')
 CHAIN = 'DRILL_REALHOST'          # iptables 自定义链（与 Docker 规则区隔离）
 TUNNEL_BASE = '10.250.0.0/16'     # 隧道点对点网段池，每台真机一个 /30
 TUN_NUMBER_OFFSET = 1             # tun 编号偏移：序号 0 → tun1（tun0 留给人工排障，勿占）
-FORWARD_HOST_SUFFIX = 1           # 宿主侧 veth 在转发网段内取的末位（.1）
+FORWARD_HOST_SUFFIX = 1           # 宿主网关在转发网段内的起始偏移（.1 起，被占则顺延避让）
+ROUTE_TABLE_BASE = 10001          # 隧道策略路由表基号（按真机序号 +index；避开 local/main/default）
+RULE_PRIORITY = 20000             # ip rule 优先级：先于 main(32766)，晚于 local(0)
 RUN_TIMEOUT = 25                  # 单条宿主命令限时（秒）
 PING_COUNT, PING_WAIT = 2, 1      # 可达性探测参数
 
@@ -104,6 +106,38 @@ def validate_hosts(definition: dict) -> list[dict]:
             except ValueError as exc:
                 raise RealhostError(f'{name}：forward_subnet 不是合法网段（须为网络地址，如 10.0.11.0/24）') from exc
         out.append(host)
+
+    # ── 编址重叠校验（撞车三面，保存时静态拦截）──
+    ifaces = _link_ifaces(definition)
+    name_of = {str(n['id']): (n.get('name') or n['id']) for n in definition.get('nodes') or []}
+    networks = []
+    for node_id, ip4, mask in ifaces:
+        if mask is None:
+            continue
+        try:
+            networks.append((node_id, ip4, ipaddress.ip_interface(f'{ip4}/{mask}').network))
+        except ValueError:
+            continue
+    if any(h['mode'] == 'tunnel' for h in out):
+        pool = ipaddress.ip_network(TUNNEL_BASE)
+        for node_id, ip4, network in networks:                      # R2：隧道池被仿真编址占用
+            if network.version == 4 and network.overlaps(pool):
+                raise RealhostError(f'拓扑编址网段 {network}（节点 {name_of.get(str(node_id), node_id)}）'
+                                    f'与隧道地址池 {TUNNEL_BASE} 重叠——隧道点对点地址从该池分配，请更换仿真编址')
+    for h in out:
+        addr = ipaddress.ip_address(h['address'])
+        for node_id, ip4, network in networks:                      # R1：真机地址落在拓扑编址内
+            if addr.version != 4:
+                break
+            if addr == ipaddress.ip_address(ip4) or addr in network:
+                raise RealhostError(f"{h['name']}：真机地址 {h['address']} 与拓扑编址网段 {network}"
+                                    f'（节点 {name_of.get(str(node_id), node_id)} 接口）重叠——发往真机的包'
+                                    '会被节点路由/ARP 留在仿真网段内，请更换仿真编址或真机')
+        explicit = h.get('forward_subnet')                          # R3：手填网段与接入链路实际网段不一致
+        derived = forward_subnet_for(definition, h['attach_node'])
+        if explicit and derived and ipaddress.ip_network(explicit, strict=True) != ipaddress.ip_network(derived, strict=True):
+            raise RealhostError(f"{h['name']}：forward_subnet（{explicit}）与接入交换机链路网段（{derived}）不一致——"
+                                '宿主网关挂在接入交换机的网桥上，两网段不一致时回程路由与放行规则全部落空')
     return out
 
 
@@ -133,6 +167,37 @@ def forward_subnet_for(definition: dict, attach_node) -> str | None:
     return None
 
 
+def _link_ifaces(definition: dict) -> list[tuple]:
+    """全部链路接口的 (node_id, ip4, ip4_mask)——重叠校验与网关避让共用。"""
+    out = []
+    for link in definition.get('links') or []:
+        for key, node_key in (('iface1', 'node1_id'), ('iface2', 'node2_id')):
+            iface = link.get(key) or {}
+            if iface.get('ip4'):
+                out.append((link.get(node_key), iface['ip4'], iface.get('ip4_mask')))
+    return out
+
+
+def pick_forward_ip(network: ipaddress.IPv4Network, definition: dict, attach_node) -> str:
+    """宿主网关地址：从 FORWARD_HOST_SUFFIX 偏移起取网段内首个未被节点占用的地址。
+
+    ⚠ 不能固定取 .1——仿真编址习惯把网段 .1 给网关节点（fw=10.0.x.1），同一 L2 两个 .1
+    会 ARP 抢答，把既有网关搞坏。自动避让后实际取值随计划落 status；回程路由经
+    Plan.forward_ip 单一数据源自动跟随。网段编满（无空闲）报错。
+    """
+    used = set()
+    for node_id, ip4, _mask in _link_ifaces(definition):
+        try:
+            used.add(ipaddress.ip_address(ip4))
+        except ValueError:
+            continue
+    for offset in range(FORWARD_HOST_SUFFIX, network.num_addresses - 1):   # 跳过网络地址与广播地址
+        candidate = ipaddress.ip_address(int(network.network_address) + offset)
+        if candidate not in used:
+            return f'{candidate}/{network.prefixlen}'
+    raise RealhostError(f'转发网段 {network} 内已无空闲地址供宿主网关使用（节点编址占满）')
+
+
 @dataclass
 class Plan:
     """一台真机的接管计划（纯数据；takeover_cmds/teardown_cmds 只读它）"""
@@ -152,7 +217,8 @@ class Plan:
     tunnel_local: str | None = None       # tunnel：宿主端地址/30
     tunnel_remote: str | None = None      # tunnel：真机端地址
     credential: str | None = None         # tunnel：凭据名
-    return_route: str | None = None       # 须下发到仿真节点的回程路由（真机侧地址空间）
+    route_table: int | None = None        # tunnel：策略路由表号（来自仿真网段查表进隧道，不吸宿主自身流量）
+    node_routes: list = field(default_factory=list)   # 须下发到仿真节点的回程路由（真机侧地址空间）
     ssh_user: str = 'root'
     unit: str | None = None               # tunnel：systemd 瞬态单元名
     script: str | None = None             # tunnel：隧道脚本路径
@@ -174,7 +240,7 @@ def plan(definition: dict, host: dict, core_sid: int, index: int) -> Plan:
         raise RealhostError(f"{host['name']}：转发网段暂只支持 IPv4")
     if network.num_addresses < 4:
         raise RealhostError(f"{host['name']}：转发网段 {subnet} 过小")
-    forward_ip = f'{network.network_address + FORWARD_HOST_SUFFIX}/{network.prefixlen}'
+    forward_ip = pick_forward_ip(network, definition, host['attach_node'])
     p = Plan(key=key, name=host['name'], mode=host['mode'], address=host['address'], core_sid=int(core_sid),
              attach_node=int(host['attach_node']), bridge=f"b.{host['attach_node']}.{core_sid}",
              veth_host=f'rh{key}h', veth_bridge=f'rh{key}b', forward_subnet=subnet, forward_ip=forward_ip)
@@ -184,9 +250,11 @@ def plan(definition: dict, host: dict, core_sid: int, index: int) -> Plan:
         p.credential, p.ssh_user = host['credential'], host.get('ssh_user', 'root')
         p.unit = f'drill-rh-{key}'
         p.script = f'/tmp/drill-rh-{key}.sh'
-        p.return_route = p.tunnel_net                    # 仿真节点须能回到隧道对端
+        p.route_table = ROUTE_TABLE_BASE + index
+        # 仿真节点须能回到：隧道对端（真机→节点流量的源地址是隧道对端）+ 真机真实地址（节点主动访问用）
+        p.node_routes = [p.tunnel_net, f"{host['address']}/32"]
     else:
-        p.return_route = f"{host['address']}/32"          # routed：只对真机本身回程
+        p.node_routes = [f"{host['address']}/32"]         # routed：只对真机本身回程，不吞整段
     return p
 
 
@@ -206,6 +274,15 @@ def _ensure_rule(chain: str, *rule: str, insert: int | None = None) -> list[str]
     add = ' '.join(['iptables', '-w', '-I' if insert is not None else '-A', chain] + ([str(insert)] if insert is not None else []) + list(rule))
     check = ' '.join(['iptables', '-w', '-C', chain] + list(rule))
     return ['sh', '-c', f'{check} 2>/dev/null || {add}']
+
+
+def _rule_spec(p: Plan) -> str:
+    """策略路由规则参数：只吸"来自仿真网段"的包查独立表进隧道。
+
+    ⚠ 不能写主路由表（`ip route replace <真机地址> dev tun`）——那会把宿主自身的相关流量
+    （包括建隧道用的 ssh，源=公网 IP）也吸进隧道，隧道断后 ssh 永远走不通，死循环。
+    """
+    return f'from {p.forward_subnet} table {p.route_table} priority {RULE_PRIORITY}'
 
 
 def takeover_cmds(p: Plan) -> list[list[str]]:
@@ -232,6 +309,11 @@ def takeover_cmds(p: Plan) -> list[list[str]]:
         cmds += [
             _ensure_rule(CHAIN, '-i', p.tun, '-o', p.veth_host, '-j', 'ACCEPT'),
             _ensure_rule(CHAIN, '-i', p.veth_host, '-o', p.tun, '-j', 'ACCEPT'),
+            # 节点用真实地址访问真机（2026-12-08 实测缺口）：宿主主路由表会把该地址送公网口，
+            # 策略路由把来自仿真网段的包引进步路由表再进隧道；rule 先 del 再 add 保幂等
+            ['sh', '-c', f'ip rule del {_rule_spec(p)} 2>/dev/null; ip rule add {_rule_spec(p)}'],
+            ['ip', 'route', 'replace', p.address, 'via', p.tunnel_remote, 'dev', p.tun,
+             'table', str(p.route_table)],
         ]
     else:
         cmds += [
@@ -254,7 +336,9 @@ def teardown_cmds(p: Plan) -> list[list[str]]:
     if p.mode == 'tunnel':
         cmds += [['iptables', '-w', '-D', CHAIN, '-i', p.tun, '-o', p.veth_host, '-j', 'ACCEPT'],
                  ['iptables', '-w', '-D', CHAIN, '-i', p.veth_host, '-o', p.tun, '-j', 'ACCEPT'],
-                 ['systemctl', 'stop', p.unit], ['systemctl', 'reset-failed', p.unit]]
+                 ['systemctl', 'stop', p.unit], ['systemctl', 'reset-failed', p.unit],
+                 ['sh', '-c', f'ip rule del {_rule_spec(p)} 2>/dev/null; true'],   # 先停脚本再清，防其重建
+                 ['ip', 'route', 'del', p.address, 'table', str(p.route_table)]]   # 不存在则非零，容忍
     else:
         cmds += [['iptables', '-w', '-D', CHAIN, '-d', p.forward_subnet, '-j', 'ACCEPT'],
                  ['iptables', '-w', '-D', CHAIN, '-s', p.forward_subnet, '-j', 'ACCEPT']]
@@ -267,17 +351,30 @@ def teardown_cmds(p: Plan) -> list[list[str]]:
 
 
 def tunnel_script(p: Plan, key_path: str) -> str:
-    """生成隧道脚本正文（systemd 单元入口）：断线自愈循环；远端地址+路由随隧道重建。"""
+    """生成隧道脚本正文（systemd 单元入口）：断线自愈循环；远端地址+路由随隧道重建。
+
+    本端（宿主）配置同样自愈：tun 由 ssh 建立，断线重连后宿主侧地址与路由随旧 tun 一并消失，
+    heal 在隧道存活期间每 10s 重放（addr/route replace 幂等；tun 未就绪时 2>/dev/null 容忍）。
+    """
+    heal = (f"ip addr replace {p.tunnel_local} dev {p.tun} 2>/dev/null; "
+            f"ip link set {p.tun} up 2>/dev/null; "
+            f"ip route replace {p.address} via {p.tunnel_remote} dev {p.tun} table {p.route_table} 2>/dev/null")
     remote = (f"ip link set {p.tun} up && ip addr replace {p.tunnel_remote}/30 peer {p.tunnel_local.split('/')[0]} "
               f"dev {p.tun} && ip route replace {p.forward_subnet} via {p.tunnel_local.split('/')[0]}")
     return f"""#!/bin/bash
 # 由 core-http-bridge 生成（真机 {p.name} / 部署 {p.key}）——请勿手改，接管回收时删除
+ip rule del {_rule_spec(p)} 2>/dev/null
+ip rule add {_rule_spec(p)}
+heal() {{ {heal}; }}
 while true; do
   ssh -w {p.tun[3:]}:{p.tun[3:]} -o Tunnel=point-to-point \\
       -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \\
       -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \\
       -o ExitOnForwardFailure=yes -o BatchMode=yes -o ConnectTimeout=10 \\
-      -i {key_path} {p.ssh_user}@{p.address} '{remote}'
+      -i {key_path} {p.ssh_user}@{p.address} '{remote}' &
+  ssh_pid=$!
+  while kill -0 $ssh_pid 2>/dev/null; do heal; sleep 10; done
+  wait $ssh_pid
   ip addr flush dev {p.tun} 2>/dev/null
   sleep 5
 done
@@ -356,9 +453,11 @@ def return_route_cmds(p: Plan) -> list[str]:
 
     ⚠ 2026-12-08 集成实测踩坑：只配宿主侧与真机侧时，包能到节点但节点不知道往哪回——
     docker 节点只有直连网段路由、无默认网关，必须显式下发"真机侧网段 via 宿主 veth 地址"。
+    2026-12-08 补（第二次实测）：节点用真实地址访问真机同样缺路由——隧道模式补
+    真机地址 /32（/30 只覆盖隧道对端，真机→节点的源地址是对端，节点主动访问走 /32）。
     """
     gateway = p.forward_ip.split('/')[0]
-    return [f'ip route replace {p.return_route} via {gateway}']
+    return [f'ip route replace {route} via {gateway}' for route in p.node_routes]
 
 
 def takeover(definition: dict, hosts: list[dict], core_sid: int, node_command=None) -> list[dict]:
@@ -396,7 +495,16 @@ def takeover(definition: dict, hosts: list[dict], core_sid: int, node_command=No
 
 
 def _state_to_plan(state: dict) -> Plan:
-    return Plan(**{k: v for k, v in state.items() if k in Plan.__dataclass_fields__})
+    data = {k: v for k, v in state.items() if k in Plan.__dataclass_fields__}
+    if not data.get('node_routes') and state.get('return_route'):
+        data['node_routes'] = [state['return_route']]     # 12-08 首版持久化单条 return_route 的兼容
+    if data.get('mode') == 'tunnel' and not data.get('route_table'):
+        # 首版状态无 route_table——序号从 tun 编号反推（tun1→0），否则会生成 `table None` 坏命令
+        try:
+            data['route_table'] = ROUTE_TABLE_BASE + (int(str(data.get('tun', 'tun1'))[3:]) - TUN_NUMBER_OFFSET)
+        except ValueError:
+            pass
+    return Plan(**data)
 
 
 def teardown(states: list[dict], core_sid: int | None = None) -> list[dict]:

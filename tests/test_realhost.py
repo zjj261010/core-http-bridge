@@ -93,6 +93,67 @@ def test_plan_without_derivable_subnet_raises():
         rh.plan(d, host(), 3, 0)
 
 
+# ───────────── 宿主网关避让（.1 被网关节点占用是常见编址）─────────────
+
+def test_pick_forward_ip_avoids_node_gateway():
+    """.1 被 fw 占用（10.0.x.1 是惯用网关）→ 避让到首个空闲地址，不能 ARP 抢答"""
+    link = {'node1_id': 1, 'node2_id': 2, 'iface1': {}, 'iface2': {'ip4': '10.0.11.1', 'ip4_mask': 24}}
+    p = rh.plan(definition(links=[link]), host(), 7, 0)
+    assert p.forward_ip == '10.0.11.2/24'
+    assert rh.return_route_cmds(p)[-1] == 'ip route replace 106.14.183.121/32 via 10.0.11.2', \
+        '回程路由网关跟随避让后的地址'
+
+
+def test_pick_forward_ip_skips_consecutive_occupied():
+    """.1 .2 都被占 → 取 .3（按偏移顺序找首个空闲）"""
+    links = [{'node1_id': 1, 'node2_id': 2, 'iface1': {}, 'iface2': {'ip4': '10.0.11.1', 'ip4_mask': 24}},
+             {'node1_id': 1, 'node2_id': 3, 'iface1': {}, 'iface2': {'ip4': '10.0.11.2', 'ip4_mask': 24}}]
+    nodes = [{'id': 3, 'type': 'docker', 'name': '第二台', 'image': 'target-x:v1'}]
+    d = definition(nodes=[SWITCH, TARGET, *nodes], links=links)
+    assert rh.plan(d, host(), 7, 0).forward_ip == '10.0.11.3/24'
+
+
+def test_pick_forward_ip_exhausted_subnet_raises():
+    """/29 只有 6 个可用地址，全被节点占用 → 报错而非挤进广播位"""
+    links = [{'node1_id': 1, 'node2_id': 2 + i, 'iface1': {},
+              'iface2': {'ip4': f'10.0.11.{1 + i}', 'ip4_mask': 29}} for i in range(6)]
+    nodes = [{'id': 2 + i, 'type': 'docker', 'name': f'n{2 + i}', 'image': 'target-x:v1'} for i in range(6)]
+    d = {'schema_version': 2, 'name': 't', 'nodes': [SWITCH, *nodes], 'links': links,
+         'real_hosts': [host(forward_subnet='10.0.11.0/29')]}
+    with pytest.raises(rh.RealhostError, match='无空闲地址'):
+        rh.plan(d, host(forward_subnet='10.0.11.0/29'), 7, 0)
+
+
+# ───────────── 编址重叠校验（撞车三面，保存时拦截）─────────────
+
+def test_validate_rejects_real_address_in_topology_subnet():
+    """R1：真机地址落在仿真网段内——发往真机的包会被节点留在仿真网段"""
+    with pytest.raises(rh.RealhostError, match='重叠'):
+        rh.validate_hosts(definition(real_hosts=[host(address='10.0.11.99')]))
+    with pytest.raises(rh.RealhostError, match='重叠'):      # 与节点接口地址恰好相同
+        rh.validate_hosts(definition(real_hosts=[host(address='10.0.11.20')]))
+
+
+def test_validate_rejects_topology_uses_tunnel_pool():
+    """R2：仿真用了隧道池 10.250/16——宿主路由表两套覆盖（仅隧道模式真机在场时拦截）"""
+    link = {'node1_id': 1, 'node2_id': 2, 'iface1': {}, 'iface2': {'ip4': '10.250.1.5', 'ip4_mask': 24}}
+    with pytest.raises(rh.RealhostError, match='隧道地址池'):
+        rh.validate_hosts(definition(links=[link], real_hosts=[host()]))
+    out = rh.validate_hosts(definition(links=[link], real_hosts=[host(mode='routed')]))
+    assert out[0]['mode'] == 'routed', 'routed 不占用隧道池，不误伤'
+
+
+def test_validate_rejects_forward_subnet_mismatch():
+    """R3：手填 forward_subnet 与接入交换机链路实际网段不一致——回程与放行规则全落空"""
+    with pytest.raises(rh.RealhostError, match='不一致'):
+        rh.validate_hosts(definition(real_hosts=[host(forward_subnet='10.0.99.0/24')]))
+
+
+def test_validate_overlap_checks_pass_for_clean_definition():
+    out = rh.validate_hosts(definition(real_hosts=[host()]))
+    assert out[0]['address'] == '106.14.183.121' and out[0]['mode'] == 'tunnel'
+
+
 def test_tunnel_address_bounds():
     assert rh.tunnel_address(0) == ('10.250.0.0/30', '10.250.0.1/30', '10.250.0.2')
     assert rh.tunnel_address(1) == ('10.250.0.4/30', '10.250.0.5/30', '10.250.0.6')
@@ -119,6 +180,14 @@ def test_takeover_cmds_tunnel_is_self_contained_and_idempotent():
     assert sum('-j DRILL_REALHOST' in c for c in joined) == 1
     assert all(('-i tun1 -o rh7-rh1h' in c) or ('-i rh7-rh1h -o tun1' in c)
                for c in joined if c.startswith('iptables -w -C DRILL_REALHOST'))
+    # 策略路由：真机地址路由带 table 10001（进主路由表会吸走宿主自身 ssh 流量）；rule del;add 幂等
+    assert any(c == 'ip route replace 106.14.183.121 via 10.250.0.2 dev tun1 table 10001' for c in joined)
+    assert any('ip rule add from 10.0.11.0/24 table 10001 priority 20000' in c for c in joined)
+    assert not any(c.startswith('ip route replace 106.') and 'table' not in c for c in joined), \
+        '真机地址路由不得裸写主路由表'
+    # 策略路由在 tun 配置就绪之后（via 依赖隧道对端）
+    assert next(i for i, c in enumerate(joined) if 'ip rule add' in c) > \
+           next(i for i, c in enumerate(joined) if c == 'ip link set tun1 up')
 
 
 def test_takeover_cmds_routed_uses_subnet_rules():
@@ -160,6 +229,10 @@ def test_teardown_cmds_tolerant_and_reverses_takeover():
     assert 'ip link del rh7-rh1h' in joined            # veth 成对，删一端即两端消失
     assert 'iptables -w -D FORWARD -j DRILL_REALHOST' in joined
     assert 'iptables -w -X DRILL_REALHOST' in joined
+    assert any('ip rule del from 10.0.11.0/24 table 10001' in c for c in joined)
+    assert 'ip route del 106.14.183.121 table 10001' in joined
+    assert next(i for i, c in enumerate(joined) if 'ip rule del' in c) > \
+           next(i for i, c in enumerate(joined) if c == 'systemctl stop drill-rh-7-rh1'), '先停自愈脚本再清策略路由'
     assert not any(c.startswith('sysctl') for c in joined), '回收不动全局 ip_forward'
 
 
@@ -173,6 +246,14 @@ def test_tunnel_script_shape():
     assert 'ip addr replace 10.250.0.2/30 peer 10.250.0.1 dev tun1' in s
     assert 'ip route replace 10.0.11.0/24 via 10.250.0.1' in s   # 回程路由随隧道重建自愈
     assert 'while true; do' in s and 'BatchMode=yes' in s
+    # 断线自愈含宿主本端：tun 重连后地址清零，heal 重放地址+表路由（table 10001 只吸仿真网段流量）
+    assert 'heal() {' in s and 'ip addr replace 10.250.0.1/30 dev tun1' in s
+    assert 'ip route replace 106.14.183.121 via 10.250.0.2 dev tun1 table 10001' in s
+    assert 'ip rule add from 10.0.11.0/24 table 10001 priority 20000' in s
+    import re
+    host_side = [m for m in re.findall(r'ip route replace 106\.14\.183\.121[^;\\\n]*', s)]
+    assert host_side and all('table 10001' in m for m in host_side), \
+        '宿主侧真机地址路由必须走策略表，不得进主路由表（会吸走宿主自身 ssh 流量）'
     assert 'sshpass' not in s and 'Jackzhang' not in s, '凭据只走密钥，脚本不得含密码'
 
 
@@ -360,15 +441,18 @@ def test_ensure_reports_command_failure_without_raising_full(client, tmp_path, m
 
 # ───────────── 回程路由（2026-12-08 集成实测踩坑补）─────────────
 
-def test_return_route_tunnel_targets_tunnel_net():
+def test_return_route_tunnel_targets_tunnel_net_and_real_address():
+    """/30 覆盖隧道对端（真机→节点流量的源地址）；/32 覆盖真机真实地址（节点主动访问）"""
     p = rh.plan(definition(), host(), 7, 0)
-    assert p.return_route == '10.250.0.0/30'
-    assert rh.return_route_cmds(p) == ['ip route replace 10.250.0.0/30 via 10.0.11.1']
+    assert p.node_routes == ['10.250.0.0/30', '106.14.183.121/32']
+    assert rh.return_route_cmds(p) == ['ip route replace 10.250.0.0/30 via 10.0.11.1',
+                                       'ip route replace 106.14.183.121/32 via 10.0.11.1']
 
 
 def test_return_route_routed_targets_host_only():
     p = rh.plan(definition(), host(mode='routed'), 7, 0)
-    assert p.return_route == '106.14.183.121/32', 'routed 只对真机本身回程，不吞整段'
+    assert p.node_routes == ['106.14.183.121/32'], 'routed 只对真机本身回程，不吞整段'
+    assert p.route_table is None and rh.return_route_cmds(p) == ['ip route replace 106.14.183.121/32 via 10.0.11.1']
 
 
 def test_takeover_pushes_return_route_to_attach_segment_nodes():
@@ -383,11 +467,23 @@ def test_takeover_pushes_return_route_to_attach_segment_nodes():
         states = rh.takeover(definition(), rh.validate_hosts(definition(real_hosts=[host()])), 7,
                              node_command=channel)
         assert states[0]['ok'] is True
-        assert states[0]['return_routes'] == [{'node_id': 2, 'command': 'ip route replace 10.250.0.0/30 via 10.0.11.1',
-                                               'rc': 0, 'output': ''}]
-        channel.assert_called_once_with(2, 'ip route replace 10.250.0.0/30 via 10.0.11.1')
+        assert states[0]['return_routes'] == [
+            {'node_id': 2, 'command': 'ip route replace 10.250.0.0/30 via 10.0.11.1', 'rc': 0, 'output': ''},
+            {'node_id': 2, 'command': 'ip route replace 106.14.183.121/32 via 10.0.11.1', 'rc': 0, 'output': ''}]
+        assert channel.call_count == 2
+        channel.assert_any_call(2, 'ip route replace 106.14.183.121/32 via 10.0.11.1')
     finally:
         monkey.undo()
+
+
+def test_state_to_plan_migrates_legacy_single_route():
+    """12-08 首版持久化 return_route 单值、无 route_table——restore 路径须能迁移，不丢回程路由/不生成 table None"""
+    legacy = rh.plan(definition(), host(), 7, 0).to_dict()
+    legacy = {k: v for k, v in legacy.items() if k not in ('node_routes', 'route_table')} | {'return_route': '10.250.0.0/30'}
+    p = rh._state_to_plan(legacy)
+    assert p.node_routes == ['10.250.0.0/30']
+    assert p.route_table == 10001 and rh._rule_spec(p) == 'from 10.0.11.0/24 table 10001 priority 20000'
+    assert not any('table None' in ' '.join(c) for c in rh.teardown_cmds(p)), '迁移后命令清单不得含 table None'
 
 
 def test_takeover_without_channel_skips_routes():
