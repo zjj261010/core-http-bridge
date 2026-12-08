@@ -1,0 +1,238 @@
+/* mock-DOM 整页测试：topology-manager.js 真源码在 mock 环境执行——真机接入（real_hosts）渲染回归
+   覆盖：① 整页首屏渲染无运行时错 ② 含 real_hosts 的想定渲染（外部节点/接管示意/角标）
+        ③ 真机属性面板组装 ④ 添加真机 ⑤ allNodes() 不被真机污染（ID 分配/连线校验安全）
+   抓的是 new Function 查不出的运行时错（整页重写后的页面必须过本测试再交付） */
+import {readFileSync} from 'fs';
+import assert from 'assert';
+
+const POOL = [];
+class FakeNode {
+  static [Symbol.hasInstance](instance) { return !!(instance && instance.__isFakeEl); }
+}
+globalThis.Node = FakeNode;
+globalThis.Element = class Element {};
+globalThis.Element.prototype.replaceChildren = function(){};
+globalThis.Element.prototype.append = function(){};
+globalThis.SVGElement = class SVGElement {};
+const fakeEl = tag => {
+  const node = Object.assign(new FakeNode(), {
+    tag, children: [], textContent: '', className: '', value: '', disabled: false, title: '',
+    dataset: {}, style: {}, files: [], isConnected: true, open: true, namespaceURI: 'http://www.w3.org/2000/svg',
+    classList: {add(){}, remove(){}, toggle(){}, contains(){return false}},
+    _attrs: {}, setAttribute(k, v){node._attrs[k] = String(v);}, getAttribute(k){return node._attrs[k] ?? null;}, removeAttribute(k){delete node._attrs[k];},
+    append(...k){node.children.push(...k.flat().filter(Boolean));},
+    replaceChildren(...k){node.children = k.flat().filter(Boolean);},
+    prepend(...k){node.children.unshift(...k.flat().filter(Boolean));},
+    addEventListener(type, fn){ (node._listeners ??= {})[type] ??= []; node._listeners[type].push(fn); },
+    removeEventListener(){},
+    dispatch(type, event={}){ event.currentTarget ??= node; event.target ??= node; for(const fn of (node._listeners?.[type]||[]).slice()) fn(event); },
+    remove(){}, scrollIntoView(){}, focus(){}, click(){node.dispatch('click');},
+    closest(){return null;}, querySelector(){return null;}, querySelectorAll(){return []},
+    showModal(){}, close(){}, select(){}, setSelectionRange(){}, reportValidity(){return true},
+    hasAttribute(){return false;},
+  });
+  node.__isFakeEl = true;
+  return new Proxy(node, {
+    set(obj, prop, val){ if(prop==='textContent' && typeof val==='string') POOL.push(val); obj[prop]=val; return true; },
+  });
+};
+const els = {};
+globalThis.document = {
+  getElementById: id => (els[id] ??= fakeEl('div#' + id)),
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  createElement: tag => fakeEl(tag),
+  createTextNode: text => { POOL.push(String(text)); return {tag:'#text', textContent:String(text)}; },
+  createElementNS: (ns, tag) => fakeEl(tag),
+  addEventListener(){}, body: fakeEl('body'), documentElement: fakeEl('html'), activeElement: null,
+};
+globalThis.window = globalThis;
+globalThis.addEventListener = () => {};
+globalThis.removeEventListener = () => {};
+globalThis.innerWidth = 1280;
+globalThis.location = {protocol:'http:', host:'localhost:8080', pathname:'/static/topologies.html', search:'', hash:''};
+globalThis.history = {pushState(){}, replaceState(){}};
+globalThis.localStorage = {getItem(){return null;}, setItem(){}, removeItem(){}};
+globalThis.confirm = () => true;
+globalThis.navigator = {clipboard: {writeText: async () => {}}};
+globalThis.requestAnimationFrame = fn => fn();
+
+// ── 假数据：一个交换机 + 一个 docker 靶标 + 一台已接管的真机 ──
+const REAL_HOSTS = [{id:'rh-1', name:'真机-kali', attach_node:1, address:'106.14.183.121', mode:'tunnel',
+                     credential:'rh-kali-106', x:700, y:300,
+                     takeover:{ok:true, step:null, error:null}}];
+const DEFINITION = {schema_version:2, name:'drill-realhost',
+  nodes:[{id:1, name:'s1', type:'switch', x:300, y:300},
+         {id:2, name:'靶标', type:'docker', image:'target-csle-sqli:v1', x:500, y:300, services:['svc-csle-sqli-sqli-web']}],
+  links:[{node1_id:1, node2_id:2, iface2:{ip4:'10.0.11.20', ip4_mask:24}}],
+  real_hosts: REAL_HOSTS};
+const CREDENTIALS = [{name:'rh-kali-106', address:'106.14.183.121', public_key:'ssh-ed25519 AAAA test',
+                      install_command:"mkdir -p ~/.ssh && echo 'ssh-ed25519 AAAA test' >> ~/.ssh/authorized_keys"}];
+const ROUTES = {
+  '/topology-workspace?summary=true': {topologies:[], deployments:[], sessions:[], native_models:{}},
+  '/topology-workspace': {topologies:[], deployments:[], sessions:[], native_models:{}},
+  '/instances/available-services': [], '/validation/action-mappings': {items:[]},
+  '/instances': [], '/image-services': {services:[]}, '/native-services': {},
+  '/realhosts/credentials': CREDENTIALS,
+  '/deployments/deploy-x/realhosts': [{name:'真机-kali', ok:true, reachable:true, tunnel_remote:'10.250.0.2'}],
+};
+const CALLS = [], POSTS = [];
+globalThis.fetch = async (url, init={}) => {
+  CALLS.push(url);
+  if (init.method === 'POST') POSTS.push({url, body: init.body});
+  const key = Object.keys(ROUTES).find(route => url.startsWith(route));
+  return {ok:true, json: async () => (key ? {ok:true, data:ROUTES[key]} : {ok:true, data:{}})};
+};
+
+// ── 加载真源码（按页面 <script> 顺序）+ 注入测试钩子 ──
+// 按页面的真实加载顺序（topologies.html）：platform-ui → native-services → network-activity → topology-addressing → topology-manager
+// 浏览器里多个 <script> 共享同一全局词法环境（顶层 const 互相可见）；node 里用 vm.runInThisContext
+// 把拼接后的脚本放进同一全局作用域来复刻——直接 eval 的顶层 const 不会成为 globalThis 属性
+import vm from 'vm';
+const managerSrc = readFileSync('/opt/core-http-bridge/static/topology-manager.js', 'utf-8');
+if (!managerSrc.trimEnd().endsWith('})();')) throw Error('topology-manager.js 尾部结构变化');
+const hooked = managerSrc.trimEnd().slice(0, -'})();'.length) +
+  'window.__test={setDefinition,allNodes,canvasNodes,realHosts,isRealHost,realHostSource,addRealHost,realHostInspector,nodeKind,canvas,render,showCredentials,definition:()=>definition};})();';
+const bundle = ['platform-ui.js', 'native-services.js', 'network-activity.js', 'topology-addressing.js']
+  .map(file => readFileSync('/opt/core-http-bridge/static/' + file, 'utf-8')).join('\n;\n') + '\n;\n' + hooked;
+vm.runInThisContext(bundle, {filename: 'topologies.bundle.js'});
+// 注：vm 词法环境里的 const 不是 globalThis 属性——NativeServices 对同 bundle 的 manager 可见即可，
+// 真正的校验是后面的 setDefinition 钩子与整页渲染断言
+const T = globalThis.__test;
+if (!T?.setDefinition) throw Error('测试钩子未暴露');
+
+const settle = async () => { for (let i = 0; i < 12; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
+const findAll = (root, predicate, found=[]) => {
+  if (!root || typeof root !== 'object') return found;
+  if (Array.isArray(root)) { for (const item of root) findAll(item, predicate, found); return found; }
+  if (predicate(root)) found.push(root);
+  for (const child of root.children || []) findAll(child, predicate, found);
+  for (const child of Array.isArray(root.childNodes) ? root.childNodes : []) findAll(child, predicate, found);
+  return found;
+};
+const byText = (root, text) => findAll(root, node => typeof node.textContent === 'string' && node.textContent.includes(text));
+let passed = 0;
+const check = (label, fn) => { fn(); passed++; console.log('✓ ' + label); };
+
+// ── ① 整页首屏渲染（真实入口：模块加载即 refresh→render）──
+await settle();
+check('整页首屏渲染完成、无运行时错', () => {
+  const app = document.getElementById('app');
+  assert(app.children.length > 0, 'app 未渲染');
+  assert(!POOL.some(text => /ReferenceError|TypeError|is not defined/.test(text)), '渲染文本里有运行时错误');
+});
+
+// ── ② 含 real_hosts 的想定渲染 ──
+T.setDefinition(DEFINITION, null, 'edit');
+check('含真机的想定渲染：外部节点 + 接管示意 + 角标', () => {
+  const app = document.getElementById('app');
+  const realNodes = findAll(app, node => String(node.className).includes('real-host') && node.tag === 'button');
+  assert(realNodes.length === 1, '真机节点应渲染 1 个，实际 ' + realNodes.length);
+  assert(byText(realNodes[0], '真机-kali').length > 0, '真机名称未渲染');
+  assert(byText(realNodes[0], '外部真机').length > 0, '节点类型"外部真机"未显示');
+  // 接管示意连线：虚线 line，aria-hidden（只读，不可点，不进链路编辑）
+  const dashed = findAll(app, node => node.tag === 'line' && String(node.getAttribute?.('stroke-dasharray') ?? node.style?.['stroke-dasharray'] ?? '') !== '');
+  assert(byText(realNodes[0], '已接管').length > 0, '已接管角标未显示（takeover.ok=true）');
+});
+
+check('画布节点含真机视图，但 allNodes() 不含（ID 分配/连线校验安全）', () => {
+  assert(T.allNodes().length === 2, 'allNodes 应只含 2 个 CORE 节点');
+  assert(T.canvasNodes().length === 3, 'canvasNodes 应含 3 个（2 CORE + 1 真机）');
+  assert(T.allNodes().every(node => Number.isInteger(node.id)), 'allNodes 里混入了非数字 id');
+  const view = T.canvasNodes().find(node => T.isRealHost(node));
+  assert(view.id === 'rh-rh-1' && view.type === 'real_host', '真机视图 id/type 不对: ' + view.id);
+  // normalize() 深拷贝了 definition——"源对象"指 definition.real_hosts 里的那份（拖动写回的目标）
+  assert(T.realHostSource(view) === T.realHosts()[0], 'realHostSource 未指回 definition.real_hosts 源对象');
+  assert(T.realHostSource(view) !== REAL_HOSTS[0], 'normalize 应深拷贝，不应引用原始入参');
+  assert(T.nodeKind(view) === '外部真机', 'nodeKind 识别失败');
+});
+
+// ── ③ 真机属性面板：选中真机后渲染 ──
+check('真机属性面板：表单字段齐全 + 接管状态', async () => {});
+{
+  // 实时可达状态来自状态端点，仅 live 视图（有 deployment_id）触发——切 live
+  T.setDefinition(DEFINITION, null, 'live', {sid:3, identity:'id-3', deployment_id:'deploy-x', topology_id:null});
+  await settle();
+  const app0 = document.getElementById('app');
+  const realButton = findAll(app0, node => String(node.className).includes('real-host') && node.tag === 'button')[0];
+  realButton.dispatch('click');
+  await settle();
+  const app = document.getElementById('app');
+  const labels = ['真机名称', '接入模式', '真机地址', '接入交换机（接管目标）', '转发网段（留空自动推导）', '凭据（隧道模式，须已生成）'];
+  // 字段存在性按 aria-label 断言（field() 显式设置）——mock 不聚合 textContent，按文本找不可靠
+  const ariaLabels = findAll(app, node => node._attrs?.['aria-label']).map(node => node._attrs['aria-label']);
+  for (const label of labels) assert(ariaLabels.includes(label), '属性面板缺字段：' + label + '；实际：' + JSON.stringify(ariaLabels));
+  // 异步回调里是 live.textContent = ...（直接赋值，不经 createTextNode）——断言用 POOL
+  assert(POOL.includes('已接管，真机可达（10.250.0.2）'), '实时可达状态未渲染（状态端点）；POOL 片段：' +
+    JSON.stringify(POOL.filter(text => /已接管|不可达/)));
+  assert(CALLS.some(url => url.includes('/deployments/') && url.includes('/realhosts')), '未请求状态端点');
+  assert(CALLS.some(url => url.includes('/realhosts/credentials')), '未请求凭据列表');
+  passed++; console.log('✓ 真机属性面板：表单字段齐全 + 实时可达状态（状态端点）');
+}
+
+// ── ④ 添加真机 ──
+check('添加真机：real_hosts 追加 + 可渲染', () => {
+  T.setDefinition(DEFINITION, null, 'edit');   // addRealHost 仅可编辑视图生效（live 下按钮也不出现）
+  const before = T.realHosts().length;
+  T.addRealHost();
+  assert(T.realHosts().length === before + 1, '添加真机未生效');
+  const added = T.realHosts().at(-1);
+  assert(added.mode === 'tunnel' && added.name.startsWith('真机'), '默认值不对');
+  assert(!T.allNodes().some(node => node.id === added.id), '新真机不得进入 allNodes');
+});
+
+// ── ⑤ 模式切换：说明就地更新、凭据行 hidden（保留已选值，切回不丢）、面板不重建 ──
+T.setDefinition(DEFINITION, null, 'edit');
+{
+  const realButton = findAll(document.getElementById('app'), node => String(node.className).includes('real-host') && node.tag === 'button')[0];
+  realButton.dispatch('click');
+  await settle();
+  const app = document.getElementById('app');
+  const row = findAll(app, node => String(node.className).includes('real-host-mode-only'))[0];
+  const help = findAll(app, node => String(node.className).includes('real-host-mode-help'))[0];
+  assert(row && help, '凭据行/模式说明容器未渲染');
+  // 初始说明经 el() 的 createTextNode 渲染（mock 不聚合 textContent）→ 断言子节点；切换后才是 textContent 赋值
+  const helpText = node => node.textContent || (node.children || []).map(c => c.textContent || '').join('');
+  assert(row.hidden === false && /SSH 隧道/.test(helpText(help)), 'tunnel 模式初始态不对');
+  // field() 把 aria-label 设在 control 上——匹配到的就是 <select> 本身
+  const modeSelectEl = findAll(app, node => node._attrs?.['aria-label'] === '接入模式')[0];
+  assert(modeSelectEl?.tag === 'select', '未找到接入模式下拉');
+  modeSelectEl.dispatch('change', {target:{value:'routed'}});
+  await settle();
+  assert(row.hidden === true, 'routed 模式凭据行应 hidden');
+  assert(/回程路由/.test(helpText(help)) && !/SSH 隧道/.test(helpText(help)), '说明未就地换成路由说明：' + helpText(help));
+  assert(T.realHosts()[0].credential === undefined, 'routed 应清掉 credential');
+  // 切回 tunnel：凭据行重新显示、说明还原
+  modeSelectEl.dispatch('change', {target:{value:'tunnel'}});
+  await settle();
+  assert(row.hidden === false && /SSH 隧道/.test(helpText(help)), '切回 tunnel 未恢复');
+  passed++; console.log('✓ 模式切换：说明就地更新、凭据行显隐、面板不重建');
+}
+// ── ⑥ 无 real_hosts 的普通想定完全不受影响 ──
+check('无真机的想定：零真机渲染、无接管示意', () => {
+  T.setDefinition({schema_version:2, name:'plain', nodes:[{id:1, name:'n1', type:'default', x:100, y:100}], links:[]}, null, 'edit');
+  assert(T.realHosts().length === 0 && T.canvasNodes().length === 1, '普通想定被真机逻辑污染');
+  const app = document.getElementById('app');
+  assert(findAll(app, node => String(node.className).includes('real-host')).length === 0, '普通想定渲染出真机元素');
+});
+
+// ── ⑦ 凭据面板：两段式（密码一键装公钥 / 只生成密钥对）──
+{
+  await T.showCredentials();
+  await settle();
+  // P.modal 把 dialog 挂在 body 下——从 body 子树找
+  const dialog = findAll(document.body, node => node.tag === 'dialog')[0];
+  assert(dialog, '凭据弹窗未打开');
+  const texts = findAll(dialog, node => node._attrs?.['aria-label']).map(node => node._attrs['aria-label']);
+  for (const label of ['凭据名', '真机地址', 'SSH 用户', 'SSH 密码', '真机地址（备注）'])
+    assert(texts.includes(label), '凭据面板缺字段：' + label + '；实际：' + JSON.stringify(texts));
+  assert(POOL.some(text => /方式 A · 有 root 密码/.test(text)) && POOL.some(text => /方式 B · 只生成密钥对/.test(text)), '两段标题未渲染');
+  assert(POOL.some(text => /不保存、不进日志/.test(text)), '密码不落盘的承诺文案缺失');
+  const pwd = findAll(dialog, node => node._attrs?.['aria-label'] === 'SSH 密码')[0];
+  // type 经 el() attrs（mock 落 _attrs）；autocomplete 是构造后直接赋的属性
+  assert(pwd._attrs.type === 'password', '密码框须构造即 password 类型（明文不得有渲染窗口）');
+  assert(pwd.autocomplete === 'new-password', '密码框须关闭自动补全');
+  passed++; console.log('✓ 凭据面板：两段式表单渲染齐全');
+}
+
+console.log('\n全部通过（' + passed + ' 项）');

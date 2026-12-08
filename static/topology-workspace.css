@@ -87,3 +87,13 @@
   .topology-workspace,.topology-cards{grid-template-columns:minmax(0,1fr)}
   .topology-inspector{grid-column:auto}
 }
+
+/* 真机接入（外部真机节点：虚线框 + 状态角标；与 CORE 节点视觉区分） */
+.canvas-node.real-host { border-style: dashed; border-color: #38bdf8; background: rgba(14, 165, 233, .08); }
+.real-host-badge { position: absolute; right: -6px; top: -8px; font-size: 10px; line-height: 1.4; padding: 0 5px;
+  border-radius: 8px; background: #64748b; color: #fff; white-space: nowrap; }
+.real-host-badge.ok { background: #16a34a; }
+.real-host-badge.fail { background: #dc2626; }
+/* 属性面板：模式说明紧跟模式下拉；凭据行按模式显隐（hidden 时不占位） */
+.real-host-mode-help { margin: 2px 0 8px; line-height: 1.5; }
+.real-host-mode-only[hidden] { display: none; }

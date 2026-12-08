@@ -17,6 +17,13 @@
   P.navigation('topologies.html');
   const message = () => el('div', {'aria-live':'polite'});
   const allNodes = () => [...(definition?.nodes || []), ...(definition?.wlans || [])];
+  // 真机接入（docs/真机接入拓扑-开发方案.md）：real_hosts 是想定的独立段，不是 CORE 节点——
+  // 永不参与建会话/ID 分配/连线校验（那些走 allNodes()），只在画布上以"外部节点"呈现（canvasNodes()）。
+  const realHosts = () => definition?.real_hosts || [];
+  const realHostViews = () => realHosts().map(host => ({...host, id: 'rh-' + host.id, _real: true, type: 'real_host'}));
+  const canvasNodes = () => [...allNodes(), ...realHostViews()];
+  const isRealHost = node => !!node?._real;
+  const realHostSource = node => realHosts().find(host => 'rh-' + host.id === node?.id);
   const addressNodes = () => [...definition.nodes, ...definition.wlans.map(node => ({...node,type:'wlan'}))];
   const topologyRef = run => run?.saved_topology_id || run?.topology_id || run?.captured_topology_id;
   const runName = run => run?.display_name || run?.topology_name || run?.source?.name || run?.snapshot?.name || '历史拓扑';
@@ -278,19 +285,22 @@
       if (!editable() || allNodes().length < 2) disabled(connectButton, editable() ? '至少添加两个节点后可连线' : '实际运行与历史配置为只读，请编辑下次运行配置');
       const networkActions = editable() ? [
         button('背景流量', () => editNetwork('traffic')),
-        button('Snort 监测点', () => editNetwork('probes'))
+        button('Snort 监测点', () => editNetwork('probes')),
+        button('添加真机', addRealHost),
+        button('真机凭据', showCredentials)
       ] : [];
       center.append(panelHeader('拓扑画布', el('div', {class:'actions'}, connectButton, networkActions,
         button(auxiliary ? '收起节点与链路表' : '节点与链路表', () => {auxiliary = !auxiliary; render();}))),
         el('div', {class:'topology-panel-body'}, el('p', {class:'canvas-hint', role:'status'}, connect ? firstEndpoint === null ? '连线模式：点击第一个节点，Esc 取消。' : '已选择 ' + nodeName(firstEndpoint) + '，点击另一个节点完成连接。' :
           editable() ? '拖动节点调整位置，点击节点或链路编辑属性。' : '点选节点或链路查看属性。'), canvas()));
       const link = selectedLink === null ? null : definition.links[selectedLink];
-      const node = allNodes().find(n => n.id === selected);
+      const node = canvasNodes().find(n => n.id === selected);
       const properties = el('div', {class:'topology-panel-body topology-properties', role:'region',
         'aria-label':'属性内容', tabIndex:0});
       const inspector = el('aside', {class:'topology-panel topology-inspector', 'aria-label':'属性面板'},
         panelHeader(link ? '链路属性' : node ? '节点属性' : '属性'), properties);
       if (link) linkInspector(properties, link);
+      else if (isRealHost(node)) realHostInspector(properties, node);
       else if (node) {
         const name = field('节点名称', input(node.name, value => {node.name = value; changed(); updateNodeLabel(node);}));
         const details = el('fieldset', {class:'topology-properties', disabled:!editable()}, propertyGroup('基本信息', name));
@@ -330,7 +340,7 @@
     if (current || drill) app.append(historyPanel('当前拓扑的运行记录',
       current ? {topology_id:current.topology_id} : {drill_id:drill}));
   }
-  function nodeName(id) { return allNodes().find(n => n.id === id)?.name || '#' + id; }
+  function nodeName(id) { return canvasNodes().find(n => n.id === id)?.name || '#' + id; }
   async function showActionMappings() {
     const route = '/validation/action-mappings';
     // 执行方式判定（2026-12-01 更新）：九个 CybORG 动作已接入引擎真执行——
@@ -431,6 +441,7 @@
     if (control) {control.querySelector('strong').textContent = node.name; control.setAttribute('aria-label', '选择节点 ' + node.name);}
   }
   function nodeKind(node) {
+    if (isRealHost(node)) return '外部真机';
     if (definition.wlans?.includes(node)) return '无线网络';
     if (node.instance) return templates.find(t => t.name === node.instance)?.runtime_type === 'netns' ? '原生模板' : 'Docker 模板';
     return {switch:'交换机', hub:'集线器', wlan:'无线网络', default:'原生节点', router:'原生路由器', host:'原生主机', docker:'Docker 节点'}[node.type] || '原生节点';
@@ -552,7 +563,7 @@
     P.notice(warning || '链路已添加，可在右侧调整接口地址和参数。', !!warning);
   }
   function canvas() {
-    const nodes = allNodes();
+    const nodes = canvasNodes();
     const byId = new Map(nodes.map(node => [node.id, node]));
     const controls = new Map();
     const area = el('div', {class:'topology-canvas', role:'region', tabIndex:0,
@@ -649,7 +660,13 @@
         target.style.left = node.x + 'px'; target.style.top = node.y + 'px';
         drawEdges();
       } else {
-        if (node.x !== nodeX || node.y !== nodeY) changed();
+        const moved = node.x !== nodeX || node.y !== nodeY;
+        if (moved && isRealHost(node)) {
+          // 真机视图是 real_hosts 源对象的浅拷贝——位置改动写回源，保存才不丢
+          const source = realHostSource(node);
+          if (source) {source.x = node.x; source.y = node.y;}
+        }
+        if (moved) changed();
         selected = node.id; selectedLink = null; render();
       }
     }
@@ -695,13 +712,32 @@
         hit.addEventListener('click', choose); hit.addEventListener('keydown', e => {if (e.key === 'Enter' || e.key === ' ') {e.preventDefault(); choose();}});
         svg.append(line, hit);
       });
+      // 真机 → attach 交换机的接管示意（虚线、只读）：表达"真机流量从此接入"，不是 CORE 链路
+      for (const host of realHosts()) {
+        const a = byId.get('rh-' + host.id), b = byId.get(host.attach_node);
+        if (!a || !b) continue;
+        const line = document.createElementNS(svg.namespaceURI, 'line');
+        for (const [key, value] of Object.entries({x1:a.x + 65, y1:a.y + 29, x2:b.x + 65, y2:b.y + 29,
+            'stroke-width':2, stroke:'#38bdf8', 'stroke-dasharray':'6 5'})) line.setAttribute(key, value);
+        line.setAttribute('aria-hidden', 'true');
+        svg.append(line);
+      }
+    }
+    // 真机接管状态徽标：取 snapshot 合并进来的 takeover 结果（RUNTIME 才有）
+    function realHostBadge(node) {
+      const state = node.takeover || {};
+      if (!Object.keys(state).length) return el('span', {class:'real-host-badge', title:'外部真机（部署后接管）'}, '外部');
+      if (state.ok) return el('span', {class:'real-host-badge ok', title:'已接管：双向可达'}, '已接管');
+      return el('span', {class:'real-host-badge fail', title:'接管失败：' + (state.error || state.step || '未知')}, '接管失败');
     }
     for (const node of nodes) {
+      const real = isRealHost(node);
       const movable = editable() && !connect;
-      const control = el('button', {type:'button', class:'canvas-node' + (movable ? ' movable' : '') + (selected === node.id ? ' selected' : '') + (firstEndpoint === node.id ? ' endpoint' : ''),
+      const badge = real ? realHostBadge(node) : '';
+      const control = el('button', {type:'button', class:'canvas-node' + (real ? ' real-host' : '') + (movable ? ' movable' : '') + (selected === node.id ? ' selected' : '') + (firstEndpoint === node.id ? ' endpoint' : ''),
         'data-node-id':node.id, 'aria-label':'选择节点 ' + node.name, 'aria-pressed':String(selected === node.id), style:'left:' + node.x + 'px;top:' + node.y + 'px'},
         el('strong', {}, node.name), el('small', {}, nodeKind(node) +
-          (definition.network_activity?.probes?.some(probe => probe.node_id === node.id) ? ' · Snort' : '')));
+          (definition.network_activity?.probes?.some(probe => probe.node_id === node.id) ? ' · Snort' : '')), badge);
       control.addEventListener('pointerdown', event => {
         if (movable && event.button === 0) beginGesture(event, node);
       });
@@ -715,6 +751,153 @@
     updateCamera();
     return el('div', {class:'topology-canvas-view'}, toolbar,
       el('p', {id:'canvas-controls-hint', class:'muted topology-view-hint'}, '拖动空白处平移，滚轮缩放。聚焦画布后可用方向键、+、− 和 0。'), area);
+  }
+  // ── 真机接入（docs/真机接入拓扑-开发方案.md §4）──────────────────────────
+  function realHostInspector(area, node) {
+    const source = realHostSource(node);
+    if (!source) {area.append(el('p', {class:'notice error'}, '真机声明已不存在，请刷新。')); return;}
+    const feedback = el('div', {role:'status'});
+    const switches = allNodes().filter(peer => ['switch', 'hub'].includes(peer.type) || peer.type === 4 || peer.type === 5);
+    const name = field('真机名称', input(source.name, value => {source.name = value; node.name = value; changed(); updateNodeLabel(node);}));
+    const address = field('真机地址', input(source.address || '', value => {source.address = value.trim(); changed();}));
+    // 没有交换机时给一键新建——真机必须挂网桥，省得用户来回找（不自动改拓扑，避免静默改编址）
+    const attachOptions = [['', '请选择交换机'], ...switches.map(peer => [String(peer.id), peer.name + '（' + (peer.type === 'hub' || peer.type === 5 ? '集线器' : '交换机') + '）'])];
+    if (editable() && !switches.length) attachOptions.push(['__new__', '＋ 新建交换机']);
+    const attachSelect = select(attachOptions, source.attach_node === undefined ? '' : String(source.attach_node), value => {
+      if (value === '__new__') {
+        const id = nextId();
+        definition.nodes.push({id, name: '交换机 ' + id, type: 'switch', x: Math.round(source.x ?? 200), y: Math.round((source.y ?? 200) + 140)});
+        source.attach_node = id; changed(); render();
+        P.notice('已新建交换机「交换机 ' + id + '」并接入，请把它与靶标连成链路');
+        return;
+      }
+      source.attach_node = value ? Number(value) : undefined; changed();
+    });
+    const attach = field('接入交换机（接管目标）', attachSelect);
+    const subnet = field('转发网段（留空自动推导）', input(source.forward_subnet || '', value => {
+      value.trim() ? (source.forward_subnet = value.trim()) : delete source.forward_subnet; changed();
+    }));
+    // select 单独持有：field() 返回的是 <label>，对 label 做 replaceChildren 会连标签文字一起替换掉
+    const credentialSelect = select([], source.credential || '', value => {source.credential = value; changed();});
+    const credential = field('凭据（隧道模式，须已生成）', credentialSelect);
+    const credentialRow = el('div', {class:'real-host-mode-only'}, credential);
+    api('/realhosts/credentials').then(result => {
+      const options = [['', '请选择凭据'], ...(Array.isArray(result) ? result : result.data || []).map(item => [item.name, item.name + (item.address ? '（' + item.address + '）' : '')])];
+      credentialSelect.replaceChildren(...options.map(([value, label]) => el('option', {value}, label)));
+      credentialSelect.value = source.credential || '';
+      if (!options.length - 1) credentialSelect.append(el('option', {value:'', disabled:true}, '（尚无凭据，请先在「真机凭据」生成）'));
+    }).catch(error => P.localMessage(feedback, '凭据列表加载失败：' + error.message, true));
+
+    // ── 模式相关区：说明文字 + 凭据行。切换模式只更新这一块，不整页 render（避免面板重建/滚动跳顶/焦点丢失）──
+    const MODE_HELP = {
+      tunnel: '隧道模式：经 SSH 隧道接入（走 22 端口，跨公网可用）。需先在「真机凭据」生成密钥对，并把公钥装到真机的 root ~/.ssh/authorized_keys。部署时平台自动起隧道并配好真机侧路由。',
+      routed: '路由模式：内网直连转发，不建隧道（须真机与平台宿主 IP 互通）。无需凭据，但要在真机上加一条回程路由：ip route add <转发网段> via <平台宿主IP>。',
+    };
+    const modeHelp = el('p', {class:'muted real-host-mode-help'}, MODE_HELP[source.mode || 'tunnel']);
+    const modeSelect = select([['tunnel', '隧道（跨网，SSH 隧道）'], ['routed', '路由（内网，直连转发）']], source.mode || 'tunnel', value => {
+      source.mode = value;
+      if (value === 'routed') {delete source.credential; delete source.ssh_user;} else source.ssh_user = source.ssh_user || 'root';
+      modeHelp.textContent = MODE_HELP[value];           // 局部更新说明
+      credentialRow.hidden = value === 'routed';         // 局部显隐凭据（保留已选值，切回不丢）
+      changed();
+    });
+    const mode = field('接入模式', modeSelect);
+    credentialRow.hidden = (source.mode || 'tunnel') === 'routed';
+
+    const remove = button('移除真机', () => {
+      if (!confirm('从拓扑移除真机“' + source.name + '”？不影响真机本身，仅取消接管声明。')) return;
+      definition.real_hosts = realHosts().filter(host => host !== source);
+      if (!definition.real_hosts.length) delete definition.real_hosts;
+      selected = allNodes()[0]?.id ?? null; changed(); render();
+    });
+    area.append(el('fieldset', {class:'topology-properties', disabled:!editable()},
+      propertyGroup('基本信息', name, address, attach, subnet),
+      propertyGroup('接入方式', mode, modeHelp, credentialRow)),
+      editable() ? el('div', {class:'actions'}, remove, button('管理真机凭据', showCredentials)) : null, feedback);
+    if (node.takeover && Object.keys(node.takeover).length) {
+      const state = node.takeover;
+      const live = el('p', {class: state.ok ? 'notice' : 'notice error', role:'status'},
+        state.ok ? '已接管' : '接管失败：' + (state.error || state.step || '未知'));
+      area.append(propertyGroup('接管状态', live));
+      if (context?.deployment_id && state.ok) {
+        // 实时可达性来自状态端点（后端 ping 真机/隧道对端），比部署时快照更可信
+        api('/deployments/' + encodeURIComponent(context.deployment_id) + '/realhosts').then(result => {
+          const item = (Array.isArray(result) ? result : result.data || []).find(entry => entry.name === source.name);
+          if (!item || !live.isConnected) return;
+          live.textContent = item.reachable ? '已接管，真机可达（' + (item.tunnel_remote || item.address) + '）'
+                                            : '已接管，但当前不可达（隧道可能断线，会自动重连）';
+          live.className = item.reachable ? 'notice' : 'notice error';
+        }).catch(() => {});
+      }
+    }
+  }
+  function addRealHost() {
+    if (!editable()) return;
+    definition.real_hosts ??= [];
+    const id = 'rh-' + (realHosts().length + 1);
+    definition.real_hosts.push({id, name: '真机 ' + (realHosts().length + 1), attach_node: undefined,
+      address: '', mode: 'tunnel', x: 220 + realHosts().length * 40, y: 520});
+    selected = 'rh-' + id; selectedLink = null; changed(); render();
+  }
+  async function showCredentials() {
+    const body = el('div'), list = el('div'), feedback = el('div', {role:'status'});
+    // 段一：只生成密钥对（公钥自己装）
+    const name = input('', () => {});
+    const address = input('', () => {});
+    name.placeholder = '如 rh-kali-01'; address.placeholder = '可选，备注用';
+    // 段二：有 root 密码 → 一键装公钥（密码只在请求内使用，不落盘）
+    const bName = input('', () => {}), bAddress = input('', () => {}), bUser = input('root', () => {});
+    const bPassword = input('', () => {}, 'password');   // 构造即 password 类型，不让明文有渲染窗口
+    bPassword.autocomplete = 'new-password';
+    bName.placeholder = '如 rh-kali-01'; bAddress.placeholder = '真机 IP 或域名';
+    const popup = P.modal('真机接入凭据', el('div', {},
+      el('p', {class:'muted'}, '真机走 SSH 密钥接入（隧道无人值守，不能用密码常驻）。两种方式二选一：'),
+      propertyGroup('方式 A · 有 root 密码，一键装公钥（推荐）',
+        el('p', {class:'muted'}, '填真机地址与 SSH 密码，平台登录一次把公钥装进 authorized_keys。密码只在本次请求内使用，不保存、不进日志。'),
+        el('div', {class:'form-grid'}, field('凭据名', bName), field('真机地址', bAddress), field('SSH 用户', bUser), field('SSH 密码', bPassword)),
+        el('div', {class:'actions'}, button('装公钥并生成凭据', async () => {
+          if (!bName.value.trim() || !bAddress.value.trim() || !bPassword.value) {P.localMessage(feedback, '请填凭据名、真机地址和 SSH 密码。', true); return;}
+          try {
+            const created = await api('/realhosts/credentials/bootstrap', 'POST', {name:bName.value.trim(), address:bAddress.value.trim(), user:bUser.value.trim() || 'root', password:bPassword.value});
+            bPassword.value = '';
+            P.localMessage(feedback, '已把公钥装到 ' + created.address + '（' + (created.created ? '新建凭据' : '复用已有凭据') + '「' + created.name + '」），可以直接在真机属性里选它。');
+            load();
+          } catch (error) {bPassword.value = ''; P.localMessage(feedback, error.message, true);}
+        }, true))),
+      propertyGroup('方式 B · 只生成密钥对',
+        el('p', {class:'muted'}, '私钥只存在平台宿主。生成后点「查看公钥」拿安装命令，到真机上以 root 执行一次。'),
+        el('div', {class:'form-grid'}, field('凭据名', name), field('真机地址（备注）', address)),
+        el('div', {class:'actions'}, button('生成新凭据', async () => {
+          try {
+            const created = await api('/realhosts/credentials', 'POST', {name:name.value.trim(), address:address.value.trim()});
+            P.localMessage(feedback, '已生成凭据「' + created.name + '」，点「查看公钥」获取安装命令。');
+            name.value = ''; address.value = ''; load();
+          } catch (error) {P.localMessage(feedback, error.message, true);}
+        }, true))),
+      feedback, list));
+    async function load() {
+      try {
+        const result = await api('/realhosts/credentials');
+        const rows = (Array.isArray(result) ? result : result.data || []).map(item => {
+          const drop = button('删除', async () => {
+            if (!confirm('删除凭据“' + item.name + '”？被活跃部署引用时会拒绝。')) return;
+            try { await api('/realhosts/credentials/' + encodeURIComponent(item.name), 'DELETE'); P.notice('已删除'); load(); }
+            catch (error) { P.notice(error.message, true); }
+          });
+          return [item.name, item.address || '—', el('div', {class:'actions'}, button('查看公钥', () => showKey(item)), drop)];
+        });
+        list.replaceChildren(el('h3', {}, '已登记凭据'), table(['凭据', '地址', '操作'], rows));
+      } catch (error) {P.localMessage(feedback, error.message, true); }
+    }
+    function showKey(item) {
+      const area = el('div');
+      const popup = P.modal('公钥与安装命令', area, [], () => {});
+      area.append(el('p', {class:'muted'}, '在真机上以 root 执行下面这条命令，即完成公钥安装：'),
+        el('textarea', {readonly:true, rows:3, style:'width:100%;font-family:monospace;font-size:12px'}, item.install_command),
+        el('div', {class:'actions'}, button('复制安装命令', () => navigator.clipboard?.writeText(item.install_command))));
+    }
+    popup.footer.append(button('关闭', popup.close));
+    load();
   }
   function nativeEditor(area, node) {
     const wlan = definition.wlans.includes(node);
