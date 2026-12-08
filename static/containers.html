@@ -202,19 +202,11 @@ function ctAll(master) {
   renderCtBar();
 }
 function renderCtBar() {
+  // 固化按钮（2026-12-08 用户定稿）：删除选中常驻，未勾选置灰；无「取消选择」——反选走复选框/全选框
   var names = Object.keys(ctPicked), bar = $('ctBatchBar');
-  if (!names.length) { bar.style.display = 'none'; return; }
   bar.style.display = 'flex';
-  bar.innerHTML = '<span>' + (ctDeleting ? '正在删除 ' + names.length + ' 项…' : '已选 ' + names.length + ' 项') + '</span>'
-    + '<button class="btn" onclick="ctClear()">取消选择</button>'
-    + '<button class="btn danger" onclick="ctBatchAsk()">🗑 删除选中</button>';
-}
-function ctClear() {
-  if (ctDeleting) return;
-  ctPicked = {};
-  document.querySelectorAll('#ctList input[type=checkbox][data-name]').forEach(function(b) { b.checked = false; });
-  var all = $('ctAll'); if (all) all.checked = false;
-  renderCtBar();
+  bar.innerHTML = '<button class="btn danger"' + (names.length && !ctDeleting ? '' : ' disabled') + ' onclick="ctBatchAsk()">🗑 删除选中' + (names.length ? '（' + names.length + '）' : '') + '</button>'
+    + '<span style="color:var(--fg2)">' + (ctDeleting ? '正在删除…' : names.length ? '已选 ' + names.length + ' 项' : '勾选要删除的容器后批量删除') + '</span>';
 }
 function ctBatchAsk() {
   if (ctDeleting) return;

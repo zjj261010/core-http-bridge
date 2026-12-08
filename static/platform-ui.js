@@ -187,11 +187,12 @@ window.Platform = (() => {
           rerenderTick(rerender);}});
     }
     function bar(rerender) {
-      if (!picked.size) return null;
-      return el('div', {class:'batch-bar', role:'status'},
-        el('span', {}, running ? '正在删除 ' + picked.size + ' 项…' : '已选 ' + picked.size + ' 项'),
-        button('取消选择', () => {if (!running) {picked.clear(); rerenderTick(rerender);}}),
-        button('🗑 删除选中', () => run(rerender), true));
+      // 固化按钮（2026-12-08 用户定稿）：删除选中常驻工具条，未勾选时置灰；无「取消选择」——反选走复选框/全选框
+      const n = picked.size;
+      const del = button('🗑 删除选中' + (n ? '（' + n + '）' : ''), () => run(rerender), true);
+      if (!n || running) del.disabled = true;
+      return el('div', {class:'batch-bar', role:'status'}, del,
+        el('span', {class:'muted'}, running ? '正在删除…' : n ? '已选 ' + n + ' 项' : '勾选要删除的行后批量删除'));
     }
     async function run(rerender) {
       if (running || !picked.size) return;

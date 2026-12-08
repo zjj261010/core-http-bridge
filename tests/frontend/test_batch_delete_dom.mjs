@@ -110,12 +110,18 @@ await check('cell：可删行可选、锁定行禁用带原因', () => {
   assert(locked.disabled === true && locked.title === '被引用锁定', '锁定行应禁用并说明原因');
 });
 
-await check('bar：未选中时为空，勾选后出现计数', () => {
-  assert(b.bar(() => {}) === null, '未选中不应有浮条');
+await check('bar：固化按钮——未选中禁用无计数，勾选后启用带计数', () => {
+  const empty = b.bar(() => {});
+  assert(empty, '删除选中按钮应常驻（固化）');
+  const emptyBtn = findBtn(empty, '删除选中');
+  assert(emptyBtn.disabled === true, '未勾选时按钮应置灰');
+  assert(textOf(empty).includes('勾选要删除的行'), '空态提示缺失');
   const cell = b.cell(rows[0], () => {});
   cell.dispatch('change', {target:{checked:true}});
   const bar = b.bar(() => {});
-  assert(bar && textOf(bar).includes('已选 1 项'), '浮条计数缺失');
+  const btn = findBtn(bar, '删除选中');
+  assert(btn.disabled === false && textOf(bar).includes('已选 1 项'), '勾选后应启用并计数');
+  assert(!textOf(bar).includes('取消选择'), '不应再有「取消选择」按钮');
   b.clear();
 });
 
@@ -125,10 +131,10 @@ await check('headCell 全选：跳过锁定行、全选态正确', () => {
   head.dispatch('change', {target:{checked:true}});
   const head2 = b.headCell(rows, () => {});
   assert(head2._attrs.checked === 'true', '全选后应显示全选态');
-  assert(b.bar(() => {}) !== null, '全选后应有浮条');
+  assert(findBtn(b.headCell(rows, () => {}) && b.bar(() => {}), '删除选中').disabled === false, '全选后按钮应启用');
   // 锁定行未进选中集
   head2.dispatch('change', {target:{checked:false}});
-  assert(b.bar(() => {}) === null, '清空后浮条应消失');
+  assert(findBtn(b.bar(() => {}), '删除选中').disabled === true, '清空后按钮应回置灰');
 });
 
 await check('★ 确认弹窗硬要求：确认前不执行任何删除', () => {
@@ -163,7 +169,7 @@ await check('确认后逐项执行 + 部分失败汇总 + 关闭清理', async (
   assert(text.includes('乙：被引用锁定'), '失败项未列原因');
   result.dispatch('close');        // 关闭 → 清空选中 + done 回调
   await settle();
-  assert(b.bar(() => {}) === null, '关闭结果弹窗后选中应清空');
+  assert(findBtn(b.bar(() => {}), '删除选中').disabled === true, '关闭结果弹窗后选中应清空（按钮回置灰）');
   assert(calls.includes('done'), '关闭后未触发刷新回调');
   assert(calls.includes('a') && !calls.includes('c'), '执行清单不对：' + calls);
 });
