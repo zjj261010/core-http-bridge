@@ -286,8 +286,7 @@
       const networkActions = editable() ? [
         button('背景流量', () => editNetwork('traffic')),
         button('Snort 监测点', () => editNetwork('probes')),
-        button('添加真机', addRealHost),
-        button('真机凭据', showCredentials)
+        button('添加真机', addRealHost)
       ] : [];
       center.append(panelHeader('拓扑画布', el('div', {class:'actions'}, connectButton, networkActions,
         button(auxiliary ? '收起节点与链路表' : '节点与链路表', () => {auxiliary = !auxiliary; render();}))),
@@ -785,12 +784,11 @@
       const options = [['', '请选择凭据'], ...(Array.isArray(result) ? result : result.data || []).map(item => [item.name, item.name + (item.address ? '（' + item.address + '）' : '')])];
       credentialSelect.replaceChildren(...options.map(([value, label]) => el('option', {value}, label)));
       credentialSelect.value = source.credential || '';
-      if (!options.length - 1) credentialSelect.append(el('option', {value:'', disabled:true}, '（尚无凭据，请先在「真机凭据」生成）'));
     }).catch(error => P.localMessage(feedback, '凭据列表加载失败：' + error.message, true));
 
     // ── 模式相关区：说明文字 + 凭据行。切换模式只更新这一块，不整页 render（避免面板重建/滚动跳顶/焦点丢失）──
     const MODE_HELP = {
-      tunnel: '隧道模式：经 SSH 隧道接入（走 22 端口，跨公网可用）。需先在「真机凭据」生成密钥对，并把公钥装到真机的 root ~/.ssh/authorized_keys。部署时平台自动起隧道并配好真机侧路由。',
+      tunnel: '隧道模式：经 SSH 隧道接入（走 22 端口，跨公网可用）。需先生成密钥凭据（本面板下方「管理真机凭据」），并把公钥装到真机的 root ~/.ssh/authorized_keys。部署时平台自动起隧道并配好真机侧路由。',
       routed: '路由模式：内网直连转发，不建隧道（须真机与平台宿主 IP 互通）。无需凭据，但要在真机上加一条回程路由：ip route add <转发网段> via <平台宿主IP>。',
     };
     const modeHelp = el('p', {class:'muted real-host-mode-help'}, MODE_HELP[source.mode || 'tunnel']);
