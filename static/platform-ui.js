@@ -189,7 +189,7 @@ window.Platform = (() => {
     function bar(rerender) {
       // 固化按钮（2026-12-08 用户定稿）：删除选中常驻工具条，未勾选时置灰；无「取消选择」——反选走复选框/全选框
       const n = picked.size;
-      const del = button('🗑 删除选中' + (n ? '（' + n + '）' : ''), () => run(rerender), true);
+      const del = button('删除选中' + (n ? '（' + n + '）' : ''), () => run(rerender), true);
       if (!n || running) del.disabled = true;
       return el('div', {class:'batch-bar', role:'status'}, del,
         el('span', {class:'muted'}, running ? '正在删除…' : n ? '已选 ' + n + ' 项' : '勾选要删除的行后批量删除'));

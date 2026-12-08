@@ -205,7 +205,7 @@ function renderCtBar() {
   // 固化按钮（2026-12-08 用户定稿）：删除选中常驻，未勾选置灰；无「取消选择」——反选走复选框/全选框
   var names = Object.keys(ctPicked), bar = $('ctBatchBar');
   bar.style.display = 'flex';
-  bar.innerHTML = '<button class="btn danger"' + (names.length && !ctDeleting ? '' : ' disabled') + ' onclick="ctBatchAsk()">🗑 删除选中' + (names.length ? '（' + names.length + '）' : '') + '</button>'
+  bar.innerHTML = '<button class="btn danger"' + (names.length && !ctDeleting ? '' : ' disabled') + ' onclick="ctBatchAsk()">删除选中' + (names.length ? '（' + names.length + '）' : '') + '</button>'
     + '<span style="color:var(--fg2)">' + (ctDeleting ? '正在删除…' : names.length ? '已选 ' + names.length + ' 项' : '勾选要删除的容器后批量删除') + '</span>';
 }
 function ctBatchAsk() {
