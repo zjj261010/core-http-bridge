@@ -243,6 +243,16 @@ def validate(definition, pin=True, *, check_local=False):
         normalized.pop('network_activity', None)
     if check_local:
         require_local_images(images)
+    # 真机接入段（docs/真机接入拓扑-开发方案.md）：独立于 CORE 节点，永不传 daemon——
+    # 在归一化定义上校验（节点类型已是字符串），失败即拒存
+    if normalized.get('real_hosts'):
+        import realhost
+        try:
+            normalized['real_hosts'] = realhost.validate_hosts(normalized)
+        except realhost.RealhostError as error:
+            raise ValueError(str(error)) from error
+    else:
+        normalized.pop('real_hosts', None)
     return normalized
 
 
@@ -405,6 +415,15 @@ def snapshot_session(sid):
     plan = ((run.get('source') or {}).get('network_activity') if run else None)
     if plan:
         result['network_activity'] = copy.deepcopy(plan)
+    # 真机段同 network_activity 先例：CORE 里没有真机，RUNTIME 回读从部署 source 合并
+    hosts = ((run.get('source') or {}).get('real_hosts') if run else None)
+    if hosts:
+        result['real_hosts'] = copy.deepcopy(hosts)
+        import realhost
+        live = {s.get('name'): s for s in (run.get('realhost_state') or [])}
+        for host in result['real_hosts']:
+            state = live.get(host.get('name')) or {}
+            host['takeover'] = {k: state.get(k) for k in ('ok', 'step', 'error') if k in state}
     return result
 
 
@@ -412,6 +431,14 @@ def state(sid,status):
     drill=platform_db.get_active_drill(sid)
     for d in repo.read('deployments').values():
         if d.get('drill_id')==drill:
+            # 真机接管随会话终止回收（closed/stopped/superseded 都经此），失败只记日志
+            if status in ('closed','stopped','superseded','interrupted') and d.get('realhost_state'):
+                try:
+                    import realhost
+                    realhost.teardown(d['realhost_state'], sid)
+                except Exception as error:
+                    __import__('app').logger.warning('realhost teardown failed for session %s: %s', sid, error)
+                d['realhost_state'] = [dict(s, ok=False, released=True) for s in d['realhost_state']]
             d['status']=status
             if status == 'running':
                 d['validation_epoch'] = repo.identifier('run')
@@ -436,7 +463,7 @@ def _signature(definition):
     for link in links:
         for key in ('iface1','iface2'):
             if link.get(key): link[key].pop('name',None)
-    return delivery_state.digest({'nodes':sorted(nodes,key=lambda n:n['id']),'links':sorted(links,key=lambda l:(l['node1_id'],l['node2_id'])),'options':definition.get('options') or {},'network_activity':definition.get('network_activity') or {}})
+    return delivery_state.digest({'nodes':sorted(nodes,key=lambda n:n['id']),'links':sorted(links,key=lambda l:(l['node1_id'],l['node2_id'])),'options':definition.get('options') or {},'network_activity':definition.get('network_activity') or {},'real_hosts':sorted(definition.get('real_hosts') or [],key=lambda h:str(h.get('id')))})
 
 
 def prepare_start(sid):

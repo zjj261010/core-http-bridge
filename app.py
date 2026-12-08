@@ -147,6 +147,13 @@ async def lifespan(_app: FastAPI):
         jobs.recover()
         __import__('image_services').recover()
         __import__('network_activity').recover()
+        # 真机接管幂等重建：veth/iptables/隧道单元在宿主上易失，bridge 重启后按部署记录重放（命令可重入）
+        try:
+            restored = __import__('realhost').restore()
+            if restored:
+                logger.info('realhost takeover restored: %s', restored)
+        except Exception:
+            logger.exception('realhost restore failed')
         __import__('validation_sequences').start(bridge)
         platform_db.start_sampler()   # reconciler + 事件落库 + 指标采样（5s）
         logger.info("platform db sampler started")
@@ -720,6 +727,22 @@ def start_session(session_id: int, body: StartSessionRequest):
             return response
         topologies.for_session(session_id)
         topologies.state(session_id, 'defined' if body.definition else 'running')
+        # 真机接入（docs/真机接入拓扑-开发方案.md）：实例化成功后接管；失败只记状态不阻塞 RUNTIME
+        if not body.definition and (definition.get('real_hosts') or []):
+            import realhost
+            def node_command(node_id: int, command: str):
+                # 回程路由须在节点 netns 内生效（shell=True 走 bash -c，与终端命令同通道）
+                return bridge.node_command(session_id, node_id, command, wait=True, shell=True)
+            try:
+                response['real_hosts'] = realhost.takeover(definition, definition['real_hosts'], session_id,
+                                                          node_command=node_command)
+            except Exception as error:
+                logger.exception('realhost takeover failed for session %s', session_id)
+                response['real_hosts'] = [{'ok': False, 'step': 'exception', 'error': str(error)[:350]}]
+            if response['real_hosts']:
+                record = topologies.for_session(session_id)
+                record['realhost_state'] = response['real_hosts']
+                repository.put('deployments', record['deployment_id'], record)
         if plan is None and not network_error:
             return response
         record = topologies.for_session(session_id)
@@ -1930,6 +1953,8 @@ from validation_sequences import router as validation_router
 app.include_router(validation_router, tags=["容器平台验证接口"])
 from validation_actions import router as validation_actions_router
 app.include_router(validation_actions_router, tags=["验证动作映射"])
+from realhost import router as realhost_router
+app.include_router(realhost_router, tags=["真机接入"])
 
 if __name__ == "__main__":
     import uvicorn
