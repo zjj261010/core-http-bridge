@@ -11,3 +11,15 @@
 ## 测试规则
 
 在代码任务中，不要反复运行测试或进行循环验证。默认只做最小必要验证，优先通过阅读代码、静态检查、类型检查来确认。同一个测试最多运行一次，除非用户明确要求，或环境变化导致上次结果无效。测试失败后先分析根因并集中修复，不要连续重跑同一测试命令；不要为微小改动反复跑全套测试。若确实需要多轮测试，先说明原因并征得用户同意。任务结束时简要报告：已运行的测试、未运行的测试、剩余风险。此规则优先于“尽量多测试”的默认倾向，但不要跳过用户已明确要求的测试。
+
+## 开发约定（2026-12-09 立约，先立后清）
+
+**风格基线**：`.editorconfig`（py 4 空格 / js·html·css 2 空格 / LF / 末行换行）+ `ruff.toml`（只开正确性类 E9/F，格式类暂不启用——三代风格并存，格式统一另议）。检查入口统一走 `scripts/lint.sh`（ruff 未装时降级为语法编译检查）。存量不搞一次性重排；**接触即清**——改动哪个文件，顺手让该文件符合基线。
+
+**响应信封**：统一返回 `{ok, data}` / `{ok:false, error{code,message}}`；域层校验失败抛 `ValueError`（含 `RealhostError` 等子类），由路由层转 HTTPException——**异常三层（域 ValueError → 路由 HTTPException）是刻意分层**，前端 `errorText` 同时认 `data.error` 与 `data.detail`。不要在域层直接抛 HTTPException。
+
+**循环依赖**：`topologies`/`target_admin`/`image_services` 顶层 `import app`（取 TopologyInput 模型与 bridge 实例）采用**函数内延迟 import**，属刻意设计而非疏漏——新增反向引用时同样放函数内并注明"取 app.X，避免循环导入"。
+
+**前端**：新代码一律 `let/const` + 单引号 + 不用 emoji（按钮/菜单文字纯文本，旧 Chromium 字形缺字）；HTML 走 `_no_cache_html` 中间件，引用的 js/css 变更后必须翻新 `?v=` 版本参数；页面交互改动必须过对应 mock-DOM 测试（tests/frontend/，vm.runInThisContext 捆绑加载）。容器页（containers.html）为独立风格页（非 Platform），改动保持其自包含形态。
+
+**文案语言**：面向现场的 UI 文案（按钮/菜单/弹窗/提示）一律中文；协议与状态等术语（RUNTIME、WS、SSH、drill_id）保留原文。

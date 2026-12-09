@@ -122,11 +122,11 @@ input[type=text],select{width:100%;padding:7px 10px;background:var(--bg);color:v
 <div class="toast" id="toast"></div>
 <script>
 'use strict';
-if (window.self !== window.top) { var _sn = document.querySelector('.nav'); if (_sn) _sn.style.display = 'none'; } // iframe 嵌入时隐藏顶栏导航(由 shell 接管)
+if (window.self !== window.top) { let _sn = document.querySelector('.nav'); if (_sn) _sn.style.display = 'none'; } // iframe 嵌入时隐藏顶栏导航(由 shell 接管)
 function $(id) { return document.getElementById(id); }
-function esc(s) { var d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
+function esc(s) { let d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
 function toast(msg, ok) {
-  var t = $('toast'); t.textContent = msg;
+  let t = $('toast'); t.textContent = msg;
   t.style.background = ok ? '#22c55e' : '#ef4444'; t.style.display = 'block';
   clearTimeout(t._h); t._h = setTimeout(function() { t.style.display = 'none'; }, 3500);
 }
@@ -140,14 +140,14 @@ function showModal(id) {
 function hideModal(id) { $(id).style.display = 'none'; }
 
 async function api(method, path, body) {
-  var opt = { method: method, headers: {'Content-Type': 'application/json'} };
+  let opt = { method: method, headers: {'Content-Type': 'application/json'} };
   if (body !== undefined) opt.body = JSON.stringify(body);
-  var r = await fetch(path, opt);
-  var d = null;
+  let r = await fetch(path, opt);
+  let d = null;
   try { d = await r.json(); } catch (e) { throw new Error('HTTP ' + r.status); }
   if (!d.ok) {
-    var err = d.error;
-    var msg = (typeof err === 'string') ? err : ((err && err.message) || d.message || ('HTTP ' + r.status));
+    let err = d.error;
+    let msg = (typeof err === 'string') ? err : ((err && err.message) || d.message || ('HTTP ' + r.status));
     throw new Error(msg);
   }
   return d.data;
@@ -155,14 +155,14 @@ async function api(method, path, body) {
 
 // ── 列表 ──
 async function loadContainers() {
-  var tb = $('ctList');
+  let tb = $('ctList');
   tb.innerHTML = '<tr><td colspan="5" class="empty">加载中…</td></tr>';
   try {
-    var items = await api('GET', '/containers/standalone');
+    let items = await api('GET', '/containers/standalone');
     if (!items.length) { tb.innerHTML = '<tr><td colspan="5" class="empty">暂无独立容器，点右上角「新建容器」</td></tr>'; renderCtBar(); return; }
     tb.innerHTML = items.map(function(c) {
-      var up = c.status.indexOf('Up') === 0;
-      var n = esc(c.name);
+      let up = c.status.indexOf('Up') === 0;
+      let n = esc(c.name);
       return '<tr>'
         + '<td><input type="checkbox" data-name="' + esc(c.name) + '" aria-label="选中 ' + n + '" title="勾选加入批量删除"'
         + (ctPicked[c.name] ? ' checked' : '') + ' onclick="ctPick(this)"></td>'
@@ -186,33 +186,33 @@ async function loadContainers() {
 }
 
 // ── 批量删除（2026-12-08）：勾选 + 浮条 + 每次必须确认 + 逐项执行 + 结果汇总 ──
-var ctPicked = {};        // name -> true
-var ctDeleting = false;
+let ctPicked = {};        // name -> true
+let ctDeleting = false;
 function ctPick(box) {
-  var n = box.getAttribute('data-name');
+  let n = box.getAttribute('data-name');
   if (box.checked) ctPicked[n] = true; else delete ctPicked[n];
   renderCtBar();
 }
 function ctAll(master) {
   document.querySelectorAll('#ctList input[type=checkbox][data-name]').forEach(function(b) {
     b.checked = master.checked;
-    var n = b.getAttribute('data-name');
+    let n = b.getAttribute('data-name');
     if (master.checked) ctPicked[n] = true; else delete ctPicked[n];
   });
   renderCtBar();
 }
 function renderCtBar() {
   // 固化按钮（2026-12-08 用户定稿）：删除选中常驻，未勾选置灰；无「取消选择」——反选走复选框/全选框
-  var names = Object.keys(ctPicked), bar = $('ctBatchBar');
+  let names = Object.keys(ctPicked), bar = $('ctBatchBar');
   bar.style.display = 'flex';
   bar.innerHTML = '<button class="btn danger"' + (names.length && !ctDeleting ? '' : ' disabled') + ' onclick="ctBatchAsk()">删除选中' + (names.length ? '（' + names.length + '）' : '') + '</button>'
     + '<span style="color:var(--fg2)">' + (ctDeleting ? '正在删除…' : names.length ? '已选 ' + names.length + ' 项' : '勾选要删除的容器后批量删除') + '</span>';
 }
 function ctBatchAsk() {
   if (ctDeleting) return;
-  var names = Object.keys(ctPicked);
+  let names = Object.keys(ctPicked);
   if (!names.length) return;
-  var preview = names.slice(0, 5).join('、') + (names.length > 5 ? ' …等 ' + names.length + ' 项' : '');
+  let preview = names.slice(0, 5).join('、') + (names.length > 5 ? ' …等 ' + names.length + ' 项' : '');
   $('batchBody').innerHTML = '<p>将删除以下 ' + names.length + ' 个容器：</p>'
     + '<p style="word-break:break-all;background:var(--bg);padding:8px 10px;border-radius:6px;font-size:12px">' + esc(preview) + '</p>'
     + '<p style="color:var(--warn)">运行中的容器将被强制删除。逐项执行；受保护或失败的项会保留并列出原因。</p>';
@@ -220,12 +220,12 @@ function ctBatchAsk() {
 }
 async function ctBatchGo() {
   if (ctDeleting) return;
-  var names = Object.keys(ctPicked);
+  let names = Object.keys(ctPicked);
   if (!names.length) { hideModal('batchModal'); return; }
   ctDeleting = true; renderCtBar();
-  var go = $('batchGo'); go.disabled = true; go.textContent = '删除中…';
-  var ok = 0, fails = [];
-  for (var i = 0; i < names.length; i++) {
+  let go = $('batchGo'); go.disabled = true; go.textContent = '删除中…';
+  let ok = 0, fails = [];
+  for (let i = 0; i < names.length; i++) {
     try { await api('DELETE', '/containers/standalone/' + encodeURIComponent(names[i])); ok++; }
     catch (e) { fails.push(names[i] + '：' + e.message); }
   }
@@ -245,7 +245,7 @@ function ctDelete(n) {
 function openTerm(n) { window.open('/static/cterm.html?name=' + encodeURIComponent(n), '_blank', 'width=820,height=560'); }
 
 // ── exec ──
-var execTarget = null;
+let execTarget = null;
 function openExec(n) {
   execTarget = n;
   $('execCt').textContent = n + ' $';
@@ -262,7 +262,7 @@ function closeExec() {
 }
 function doExec() {
   if (!execTarget) return;
-  var cmd = $('execCmd').value.trim();
+  let cmd = $('execCmd').value.trim();
   if (!cmd) return;
   $('execOut').textContent += '$ ' + cmd + '\n';
   $('execCmd').value = '';
@@ -278,11 +278,11 @@ function doExec() {
 }
 
 // ── 新建容器 ──
-var _runImageCache = {};   // ref -> inspect 摘要（entrypoint/cmd），供启动命令预览
+let _runImageCache = {};   // ref -> inspect 摘要（entrypoint/cmd），供启动命令预览
 async function loadImagesForSelect() {
   try {
-    var d = await api('GET', '/targets');
-    var imgs = d.images || [];
+    let d = await api('GET', '/targets');
+    let imgs = d.images || [];
     $('runImage').innerHTML = imgs.map(function(i) { return '<option value="' + esc(i.ref) + '">' + esc(i.ref) + '</option>'; }).join('');
     $('runImage').addEventListener('change', function() { preloadRunInspect($('runImage').value); updateRunPreview(); });
   } catch (e) {
@@ -292,38 +292,38 @@ async function loadImagesForSelect() {
 async function preloadRunInspect(ref) {
   if (!ref || _runImageCache[ref]) { updateRunPreview(); return; }
   try {
-    var d = await api('POST', '/targets/image/detail', { ref: ref });
+    let d = await api('POST', '/targets/image/detail', { ref: ref });
     _runImageCache[ref] = d.inspect || {};
   } catch (e) { /* 静默：预览不依赖 inspect 也能拼命令 */ }
   updateRunPreview();
 }
 // 组装与后端 standalone_container_run 等价的 docker run 命令（预览用）
 function buildRunCommand() {
-  var image = $('runImage').value;
+  let image = $('runImage').value;
   if (!image) return '';
-  var name = $('runName').value.trim();
+  let name = $('runName').value.trim();
   if (name && name.indexOf('standalone-') !== 0) name = 'standalone-' + name;
-  var ports = $('runPorts').value.trim();
-  var portArgs = ports ? ports.split(',').map(function(p) { return p.trim(); }).filter(Boolean)
+  let ports = $('runPorts').value.trim();
+  let portArgs = ports ? ports.split(',').map(function(p) { return p.trim(); }).filter(Boolean)
                        .map(function(p) { return '-p ' + p; }).join(' ') : '';
-  var cmd = $('runCmd').value.trim();
+  let cmd = $('runCmd').value.trim();
   return 'docker run -d --name ' + (name || 'standalone-<镜像名>') + (portArgs ? ' ' + portArgs : '') + ' ' + image + (cmd ? ' ' + cmd : '');
 }
 function updateRunPreview() {
-  var pre = $('runPreview');
+  let pre = $('runPreview');
   if (!pre) return;
   pre.style.display = 'block';
   pre.textContent = buildRunCommand() || '（请选择镜像）';
 }
 function doRun() {
-  var image = $('runImage').value;
+  let image = $('runImage').value;
   if (!image) return toast('请选镜像', false);
-  var name = $('runName').value.trim();
-  var ports = $('runPorts').value.trim();
-  var body = { image: image };
+  let name = $('runName').value.trim();
+  let ports = $('runPorts').value.trim();
+  let body = { image: image };
   if (name) body.name = name;
   if (ports) body.ports = ports.split(',').map(function(p) { return p.trim(); }).filter(Boolean);
-  var cmd = $('runCmd').value.trim();
+  let cmd = $('runCmd').value.trim();
   if (cmd) body.command = cmd;
   api('POST', '/containers/standalone/run', body).then(function(d) {
     toast(d.hint ? (d.name + ' 已创建，但' + d.hint) : ('已启动 ' + d.name + ' ✓'), !d.hint);

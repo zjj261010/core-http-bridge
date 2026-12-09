@@ -1,0 +1,19 @@
+# 仓库风格基线（2026-12-09 立约）：编辑器层统一，先于任何格式化工具
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+[*.py]
+indent_style = space
+indent_size = 4
+
+[*.{js,html,css,mjs,json}]
+indent_style = space
+indent_size = 2
+
+[*.md]
+trim_trailing_whitespace = false

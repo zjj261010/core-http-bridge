@@ -1,0 +1,24 @@
+# ruff 配置（2026-12-09 立约）：先立后清——只开正确性类规则管增量。
+# 格式类规则（E1-E5/W 行宽空格引号）暂不启用：存量三代风格并存（详见 AGENTS.md 开发约定），
+# 一开会报数千条；等真要统一排版时再分批开启。
+target-version = "py310"
+line-length = 200
+
+exclude = [
+    ".venv", "venv", "__pycache__", ".pytest_cache",
+    "deploy",           # 部署产物
+    "static",           # 前端非 Python
+]
+
+[lint]
+select = [
+    "E9",    # 语法/缩进致命错误
+    "F",     # pyflakes：未定义名(F821)、未使用导入/变量(F401/F841)、重复定义(F811)
+]
+ignore = [
+    "F401",  # 顶层 import 供转口使用（app.py 聚合导出给延迟引用方）；如需收紧请逐文件开
+]
+
+[lint.per-file-ignores]
+# 测试文件允许少量惯用豁免
+"tests/*" = ["F841"]
