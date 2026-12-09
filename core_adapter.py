@@ -1,7 +1,9 @@
 """Small CORE 9.x adapter; does not modify installed CORE packages."""
 import json
 import threading
+
 from settings import request_file
+
 _lock = threading.RLock()
 
 
@@ -48,7 +50,9 @@ result = {'missing': sorted(set('''+repr(required)+''') - set(coreemu.service_ma
 
 def events(bridge, sid, handler):
     """Wait for an actual round trip before advertising a live event subscription."""
-    import time, uuid
+    import time
+    import uuid
+
     from core.api.grpc import wrappers
     ready=threading.Event()
     marker=uuid.uuid4().hex

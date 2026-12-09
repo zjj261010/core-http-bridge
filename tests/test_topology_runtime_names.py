@@ -1,6 +1,7 @@
 """User labels survive CORE's whitespace/path restrictions on native runtime names."""
 from types import SimpleNamespace
 from unittest.mock import patch
+
 import repository as repo
 import topologies
 

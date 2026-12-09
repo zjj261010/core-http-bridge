@@ -22,6 +22,7 @@ import ipaddress
 import re
 import subprocess
 from dataclasses import dataclass, field
+
 from fastapi import APIRouter, HTTPException
 
 MODES = ('tunnel', 'routed')
@@ -391,6 +392,7 @@ def _run(cmd: list[str], timeout: int = RUN_TIMEOUT) -> tuple[int, str]:
 
 def key_dir():
     from pathlib import Path
+
     from settings import settings
     return Path(settings.data_dir) / 'realhost-keys'
 
@@ -532,8 +534,8 @@ def teardown(states: list[dict], core_sid: int | None = None) -> list[dict]:
 
 def restore() -> list[dict]:
     """bridge 启动时对活跃部署幂等重建接管（命令可重入，重复执行无副作用）。"""
-    import repository as repo
     import platform_db
+    import repository as repo
     restored = []
     for record in repo.read('deployments').values():
         if record.get('status') not in ('running', 'stopped') or not record.get('realhost_state'):
@@ -581,7 +583,8 @@ def _public_key(name: str) -> str:
 @router.get('/realhosts/credentials')
 def list_credentials():
     """已登记的真机接入凭据（只返回公钥指纹与安装命令，私钥永不出宿主）。"""
-    import hashlib, base64
+    import base64
+    import hashlib
     out = []
     for name, record in sorted(_load_registry().items()):
         item = {'name': name, 'created_at': record.get('created_at'), 'address': record.get('address')}
@@ -599,7 +602,9 @@ def list_credentials():
 @router.post('/realhosts/credentials', status_code=201)
 def create_credential(body: dict):
     """生成专用 ed25519 密钥对。私钥落 data_dir/realhost-keys/<name>（600），返回公钥与安装命令。"""
-    import os, subprocess as sp
+    import os
+    import subprocess as sp
+
     import repository as repo
     name = str((body or {}).get('name') or '').strip()
     address = str((body or {}).get('address') or '').strip() or None
@@ -666,7 +671,8 @@ def bootstrap_credential(body: dict):
     - name 已登记：复用其公钥（不重置密钥对）；未登记：先生成专用密钥对再装。
     - password 只在本请求内使用，不写入任何存储/日志/审计；审计只记"谁给哪台机装了公钥"。
     """
-    import platform_db, repository as repo
+    import platform_db
+    import repository as repo
     name = str((body or {}).get('name') or '').strip()
     address = str((body or {}).get('address') or '').strip()
     user = str((body or {}).get('user') or 'root').strip() or 'root'

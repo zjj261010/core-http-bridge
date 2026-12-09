@@ -1,6 +1,10 @@
 """Distinct final acceptance: XML metadata, same-image versions, network protocols and discard."""
-import importlib.util,json,sys,time
+import importlib.util
+import json
+import sys
+import time
 from pathlib import Path
+
 spec=importlib.util.spec_from_file_location('acceptance',Path(__file__).with_name('real_acceptance.py'));s=importlib.util.module_from_spec(spec);spec.loader.exec_module(s)
 parent=s.ROOT;s.state.update(json.loads((parent/'focused-runtime-context.json').read_text()));s.owned.update(s.state.get('owned_sessions',[]));s.results=[]
 s.ROOT=parent/'closure';s.ROOT.mkdir(exist_ok=True);(s.ROOT/'evidence').mkdir(exist_ok=True)

@@ -1,7 +1,9 @@
 """pytest fixtures for CORE HTTP Bridge tests."""
 from __future__ import annotations
+
 from contextlib import asynccontextmanager
 from unittest.mock import MagicMock
+
 import pytest
 from fastapi.testclient import TestClient
 

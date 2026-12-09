@@ -1,6 +1,10 @@
-import json,urllib.request,subprocess,time
-from pathlib import Path
 import argparse
+import json
+import subprocess
+import time
+import urllib.request
+from pathlib import Path
+
 parser=argparse.ArgumentParser();parser.add_argument('--run-dir',required=True);args=parser.parse_args()
 root=Path(args.run_dir);c=json.loads((root/'context.json').read_text());base='http://127.0.0.1:18080'
 def request(method,path):

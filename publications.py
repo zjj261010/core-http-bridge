@@ -3,7 +3,9 @@ import copy
 import json
 import shlex
 from pathlib import Path
-from fastapi import APIRouter,HTTPException
+
+from fastapi import APIRouter, HTTPException
+
 import delivery
 import delivery_state as ds
 import repository as repo
@@ -131,7 +133,8 @@ def references(kind:str,name:str,version:int | None=None):
 
 @router.get('/versions/target/{name}/{version}/activation')
 def activation(name:str,version:int):
-    import core_adapter,app
+    import app
+    import core_adapter
     target=repo.revision('target',name,version)
     if not target: raise HTTPException(404,'靶标发布版本不存在')
     mapping,directory=versions.execution_mapping(name,target)

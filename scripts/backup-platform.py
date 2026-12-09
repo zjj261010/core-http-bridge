@@ -1,11 +1,11 @@
 """Consistent SQLite backup plus legacy metadata and service definitions."""
 import argparse
-from contextlib import closing
 import json
-from pathlib import Path
 import shutil
 import sqlite3
 import time
+from contextlib import closing
+from pathlib import Path
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--data-dir', default='/opt/artifacts/core-drill')

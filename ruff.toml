@@ -1,8 +1,7 @@
-# ruff 配置（2026-12-09 立约）：先立后清——只开正确性类规则管增量。
-# 格式类规则（E1-E5/W 行宽空格引号）暂不启用：存量三代风格并存（详见 AGENTS.md 开发约定），
-# 一开会报数千条；等真要统一排版时再分批开启。
+# ruff 配置（2026-12-09 立约，同日风格统一）：正确性规则管增量，format 统一存量排版。
+# 风格统一已一次性完成（tag pre-style-unify 为旧排版快照，格式化提交登记在 .git-blame-ignore-revs）。
 target-version = "py310"
-line-length = 200
+line-length = 100          # lint（E501 未启用）与 format 共用同一行宽
 
 exclude = [
     ".venv", "venv", "__pycache__", ".pytest_cache",
@@ -14,10 +13,15 @@ exclude = [
 select = [
     "E9",    # 语法/缩进致命错误
     "F",     # pyflakes：未定义名(F821)、未使用导入/变量(F401/F841)、重复定义(F811)
+    "I",     # import 排序（isort）；--fix 自动整理，函数内延迟 import 不受影响
 ]
 ignore = [
     "F401",  # 顶层 import 供转口使用（app.py 聚合导出给延迟引用方）；如需收紧请逐文件开
 ]
+
+[format]
+quote-style = "single"     # 与新代码及 JS 约定一致
+indent-style = "space"
 
 [lint.per-file-ignores]
 # 测试文件允许 pytest 惯用豁免：F811 = fixture/monkeypatch 覆盖重定义；F841 = 桩断言用局部量

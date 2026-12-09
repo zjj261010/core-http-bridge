@@ -27,19 +27,18 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
+from core.api.grpc import client as grpc_client
+from core.api.grpc import wrappers
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.openapi.docs import get_swagger_ui_html, get_swagger_ui_oauth2_redirect_html
-from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-
-from core.api.grpc import wrappers
-from core.api.grpc import client as grpc_client
 
 from bridge import CoreGrpcBridge
 from native_services import ServiceConfig
 from network_activity import Plan
-from settings import settings, request_file
+from settings import request_file, settings
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -645,8 +644,8 @@ def get_session(session_id: int):
     """获取指定会话详情"""
     s = bridge.get_session(session_id)
     data = _session_to_dict(s)
-    import topologies
     import platform_db
+    import topologies
     try:
         data['drill_id']=platform_db.ensure_drill(session_id)
         data['identity_status']='confirmed'
@@ -810,7 +809,9 @@ def session_alert(session_id: int, body: AlertBody):
 def add_node(session_id: int, body: NodeModel):
     """添加节点 (type: 0=DEFAULT, 1=PHYSICAL, 4=SWITCH, 6=WIRELESS_LAN, 10=EMANE, 15=DOCKER, 17=WIRELESS, 18=PODMAN)。
     body.instance 为来源实例名时自动登记部署引用（实例锁定扳机, 设计 §5.2）"""
-    import native_services, topologies, versions
+    import native_services
+    import topologies
+    import versions
     from core_adapter import activate
     with topologies.mutation_lock:
         binding = {}
@@ -917,7 +918,8 @@ def delete_node(session_id: int, node_id: int):
         pass  # 节点已不存在等情况 → 直接删
     result = bridge.delete_node(session_id,node_id)
     if result:
-        import platform_db, topologies
+        import platform_db
+        import topologies
         platform_db.release_deploy_ref_node(session_id,node_id)
         topologies.unbind(session_id,node_id)
     return {'result':result}
@@ -1323,7 +1325,9 @@ def _event_to_dict(event: wrappers.Event) -> dict:
 @app.get('/api/sessions/{session_id}/events/stream')
 def events_stream(session_id:int,request:Request):
     """Stream persisted event IDs; history and live data share one journal and cursor."""
-    import platform_db,time
+    import time
+
+    import platform_db
     try: drill_id=platform_db.ensure_drill(session_id)
     except platform_db.IdentityUnconfirmed as e: raise HTTPException(503,str(e))
     if not platform_db.subscribe_events(session_id):
@@ -1935,24 +1939,34 @@ async def terminal_ws(websocket: WebSocket, session_id: int, node_id: int):
 
 # ── 靶标包管理路由（Tab1 镜像管理 + Tab2 独立容器管理）──
 from target_admin import router as target_admin_router
+
 app.include_router(target_admin_router, tags=["靶标管理"])
 from topologies import router as topology_router
+
 app.include_router(topology_router, tags=["拓扑草稿与部署"])
 from publications import router as publications_router
+
 app.include_router(publications_router,tags=["版本草稿与发布"])
 from jobs import router as jobs_router
+
 app.include_router(jobs_router, tags=["导入任务"])
 from image_services import router as image_services_router
+
 app.include_router(image_services_router, tags=["镜像服务管理"])
 from native_services import router as native_services_router
+
 app.include_router(native_services_router, tags=["CORE 原生服务"])
 from network_activity import router as network_activity_router
+
 app.include_router(network_activity_router, tags=["背景流量与 Snort"])
 from validation_sequences import router as validation_router
+
 app.include_router(validation_router, tags=["容器平台验证接口"])
 from validation_actions import router as validation_actions_router
+
 app.include_router(validation_actions_router, tags=["验证动作映射"])
 from realhost import router as realhost_router
+
 app.include_router(realhost_router, tags=["真机接入"])
 
 if __name__ == "__main__":

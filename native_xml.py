@@ -2,11 +2,13 @@
 import copy
 import json
 import xml.etree.ElementTree as ET
+
 from fastapi import HTTPException
-from settings import request_file
-import repository as repo
+
 import platform_db
+import repository as repo
 import versions
+from settings import request_file
 
 KEY='http_bridge_bindings_v1'
 

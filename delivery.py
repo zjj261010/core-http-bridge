@@ -3,10 +3,10 @@ import ast
 import copy
 import hashlib
 import json
-import re
 import os
-import tempfile
+import re
 import shutil
+import tempfile
 from pathlib import Path
 
 
@@ -148,7 +148,8 @@ def install(directory, package, sources, templates, prefix):
     except BaseException:
         shutil.rmtree(stage_parent,ignore_errors=True)
         raise
-    import database,platform_db
+    import database
+    import platform_db
     def rollback():
         shutil.rmtree(original,ignore_errors=True)
         if backup.exists(): os.replace(backup,original)

@@ -5,13 +5,11 @@ from __future__ import annotations
 from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
-from fastapi.testclient import TestClient
 
 # conftest.py already patches CoreGrpcBridge globally
 from conftest import client, mock_bridge  # noqa: F401
-
 from core.api.grpc import wrappers
-
+from fastapi.testclient import TestClient
 
 # =========================================================================
 # Helper to create mock wrappers with realistic attributes

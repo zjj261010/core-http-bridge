@@ -6,25 +6,27 @@
 响应统一为 {"ok": bool, "data": {...}} / {"ok": False, "error": {"code", "message"}}（设计 §3.2）
 """
 import asyncio
+import functools
 import json
 import logging
 import os
 import pty
-from pathlib import Path
 import re
 import signal
 import subprocess
 import tarfile
+import threading
+from pathlib import Path
 
 from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
-from settings import settings
-import storage
+
 import delivery
-import threading
-import functools
 import repository
+import storage
 import versions
+from settings import settings
+
 _store_lock = threading.RLock()
 _dirty_packages=set()
 
@@ -248,7 +250,8 @@ def _service_registry() -> dict:
     if _svc_cache["loaded"]:
         return _svc_cache["registry"]
     names, registry = set(), {}
-    import sys, importlib
+    import importlib
+    import sys
     importlib.invalidate_caches()
     prefixes={p.name for p in Path(CUSTOM_SERVICES_DIR).glob('*') if p.is_dir()}
     for module in list(sys.modules):
@@ -435,7 +438,10 @@ def targets_import_image(body: dict):
 
 
 def _import_delivery(body:dict,checkpoint=None,reuse=None,input_keys=None):
-    import copy,time,shlex
+    import copy
+    import shlex
+    import time
+
     import delivery_state as ds
     try:
         body,mapping=ds.prepare(body)
@@ -914,8 +920,9 @@ def _validate_instance(inst: dict, available: dict) -> JSONResponse | None:
     if rt == 'netns' and not inst.get('services') and inst.get('model','PC') in ('PC','host','router','mdr'):
         return _err('CORE_DEFAULT_SERVICES', 'CORE 会为该型号回填默认服务；请至少明确选择一项服务，或选无默认服务的型号')
     if rt == 'netns':
-        from native_services import ServiceConfig, check_selection
         from pydantic import TypeAdapter
+
+        from native_services import ServiceConfig, check_selection
 
         names = []
         for service in inst.get('services') or []:
@@ -1325,8 +1332,8 @@ def monitor_containers():
     core_names = set()
     core_drills: dict = {}  # 容器名 -> ["d-xxx（会话N）", ...]（多会话归属标注, 设计 §7.2）
     try:
-        import platform_db
         import app as _app
+        import platform_db
         b = getattr(_app, "bridge", None)
         if b is not None:
             for s in b.get_sessions():
@@ -1453,9 +1460,10 @@ def precheck(session_id: int, wait: int = 8):
     L1 容器存活 / L2 声明服务的 validate 命令 / L3 编目端口探测。
     wait: 失败项宽限重试窗口（秒）——刚实例化时服务进程可能尚未完成端口绑定（慢机器实测踩过）。
     不回答漏洞是否可利用（无验证门禁原则, 设计 §1.3）。"""
-    import platform_db
     import time as _t
+
     import app as _app
+    import platform_db
     b = getattr(_app, "bridge", None)
     if b is None:
         return _err("BRIDGE_UNAVAILABLE", "bridge 未连接", status=503)
@@ -1543,7 +1551,8 @@ def precheck(session_id: int, wait: int = 8):
 
         # L3: 编目端口探测（镜像有 manifest 才有；宽限重试）
         img = getattr(n, "image", None) or ""
-        import topologies, repository
+        import repository
+        import topologies
         binding=topologies.bindings(session_id).get(str(n.id),{})
         target=repository.revision('target',binding.get('target_name',''),binding.get('target_version')) if binding.get('target_name') else None
         manifest=(target or {}).get('manifest') or _manifest_index().get(img) or {}

@@ -2,6 +2,7 @@
 from types import SimpleNamespace
 
 import pytest
+
 import platform_db as db
 import repository as repo
 

@@ -7,7 +7,6 @@ from core.api.grpc.wrappers import NodeType
 import network_activity as network
 import repository as repo
 
-
 RULE_IMPORT = '/network-activity/rulesets/import'
 TEST_RULE = b'# fixture\nalert tcp any any -> any any (\nmsg:"Marker # /* ( )"; sid:1000091; rev:1;\n)\n'
 

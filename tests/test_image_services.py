@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
 import image_services as images
 import repository as repo
 import target_admin as ta
@@ -244,8 +245,8 @@ def test_legacy_shared_implementation_can_be_grouped_without_overwriting_native_
     result=save(client,catalog,[legacy],'apply').json()['data']
     assert result['state']=='applied'
     target=repo.revision('target',catalog['target_name'],result['applied_target_version'])
-    from core.services.manager import ServiceManager
     from core.services.base import CoreService
+    from core.services.manager import ServiceManager
     class NativeSSH(CoreService):
         name='SSH'
         group='Native test fixture'

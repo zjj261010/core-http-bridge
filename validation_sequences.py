@@ -8,7 +8,6 @@ import ipaddress
 import json
 import logging
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
@@ -16,6 +15,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 

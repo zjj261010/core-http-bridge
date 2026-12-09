@@ -4,11 +4,13 @@
 隧道编号/tun 配置/systemd 单元语义来自 2026-12-08 宿主实测（见 realhost.py 头注）。
 """
 import sys
+
 sys.path.insert(0, '/opt/core-http-bridge')
 import json
-import pytest
-import realhost as rh
 
+import pytest
+
+import realhost as rh
 
 SWITCH = {'id': 1, 'type': 'switch', 'name': 's1'}
 TARGET = {'id': 2, 'type': 'docker', 'name': '靶标', 'image': 'target-x:v1'}
@@ -377,9 +379,10 @@ def test_teardown_ignores_missing_objects(monkeypatch):
 
 @pytest.fixture
 def client():
-    from fastapi.testclient import TestClient
-    import app as appmod
     from conftest import _noop_lifespan
+    from fastapi.testclient import TestClient
+
+    import app as appmod
     return TestClient(appmod.app)  # lifespan 被 conftest 的 autouse fixture 间接隔离
 
 
@@ -572,7 +575,9 @@ def test_bootstrap_failure_leaves_no_half_baked_credential(client, fake_ssh):
 
 def test_bootstrap_password_never_leaks(client, fake_ssh, caplog):
     """密码不得出现在：响应、审计、日志、凭据登记、私钥/公钥文件"""
-    import logging, repository as repo
+    import logging
+
+    import repository as repo
     caplog.set_level(logging.DEBUG)
     out = client.post('/realhosts/credentials/bootstrap',
                       json={'name': 'rh-leak', 'address': '10.0.0.7', 'password': SECRET})
@@ -581,7 +586,9 @@ def test_bootstrap_password_never_leaks(client, fake_ssh, caplog):
     assert SECRET not in json.dumps(repo.read('realhost_credentials'), ensure_ascii=False), '密码进了登记库'
     for path in rh.key_dir().iterdir():
         assert SECRET not in path.read_text(errors='replace'), f'密码进了 {path.name}'
-    import platform_db, sqlite3
+    import sqlite3
+
+    import platform_db
     with sqlite3.connect(platform_db.DB_PATH) as con:
         rows = con.execute("select action, detail from audit where action like 'realhost.credential%'").fetchall()
     assert rows and all(SECRET not in (d or '') for _, d in rows), '密码进了审计'

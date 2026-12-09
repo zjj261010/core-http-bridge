@@ -1,5 +1,13 @@
 """Prepare a reproducible isolated test fixture; optional explicit CORE bootstrap."""
-import argparse,json,os,secrets,socket,subprocess,tarfile,time,uuid
+import argparse
+import json
+import os
+import secrets
+import socket
+import subprocess
+import tarfile
+import time
+import uuid
 from pathlib import Path
 
 p=argparse.ArgumentParser();p.add_argument('--run-dir',required=True);p.add_argument('--image',default='target-dmz-base:v3');p.add_argument('--start-via-core',action='store_true');args=p.parse_args()

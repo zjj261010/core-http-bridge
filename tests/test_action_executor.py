@@ -1,5 +1,6 @@
 """action_executor 纯函数单测（docs/动作执行引擎设计开发文档.md §八-1）"""
 import sys
+
 sys.path.insert(0, '/opt/core-http-bridge')
 import action_executor as ae
 import validation_actions
@@ -15,7 +16,8 @@ class FakeRunner:
     def __call__(self, command, timeout=None):
         self.calls.append(command)
         # ua-echo 中继把命令 base64 编码进 curl UA——解码后按原始命令匹配（语义等价）
-        import re as _re, base64 as _b64
+        import base64 as _b64
+        import re as _re
         if 'base64 -d' in command:
             m = _re.search(r'echo ([A-Za-z0-9+/=]+) \| base64 -d', command)
             if m:
@@ -295,7 +297,9 @@ def test_timeout_is_fail_not_success():
 
 def test_haraka_template_renders_and_decodes():
     """C6-2（2026-12-02）：ExploitHarakaRce 模板渲染 + base64 解码 + 编译完整性。"""
-    import base64, re
+    import base64
+    import re
+
     import validation_actions as va
     t = va.CSLE_MACHINE['ExploitHarakaRce']['command_template']
     rendered, missing = ae.render(t, {'target_ip': '10.0.9.20'})
@@ -328,7 +332,9 @@ def test_haraka_judge_on_callback_output():
 def test_vsftpd_template_renders_and_decodes():
     """C7-2（2026-12-03）：ExploitVsftpdBackdoor 模板渲染 + base64 解码 + 编译完整性。
     序列=USER x:)+PASS 触发 6200 后门（CVE-2011-2523），判据 uid=0。"""
-    import base64, re
+    import base64
+    import re
+
     import validation_actions as va
     entry = va.route_exploit(exploit_id='vsftpd-234-backdoor')
     assert entry and entry['success_judge'] == 'uid=0'
@@ -374,7 +380,9 @@ def test_vsftpd_judge_on_backdoor_output():
 def test_dvwa_rfi_template_renders_and_executes():
     """C8-2（2026-12-03）：ExploitDvwaRfi 模板渲染 + base64 解码 + 编译 + execute_step 判定。
     无 CVE 设计（cve=[]）——exploit_id 走清单显式预写通道；判据 uid=（www-data）。"""
-    import base64, re
+    import base64
+    import re
+
     import validation_actions
     entry_full = validation_actions.route_exploit(exploit_id='dvwa-rfi')
     assert entry_full and entry_full['success_judge'] == 'uid='

@@ -1,6 +1,18 @@
 """One-pass real acceptance; requires an explicitly isolated host environment."""
-import argparse,asyncio,concurrent.futures,copy,json,sqlite3,subprocess,threading,time,traceback,urllib.request,urllib.error
+import argparse
+import asyncio
+import concurrent.futures
+import copy
+import json
+import sqlite3
+import subprocess
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.request
 from pathlib import Path
+
 import websockets
 
 parser=argparse.ArgumentParser();parser.add_argument('--url',required=True);parser.add_argument('--run-dir',required=True);args=parser.parse_args()

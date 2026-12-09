@@ -3,13 +3,14 @@ import contextlib
 import hashlib
 import json
 import shutil
+import threading
 import time
 import uuid
 from pathlib import Path
+
+import database
 import platform_db
 import storage
-import database
-import threading
 
 _SCHEMA = '''
 CREATE TABLE IF NOT EXISTS documents(collection TEXT, name TEXT, body TEXT NOT NULL, PRIMARY KEY(collection,name));

@@ -6,6 +6,7 @@ attachments; they are never guessed into groups or rewritten in place.
 from __future__ import annotations
 
 import ast
+import concurrent.futures
 import copy
 import hashlib
 import io
@@ -13,11 +14,10 @@ import ipaddress
 import json
 import re
 import shlex
+import tarfile
+import threading
 import uuid
 import zipfile
-import concurrent.futures
-import threading
-import tarfile
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
@@ -62,7 +62,8 @@ def store_attachment(content, name, role='startup'):
     path = attachment_path(digest)
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
-        import os, tempfile
+        import os
+        import tempfile
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
             stream.write(content)
             temporary = stream.name
@@ -520,8 +521,10 @@ def activation_status():
 
 
 def commit(cid, body):
+    import app
+    import core_adapter
     import target_admin as ta
-    import app, core_adapter, topologies
+    import topologies
     with topologies.mutation_lock, ta._store_lock:
         current = catalog_for(body['image_ref'])
         if current['catalog_id'] != cid:
@@ -722,7 +725,9 @@ def export_current(body: dict):
 
 
 def run_export(job,catalog):
-    import target_admin as ta, shutil
+    import shutil
+
+    import target_admin as ta
     root=settings.data_dir/'image-services'/'exports'/job['job_id']
     try:
         root.mkdir(parents=True,exist_ok=True)

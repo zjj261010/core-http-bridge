@@ -1,6 +1,14 @@
-import os,sys,json,subprocess,signal,threading,time,socket
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+
 ROOT=Path(__file__).parent
 TOKEN=json.loads((ROOT/'control.json').read_text())['token']
 env=dict(os.environ,TMPDIR=str((ROOT/'coretmp').resolve()),PYTHONDONTWRITEBYTECODE='1',PYTHONPATH='')

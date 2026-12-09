@@ -5,10 +5,10 @@ import argparse
 import datetime
 import json
 import os
-from pathlib import Path
 import shutil
 import sys
 import uuid
+from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parents[1]
 DEFAULT_ROOT = Path.home() / '.local' / 'share' / 'core-http-bridge'

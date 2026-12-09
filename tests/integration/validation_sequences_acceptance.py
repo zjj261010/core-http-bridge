@@ -1,12 +1,12 @@
 """Use an isolated Bridge, real CORE Docker nodes and Snort, and a mock receiver."""
 import argparse
 import json
-from pathlib import Path
 import sqlite3
 import time
-from uuid import uuid4
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
+from uuid import uuid4
 
 
 def main(root):

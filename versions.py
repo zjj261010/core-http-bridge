@@ -4,6 +4,7 @@ import hashlib
 import json
 import shutil
 from pathlib import Path
+
 import delivery
 import repository as repo
 
@@ -63,7 +64,8 @@ def materialize(name,published):
     existed=dst.exists()
     dst.mkdir(parents=True,exist_ok=True)
     if not existed:
-        import database,platform_db
+        import database
+        import platform_db
         database.on_rollback(platform_db.DB_PATH,lambda:shutil.rmtree(dst,ignore_errors=True))
     for fn,source in published.get('sources',{}).items():
         path=dst/Path(fn).name

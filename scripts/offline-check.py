@@ -1,10 +1,10 @@
 """Check the offline Bridge environment in the selected CORE interpreter."""
 import argparse
-from importlib.metadata import PackageNotFoundError, version
-from pathlib import Path
 import platform
 import shutil
 import sys
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCK = ROOT / 'requirements-linux-x86_64-py310.txt'

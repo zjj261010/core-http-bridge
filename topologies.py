@@ -2,10 +2,12 @@
 import copy
 import threading
 from typing import Annotated
+
 from fastapi import APIRouter, HTTPException, Query
+
+import platform_db
 import repository as repo
 import versions
-import platform_db
 
 router=APIRouter()
 mutation_lock=threading.RLock()
@@ -30,9 +32,10 @@ def display_name(run):
 @router.get('/topology-workspace')
 def workspace(summary: bool = False):
     """Join saved configurations and live execution identities without rewriting history."""
+    from core.services.manager import ServiceManager
+
     import app
     import core_adapter
-    from core.services.manager import ServiceManager
     saved=list(repo.read('topologies').values())
     sessions=[]
     error=None
@@ -146,8 +149,9 @@ def workspace_action(sid:int,action:str,body:dict):
 
 
 def validate(definition, pin=True, *, check_local=False):
-    import app
     import ipaddress
+
+    import app
     import native_services
     import network_activity
     if definition.get('format')=='core-xml':
@@ -258,6 +262,7 @@ def validate(definition, pin=True, *, check_local=False):
 
 def require_local_images(images):
     import shlex
+
     import target_admin
     missing = [image for image in sorted(images)
                if target_admin._docker('image inspect ' + shlex.quote(image), 30)[1]]
@@ -468,7 +473,8 @@ def _signature(definition):
 
 def prepare_start(sid):
     """Freeze first execution; changed definitions become a new logical deployment."""
-    import platform_db,native_xml
+    import native_xml
+    import platform_db
     with mutation_lock:
         current=for_session(sid)
         # Older deployments predate has_run; preserve their recorded execution.
@@ -608,7 +614,8 @@ def redeploy(deployment_id:str):
     d=repo.read('deployments',deployment_id)
     if not d: raise HTTPException(404,'部署不存在')
     if d.get('native_xml'):
-        import native_xml,app
+        import app
+        import native_xml
         response=native_xml.load(app.bridge,d['native_xml'])
         if not response['result']: raise HTTPException(400,'XML 快照重新部署失败')
         return {'ok':True,'data':repo.read('deployments',response['deployment_id'])}
@@ -648,8 +655,9 @@ def upgrade(topology_id:str,body:dict):
 @router.post('/api/sessions/{sid}/connectivity')
 def connectivity(sid:int,body:dict):
     """User-triggered IPv4 reachability, distinct from declaration/service readiness."""
-    import app
     import ipaddress
+
+    import app
     session=app.bridge.get_session(sid)
     if app._enum_val(session.state) not in (4,5): raise HTTPException(409,'请先启动会话')
     probes=body.get('probes') or []
@@ -671,9 +679,10 @@ def connectivity(sid:int,body:dict):
         transport='node'
         if rc==127 and app._enum_val(session.nodes[source].type)==15:
             # Minimal images may omit ping; use the host binary in the same network namespace.
-            import subprocess
-            import target_admin
             import shlex
+            import subprocess
+
+            import target_admin
             runtime=session.nodes[source].name
             pid,code=target_admin._docker('inspect --format {{.State.Pid}} '+shlex.quote(runtime),10)
             if code==0 and pid.strip().isdigit() and int(pid)>0:

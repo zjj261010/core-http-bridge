@@ -1,10 +1,9 @@
 """Loopback-only mock for IF-02 and IF-03 integration."""
 import argparse
-from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
-from pathlib import Path
 import sqlite3
-
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 ENDPOINTS = {
     '/api/v1/execution-results': ('results', 'received_steps'),

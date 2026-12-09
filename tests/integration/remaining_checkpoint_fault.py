@@ -1,6 +1,10 @@
 """First-run crash check: terminate the real Bridge after image checkpoint commits."""
-import importlib.util,json,sys,time
+import importlib.util
+import json
+import sys
+import time
 from pathlib import Path
+
 spec=importlib.util.spec_from_file_location('remaining',Path(__file__).with_name('remaining_plan_acceptance.py'));t=importlib.util.module_from_spec(spec);spec.loader.exec_module(t)
 t.current='CHECKPOINT-FAULT';root=t.ROOT;result={'id':'CHECKPOINT-FAULT'}
 package=t.P+'-crash-piece'

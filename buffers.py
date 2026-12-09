@@ -1,6 +1,7 @@
 """Bound PTY buffering with backpressure instead of dropping terminal bytes."""
 import asyncio
 
+
 class PtyQueue(asyncio.Queue):
     def __init__(self, loop, fd):
         super().__init__(maxsize=128)

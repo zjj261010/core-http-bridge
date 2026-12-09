@@ -20,8 +20,9 @@ import sqlite3
 import subprocess
 import threading
 import time
-from settings import settings
+
 import database
+from settings import settings
 
 DB_PATH = str(settings.db_path)
 logger = logging.getLogger("core.platform_db")
@@ -171,7 +172,9 @@ class IdentityUnconfirmed(RuntimeError):
 
 
 def ensure_drill(core_sid:int, identity:str | None=None) -> str:
-    import app,core_adapter,repository as repo
+    import app
+    import core_adapter
+    import repository as repo
     try:
         if identity is None: identity=core_adapter.identities(app.bridge).get(str(core_sid))
         if not identity: raise ValueError('无法取得 CORE 会话实体标识')

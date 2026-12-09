@@ -3,7 +3,9 @@ import copy
 import json
 from types import SimpleNamespace
 from unittest.mock import patch
+
 import pytest
+
 import platform_db as db
 import repository as repo
 

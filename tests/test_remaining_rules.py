@@ -1,9 +1,11 @@
 """Database invariants for the remaining plan, independent of a live daemon."""
 import concurrent.futures
 import sqlite3
+
 import pytest
-import repository as repo
+
 import platform_db as db
+import repository as repo
 
 
 def test_one_active_identity_for_concurrent_requests():
