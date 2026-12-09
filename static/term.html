@@ -11,7 +11,7 @@ body { background:#0a0a0a; color:#0f0; font-family:monospace; height:100vh; disp
 .header .title { color:#0f0; font-size:14px; font-weight:bold; }
 .header .label { color:#888; font-size:12px; }
 #termBox { flex:1; padding:12px; overflow:auto; }
-#termBox .xterm { max-width:fit-content; }
+#term { height:100%; }
 .conn-bar { display:flex; padding:8px 12px; gap:8px; background:#111; border-top:1px solid #222; align-items:center; }
 #connBtn { padding:6px 16px; border-radius:4px; border:none; cursor:pointer; font-size:13px; font-weight:500; background:#22c55e; color:#000; }
 #connBtn:hover { background:#16a34a; }
@@ -39,10 +39,12 @@ body { background:#0a0a0a; color:#0f0; font-family:monospace; height:100vh; disp
   <span id="status">disconnected</span>
 </div>
 <script src="/static/vendor/xterm/xterm.js"></script>
+<script src="/static/vendor/xterm/xterm-addon-fit.js"></script>
 <script>
 // 终端渲染用 xterm.js（VS Code 同款完整终端模拟器）: 光标定位/清屏/备屏/颜色全支持,
-// top/vim 等全屏程序不再叠印乱码。后端 WS 原样转发 PTY 字节流, 协议不变。
-// 网格固定 80x24 —— 与后端 PTY winsize 一致(app.py terminal_ws 设置), resize 同步未做。
+// top/vim 等全屏程序不再叠印乱码。后端 WS 原样转发 PTY 字节流(键盘=文本帧)。
+// 尺寸自适应: fit addon 算行列数, 经二进制控制帧同步 PTY winsize(内核发 SIGWINCH
+// 让 top/vim 自动重画)——二进制帧与键盘文本帧协议级零冲突。
 var params = new URLSearchParams(location.search);
 var sid = params.get('sid');
 var nid = params.get('nid');
@@ -64,10 +66,29 @@ var term = new Terminal({
   scrollback: 2000,
   theme: { background: '#0a0a0a', foreground: '#33ff33', cursor: '#33ff33', selectionBackground: '#234f23' }
 });
+var fitAddon = new FitAddon.FitAddon();
+term.loadAddon(fitAddon);
 term.open(document.getElementById('term'));
+try { fitAddon.fit(); } catch (e) {}
 term.write('\x1b[2m[就绪。点击 Connect 或等待自动连接]\x1b[0m\r\n');
 
 function log(msg) { term.write('\x1b[2m' + msg + '\x1b[0m\r\n'); }
+
+// 尺寸同步: 仅在已连接时把行列数告知后端(150ms 防抖)
+var resizeTimer = null;
+function syncSize() {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(function() {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    try { fitAddon.fit(); } catch (e) { return; }
+    ws.send(new TextEncoder().encode(
+      JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows })
+    ));
+  }, 150);
+}
+window.addEventListener('resize', syncSize);
+if (window.ResizeObserver) { new ResizeObserver(syncSize).observe(document.getElementById('termBox')); }
 
 async function toggleConn() {
   if (checkingIdentity || (ws && ws.readyState === WebSocket.CONNECTING)) return;
@@ -93,6 +114,7 @@ async function toggleConn() {
       btn.textContent = 'Disconnect'; btn.className = 'disconnect';
       term.focus();
       log('[已连接 ' + nm + ']');
+      syncSize();   // 连接建立后立即把当前网格尺寸同步给 PTY
     };
     ws.onmessage = function(e) { term.write(e.data); };
     ws.onclose = function() {

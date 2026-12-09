@@ -11,7 +11,6 @@ import functools
 import json
 import logging
 import os
-import pty
 import re
 import signal
 import subprocess
@@ -1533,43 +1532,22 @@ async def standalone_terminal_ws(websocket: WebSocket, name: str):
         return
 
     await websocket.accept()
-    master_fd = None
-    process = None
-    loop = asyncio.get_running_loop()
     try:
-        # 同 app.py 节点终端: docker exec 需要真实 PTY（-t 校验 + readline 行编辑），
-        # 用 pty.openpty() 生成对端，exec 进程挂 slave，后端读写 master
-        master_fd, slave_fd = pty.openpty()
-        cmd = f'docker exec -i -t {name} env TERM=xterm bash'
-        logger.info('standalone_terminal_ws: %s', cmd)
-        process = await asyncio.create_subprocess_shell(
-            cmd, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd, start_new_session=True
-        )
-        os.close(slave_fd)
-        os.set_blocking(master_fd, False)
+        # docker exec CLI 的 -t 尺寸固定 80x24 且无法在线调整(CLI 不暴露 exec id,
+        # 调不了 resize 端点); 走 Docker API exec hijack: 流直连 + resize 真生效
+        # (容器内 top/vim 收 SIGWINCH 自动重画)
+        import docker_exec
+        from buffers import decode_resize_frame
 
-        from buffers import PtyQueue
-
-        read_queue = PtyQueue(loop, master_fd)
-
-        def _on_readable():
-            try:
-                data = os.read(master_fd, 4096)
-            except BlockingIOError:
-                return
-            except OSError:
-                read_queue.put_nowait(None)
-                return
-            read_queue.put_nowait(data if data else None)
-
-        read_queue.callback = _on_readable
-        loop.add_reader(master_fd, _on_readable)
+        exec_id = await docker_exec.create_exec(name, ['env', 'TERM=xterm', 'bash'])
+        logger.info('standalone_terminal_ws: api exec %s (%s...)', name, exec_id[:12])
+        dreader, dwriter = await docker_exec.attach_exec(exec_id)
 
         async def pipe_to_ws():
             try:
                 while True:
-                    data = await read_queue.get()
-                    if data is None:
+                    data = await dreader.read(4096)
+                    if not data:
                         break
                     await websocket.send_text(data.decode(errors='replace'))
             except (WebSocketDisconnect, ConnectionResetError):
@@ -1578,15 +1556,21 @@ async def standalone_terminal_ws(websocket: WebSocket, name: str):
                 logger.exception('standalone terminal stdout pipe error')
 
         reader_task = asyncio.create_task(pipe_to_ws())
+        # starlette receive(): 文本帧带 'text' 键=键盘输入, 二进制帧带 'bytes' 键=
+        # 控制消息(resize), type=='websocket.disconnect'=断开
         try:
             while True:
-                raw = await websocket.receive_text()
-                if process.returncode is not None:
-                    break
-                if raw in ('\x03', '\x04'):
-                    os.write(master_fd, raw.encode())
-                else:
-                    os.write(master_fd, raw.encode())
+                msg = await websocket.receive()
+                if msg.get('type') == 'websocket.disconnect':
+                    raise WebSocketDisconnect(msg.get('code') or 1000)
+                if 'bytes' in msg:
+                    size = decode_resize_frame(msg.get('bytes') or b'')
+                    if size:
+                        await docker_exec.resize_exec(exec_id, *size)
+                    continue
+                raw = msg.get('text') or ''
+                dwriter.write(raw.encode())
+                await dwriter.drain()
         except WebSocketDisconnect:
             pass
         finally:
@@ -1595,24 +1579,10 @@ async def standalone_terminal_ws(websocket: WebSocket, name: str):
                 await reader_task
             except (asyncio.CancelledError, Exception):
                 pass
+            # 关闭 stdin 流 → 容器内 bash 收 EOF 退出, docker 回收 exec
+            dwriter.close()
             try:
-                loop.remove_reader(master_fd)
-            except Exception:
-                pass
-            # exec + bash 整进程组 SIGKILL（同 vcmd 教训: 单杀父进程留孤儿）
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except Exception:
-                try:
-                    process.kill()
-                except Exception:
-                    pass
-            try:
-                await process.wait()
-            except Exception:
-                pass
-            try:
-                os.close(master_fd)
+                await dwriter.wait_closed()
             except Exception:
                 pass
     except Exception as e:

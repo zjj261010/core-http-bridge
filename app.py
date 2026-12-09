@@ -14,16 +14,13 @@ Core HTTP Bridge — FastAPI 服务，将 CORE gRPC 接口暴露为 HTTP REST AP
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import json
 import logging
 import os
 import pty
 import re
 import signal
-import struct
 import subprocess
-import termios
 import threading
 from collections import deque
 from contextlib import asynccontextmanager
@@ -2191,6 +2188,153 @@ async def import_topology(request: Request):
 # ===================================================================
 
 
+def _terminal_audit_hooks(session_id: int, node_id: int):
+    """终端命令留痕钩子（设计 §8.1）：输入行与其后的输出配对入库。
+
+    返回 (flush_cmd, on_line, feed_output)；netns 与 docker 两条终端路径共用。
+    输出按行缓冲(剥 ANSI), 直到下一命令输入 / Ctrl+C / 断开时 flush 上一条。
+    交互式程序(top/vim)的输出归并不保证可读——演练"命令→结果"形态为准。
+    """
+    import re as _re
+
+    ansi_re = _re.compile(r'\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[=>]')
+    node_name = ''
+    try:
+        node, _ifaces, _links = bridge.get_node(session_id, node_id)
+        node_name = node.name
+    except Exception:
+        pass
+    pending: dict = {'input': None, 'output': []}
+
+    def flush_cmd():
+        if not pending['input']:
+            return
+        out = '\n'.join(pending['output'])[:2000]
+        try:
+            import platform_db
+
+            platform_db.write_audit(
+                'term.node',
+                session_id=session_id,
+                node_id=node_id,
+                node=node_name or str(node_id),
+                input=pending['input'][:500],
+                output=out,
+            )
+        except Exception:
+            logger.exception('terminal audit failed')
+        pending['input'] = None
+        pending['output'] = []
+
+    def on_line(line: str):
+        line = line.replace('\x7f', '').strip()
+        flush_cmd()  # 上一条命令连同其输出落库
+        if line:
+            pending['input'] = line
+            pending['output'] = []
+
+    def feed_output(chunk: str):
+        for ln in ansi_re.sub('', chunk.replace('\r', '')).split('\n'):
+            ln = ln.strip()
+            if ln:
+                if sum(map(len, pending['output'])) < 4000:
+                    pending['output'].append(ln[:2000])
+                elif not pending['output'][-1].endswith('[输出已截断]'):
+                    pending['output'].append('[输出已截断]')
+
+    return flush_cmd, on_line, feed_output
+
+
+async def _run_docker_terminal_session(
+    websocket: WebSocket, session_id: int, node_id: int, container: str
+):
+    """docker 节点终端：Docker API exec hijack 通道（resize 真生效）。
+
+    `docker exec` CLI 的 -t 尺寸固定 80x24 且 CLI 不暴露 exec id 调不了
+    resize 端点；API 路线 create → attach(hijack) → resize 让容器内
+    top/vim 收到 SIGWINCH。审计留痕与 netns 路径一致。
+    """
+    import docker_exec
+    from buffers import decode_resize_frame
+
+    _flush_cmd, _on_line, _feed_output = _terminal_audit_hooks(session_id, node_id)
+    exec_id = await docker_exec.create_exec(container, ['env', 'TERM=xterm', 'bash'])
+    logger.info('terminal_ws: docker api exec %s (%s...)', container, exec_id[:12])
+    dreader, dwriter = await docker_exec.attach_exec(exec_id)
+
+    async def pipe_to_ws():
+        try:
+            while True:
+                data = await dreader.read(4096)
+                if not data:
+                    break
+                text = data.decode(errors='replace')
+                try:
+                    _feed_output(text)
+                except Exception:
+                    pass
+                await websocket.send_text(text)
+        except (WebSocketDisconnect, ConnectionResetError):
+            pass
+        except Exception:
+            logger.exception('terminal_ws docker stdout pipe error')
+
+    reader_task = asyncio.create_task(pipe_to_ws())
+    input_buf: list[str] = []
+    try:
+        # starlette receive(): 文本帧带 'text' 键=键盘输入, 二进制帧带 'bytes' 键=
+        # 控制消息(resize), type=='websocket.disconnect'=断开
+        while True:
+            msg = await websocket.receive()
+            if msg.get('type') == 'websocket.disconnect':
+                raise WebSocketDisconnect(msg.get('code') or 1000)
+            if 'bytes' in msg:
+                size = decode_resize_frame(msg.get('bytes') or b'')
+                if size:
+                    await docker_exec.resize_exec(exec_id, *size)
+                continue
+            raw = msg.get('text') or ''
+            # 处理 Ctrl+C / Ctrl+D
+            if raw == '\x03':
+                dwriter.write(b'\x03')
+                await dwriter.drain()
+                _on_line(''.join(input_buf) + '^C')
+                input_buf.clear()
+            elif raw == '\x04':
+                dwriter.write(b'\x04')
+                await dwriter.drain()
+            else:
+                dwriter.write(raw.encode())
+                await dwriter.drain()
+                for ch in raw:
+                    if ch in ('\n', '\r'):
+                        _on_line(''.join(input_buf))
+                        input_buf.clear()
+                    elif ch >= ' ':
+                        if len(input_buf) < 8192:
+                            input_buf.append(ch)
+                        elif input_buf[-1] != '[输入已截断]':
+                            input_buf.append('[输入已截断]')
+    except WebSocketDisconnect:
+        pass
+    finally:
+        reader_task.cancel()
+        try:
+            await reader_task
+        except (asyncio.CancelledError, Exception):
+            pass
+        try:
+            _flush_cmd()  # 断开时把最后一条命令(含其输出)落库
+        except Exception:
+            pass
+        # 关闭 stdin 流 → 容器内 bash 收 EOF 退出, docker 回收 exec
+        dwriter.close()
+        try:
+            await dwriter.wait_closed()
+        except Exception:
+            pass
+
+
 @app.websocket('/api/sessions/{session_id}/nodes/{node_id}/terminal/ws')
 async def terminal_ws(websocket: WebSocket, session_id: int, node_id: int):
     """WebSocket 交互式终端。通过 vcmd 连接到节点的 bash，实现双向交互。
@@ -2211,6 +2355,18 @@ async def terminal_ws(websocket: WebSocket, session_id: int, node_id: int):
                 {'error': 'terminal not available (session not instantiated?)'}
             )
             await websocket.close(code=1011)
+            return
+
+        # docker 节点: daemon 返回的 `docker exec -it <容器名> ...` CLI 尺寸固定 80x24
+        # 且无法 resize → 改走 Docker API exec hijack(docker_exec.py), resize 真生效
+        if terminal.startswith('docker exec'):
+            import shlex
+
+            toks = shlex.split(terminal)
+            container = next((t for t in toks[2:] if not t.startswith('-')), None)
+            if not container:
+                raise RuntimeError(f'无法从终端命令解析容器名: {terminal}')
+            await _run_docker_terminal_session(websocket, session_id, node_id, container)
             return
 
         # 从 "vcmd -c <channel> -- /bin/bash" 构建交互式命令
@@ -2244,12 +2400,19 @@ async def terminal_ws(websocket: WebSocket, session_id: int, node_id: int):
         )
         os.close(slave_fd)  # 父进程只保留 master 端
         # openpty 默认 winsize 是 0x0, top/vim 等全屏程序 ioctl 拿到 0 尺寸行为未定义;
-        # 前端 xterm.js 网格也是 80x24, 两端对齐 (resize 同步未做, 固定尺寸)
-        fcntl.ioctl(master_fd, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))
+        # 先按默认 80x24 初始化, 前端 xterm fit 后经二进制控制帧同步真实尺寸
+        from buffers import (
+            INIT_COLS,
+            INIT_ROWS,
+            PtyQueue,
+            decode_resize_frame,
+            set_winsize,
+        )
+
+        set_winsize(master_fd, INIT_COLS, INIT_ROWS)
         os.set_blocking(master_fd, False)
 
         loop = asyncio.get_running_loop()
-        from buffers import PtyQueue
 
         read_queue = PtyQueue(loop, master_fd)
 
@@ -2290,62 +2453,28 @@ async def terminal_ws(websocket: WebSocket, session_id: int, node_id: int):
 
         reader_task = asyncio.create_task(pipe_stdout_to_ws())
 
-        # 终端命令留痕+结果（设计 §8.1）：输入行与其后的输出配对入库。
-        # 输出按行缓冲(剥 ANSI), 直到下一命令输入 / Ctrl+C / 断开时 flush 上一条。
-        # 交互式程序(top/vim)的输出归并不保证可读——演练"命令→结果"形态为准。
-        import re as _re
-
-        _ansi_re = _re.compile(r'\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[=>]')
-        node_name = ''
-        try:
-            node, _ifaces, _links = bridge.get_node(session_id, node_id)
-            node_name = node.name
-        except Exception:
-            pass
-        pending = {'input': None, 'output': []}
-
-        def _flush_cmd():
-            if not pending['input']:
-                return
-            out = '\n'.join(pending['output'])[:2000]
-            try:
-                import platform_db
-
-                platform_db.write_audit(
-                    'term.node',
-                    session_id=session_id,
-                    node_id=node_id,
-                    node=node_name or str(node_id),
-                    input=pending['input'][:500],
-                    output=out,
-                )
-            except Exception:
-                logger.exception('terminal audit failed')
-            pending['input'] = None
-            pending['output'] = []
-
-        def _on_line(line: str):
-            line = line.replace('\x7f', '').strip()
-            _flush_cmd()  # 上一条命令连同其输出落库
-            if line:
-                pending['input'] = line
-                pending['output'] = []
-
-        def _feed_output(chunk: str):
-            for ln in _ansi_re.sub('', chunk.replace('\r', '')).split('\n'):
-                ln = ln.strip()
-                if ln:
-                    if sum(map(len, pending['output'])) < 4000:
-                        pending['output'].append(ln[:2000])
-                    elif not pending['output'][-1].endswith('[输出已截断]'):
-                        pending['output'].append('[输出已截断]')
+        # 终端命令留痕+结果（设计 §8.1）：输入行与其后的输出配对入库（与 docker 分支共用）
+        _flush_cmd, _on_line, _feed_output = _terminal_audit_hooks(session_id, node_id)
 
         input_buf: list[str] = []
 
         # 主循环：从 WebSocket 读取 → 写入 PTY master (等价真实键盘输入)
+        # starlette receive(): 文本帧带 'text' 键=键盘输入, 二进制帧带 'bytes' 键=
+        # 控制消息(resize, 与键盘零冲突), type=='websocket.disconnect'=断开
         try:
             while True:
-                raw = await websocket.receive_text()
+                msg = await websocket.receive()
+                if msg.get('type') == 'websocket.disconnect':
+                    raise WebSocketDisconnect(msg.get('code') or 1000)
+                if 'bytes' in msg:
+                    size = decode_resize_frame(msg.get('bytes') or b'')
+                    if size and process.returncode is None:
+                        set_winsize(master_fd, *size)
+                        # 外层 ioctl 的 SIGWINCH 只发给前台进程组(openpty 后为空, 收不到);
+                        # vcmd 自带 sigwinch_handler, 显式发组信号让它同步节点内 tty
+                        os.killpg(process.pid, signal.SIGWINCH)
+                    continue
+                raw = msg.get('text') or ''
                 if process.returncode is not None:
                     break
                 # 处理 Ctrl+C / Ctrl+D
