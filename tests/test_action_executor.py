@@ -535,3 +535,76 @@ def test_dvwa_rfi_template_renders_and_executes():
     assert res.actual == 'SUCCESS', res
     res = ae.execute_step(FakeStep(), entry_full, {'target_ip': '10.0.11.20'}, R(0, 'FI-PAGE-END'))
     assert res.actual == 'FAIL', res
+
+
+def test_groovy_relay_wraps_and_judges():
+    """es1427 Groovy 中继（2026-12-09）：Degrade/Impact 经 POST /_search 送达目标。
+    注册表加通道不改既有映射（shellshock 仍 ua-echo）；命令 base64 进 Groovy 数组 exec，
+    输出经 python3 提取 fields.exp.value[0] 后按原判据判定。"""
+    assert ae.RELAY_CHANNELS['csle-shellshock'] == 'ua-echo'  # 既定映射不动
+    assert ae.RELAY_CHANNELS['csle-es1427'] == 'groovy-exec'
+    entry = {
+        'command_template': 'pkill -f {service}; true',
+        'success_judge': 'uid=',
+        'judge_hook': None,
+    }
+    ctx = {
+        'target_channel': {'exploit_id': 'csle-es1427', 'target_ip': '10.0.12.30'},
+        'placeholders': {'service': 'elasticsearch'},
+    }
+    runner = FakeRunner({}, default=(0, 'uid=1000(elasticsearch) gid=1000'))
+    r = ae.execute_step(FakeStep(5, 'DegradeServices'), entry, ctx, runner)
+    assert r.actual == ae.SUCCESS, r
+    sent = runner.calls[0]
+    assert 'POST http://10.0.12.30:9200/_search' in sent, sent
+    assert '--data-binary' in sent and 'as String[]' in sent, sent
+    m = re_search_base64_in_groovy(sent)
+    assert m, '中继命令应内嵌 base64 包裹的原始命令'
+    assert base64.b64decode(m.group(1)).decode() == 'pkill -f elasticsearch; true'
+    # 原文不经执行器（只以 base64 形态内嵌）——宿主误杀防线对 groovy 通道同样成立
+    assert 'pkill -f elasticsearch; true' not in runner.calls
+
+
+def re_search_base64_in_groovy(command):
+    import re
+
+    return re.search(r'echo ([A-Za-z0-9+/=]+) \| base64 -d', command)
+
+
+import base64  # noqa: E402  （groovy 用例集中使用）
+
+
+def test_es1427_exploit_registers_channel_then_impact_relays():
+    """全链路（纯函数层）：ExploitRemoteService(csle-es1427) SUCCESS → target_channel 自动登记
+    （登记端零改动）→ Impact 经 groovy 中继在目标执行 → SUCCESS。"""
+    steps = [
+        FakeStep(1, 'ExploitRemoteService', params={'exploit_id': 'csle-es1427'}),
+        FakeStep(2, 'Impact', params={'service': 'elasticsearch'}),
+    ]
+    entries = {
+        'ExploitRemoteService': {
+            'command_template': 'exploit_probe {target_ip}',
+            'success_judge': 'uid=',
+        },
+        'Impact': {'command_template': 'kill {service}', 'judge_hook': None, 'success_judge': ''},
+    }
+    ctx = {}
+    runner = FakeRunner({'exploit_probe': (0, 'uid=101(systemd-coredump)')}, default=(0, 'done'))
+    results = ae.execute_sequence(steps, lambda s: entries[s.action_name], ctx, runner)
+    assert [r.actual for r in results] == [ae.SUCCESS, ae.SUCCESS]
+    assert ctx.get('target_channel', {}).get('exploit_id') == 'csle-es1427'
+    # Impact 经 Groovy 中继：calls 含中继 curl（/_search）与解码行（FakeRunner 语义等价记录）
+    assert '  [decoded] kill elasticsearch' in runner.calls
+    assert any(
+        'POST http://10.0.1.20:9200/_search' in c
+        for c in runner.calls
+        if c != '  [decoded] kill elasticsearch'
+    )
+    # 注册表外的 exploit_id 不登记（如 sqli 无 shell，不得声称目标执行通道）
+    ctx2 = {}
+    steps2 = [FakeStep(1, 'ExploitRemoteService', params={'exploit_id': 'csle-sqli'})]
+    entries2 = {'ExploitRemoteService': {'command_template': 'sqli', 'success_judge': 'FLAG{'}}
+    r2 = ae.execute_sequence(
+        steps2, lambda s: entries2[s.action_name], ctx2, FakeRunner({}, default=(0, 'FLAG{abc'))
+    )
+    assert r2[0].actual == ae.SUCCESS and 'target_channel' not in ctx2
