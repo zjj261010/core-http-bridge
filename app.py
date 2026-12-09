@@ -27,87 +27,103 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
+from core.api.grpc import client as grpc_client
+from core.api.grpc import wrappers
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.openapi.docs import get_swagger_ui_html, get_swagger_ui_oauth2_redirect_html
-from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-
-from core.api.grpc import wrappers
-from core.api.grpc import client as grpc_client
 
 from bridge import CoreGrpcBridge
 from native_services import ServiceConfig
 from network_activity import Plan
-from settings import settings, request_file
+from settings import request_file, settings
 
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-logger = logging.getLogger("core-http-bridge")
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+logger = logging.getLogger('core-http-bridge')
 
 # ---------------------------------------------------------------------------
 # 统一错误处理
 # ---------------------------------------------------------------------------
 
 _GRPC_TO_HTTP = {
-    "NOT_FOUND": 404,
-    "INVALID_ARGUMENT": 400,
-    "ALREADY_EXISTS": 409,
-    "PERMISSION_DENIED": 403,
-    "UNAUTHENTICATED": 401,
-    "UNIMPLEMENTED": 501,
-    "UNAVAILABLE": 503,
-    "CANCELLED": 499,
-    "DEADLINE_EXCEEDED": 504,
-    "OUT_OF_RANGE": 400,
-    "FAILED_PRECONDITION": 400,
-    "ABORTED": 409,
-    "RESOURCE_EXHAUSTED": 429,
-    "INTERNAL": 500,
-    "DATA_LOSS": 500,
-    "UNKNOWN": 500,
+    'NOT_FOUND': 404,
+    'INVALID_ARGUMENT': 400,
+    'ALREADY_EXISTS': 409,
+    'PERMISSION_DENIED': 403,
+    'UNAUTHENTICATED': 401,
+    'UNIMPLEMENTED': 501,
+    'UNAVAILABLE': 503,
+    'CANCELLED': 499,
+    'DEADLINE_EXCEEDED': 504,
+    'OUT_OF_RANGE': 400,
+    'FAILED_PRECONDITION': 400,
+    'ABORTED': 409,
+    'RESOURCE_EXHAUSTED': 429,
+    'INTERNAL': 500,
+    'DATA_LOSS': 500,
+    'UNKNOWN': 500,
 }
 
 
 def _parse_grpc_error(exc: Exception) -> dict | None:
     """从 gRPC _InactiveRpcError 提取 status/detail/http_code。"""
-    if type(exc).__name__ != "_InactiveRpcError":
+    if type(exc).__name__ != '_InactiveRpcError':
         return None
     msg = str(exc)
     code_map = {
-        0: "OK", 1: "CANCELLED", 2: "UNKNOWN", 3: "INVALID_ARGUMENT",
-        4: "DEADLINE_EXCEEDED", 5: "NOT_FOUND", 6: "ALREADY_EXISTS",
-        7: "PERMISSION_DENIED", 8: "RESOURCE_EXHAUSTED",
-        9: "FAILED_PRECONDITION", 10: "ABORTED", 11: "OUT_OF_RANGE",
-        12: "UNIMPLEMENTED", 13: "INTERNAL", 14: "UNAVAILABLE",
-        15: "DATA_LOSS", 16: "UNAUTHENTICATED",
+        0: 'OK',
+        1: 'CANCELLED',
+        2: 'UNKNOWN',
+        3: 'INVALID_ARGUMENT',
+        4: 'DEADLINE_EXCEEDED',
+        5: 'NOT_FOUND',
+        6: 'ALREADY_EXISTS',
+        7: 'PERMISSION_DENIED',
+        8: 'RESOURCE_EXHAUSTED',
+        9: 'FAILED_PRECONDITION',
+        10: 'ABORTED',
+        11: 'OUT_OF_RANGE',
+        12: 'UNIMPLEMENTED',
+        13: 'INTERNAL',
+        14: 'UNAVAILABLE',
+        15: 'DATA_LOSS',
+        16: 'UNAUTHENTICATED',
     }
-    status_code = "UNKNOWN"
-    m = re.search(r"grpc_status:(\d+)", msg)
+    status_code = 'UNKNOWN'
+    m = re.search(r'grpc_status:(\d+)', msg)
     if m:
-        status_code = code_map.get(int(m.group(1)), "UNKNOWN")
+        status_code = code_map.get(int(m.group(1)), 'UNKNOWN')
     detail = msg
     m = re.search(r'grpc_message:"([^"]+)"', msg)
     if m:
         detail = m.group(1)
     http_code = _GRPC_TO_HTTP.get(status_code, 500)
-    return {"http": http_code, "status": status_code, "detail": detail}
+    return {'http': http_code, 'status': status_code, 'detail': detail}
 
 
 _HINTS: list[tuple[re.Pattern, str]] = [
-    (re.compile(r"session.*not found", re.I), "session_id 不存在，请先 POST /api/sessions 创建"),
-    (re.compile(r"node.*not found", re.I), "node_id 不存在或不属于该会话"),
-    (re.compile(r"interface.*not", re.I), "iface_id 不存在于该节点"),
-    (re.compile(r"does not have mobility"), "该节点没有配置移动模型（仅 WLAN/EMANE 节点支持）"),
-    (re.compile(r"not using BasicRangeModel"), "WLAN 节点需要先启动会话才能使用 BasicRangeModel"),
-    (re.compile(r"has no attribute|NoneType.*to_proto", re.I), "请求参数格式有误 — 缺少必填字段或字段类型错误"),
-    (re.compile(r"does not have.*interface", re.I), "iface_id 不存在于该节点"),
-    (re.compile(r"unknown", re.I), "请检查请求的资源是否存在"),
-    (re.compile(r"ptp links support at most"), "该节点已有足够接口，不要重复添加"),
-    (re.compile(r"NoneType.*to_proto", re.I), "请求体格式有误 — 缺少必填字段或字段类型不匹配（例如缺少 iface1/iface2 或 type 字段）"),
+    (re.compile(r'session.*not found', re.I), 'session_id 不存在，请先 POST /api/sessions 创建'),
+    (re.compile(r'node.*not found', re.I), 'node_id 不存在或不属于该会话'),
+    (re.compile(r'interface.*not', re.I), 'iface_id 不存在于该节点'),
+    (re.compile(r'does not have mobility'), '该节点没有配置移动模型（仅 WLAN/EMANE 节点支持）'),
+    (re.compile(r'not using BasicRangeModel'), 'WLAN 节点需要先启动会话才能使用 BasicRangeModel'),
+    (
+        re.compile(r'has no attribute|NoneType.*to_proto', re.I),
+        '请求参数格式有误 — 缺少必填字段或字段类型错误',
+    ),
+    (re.compile(r'does not have.*interface', re.I), 'iface_id 不存在于该节点'),
+    (re.compile(r'unknown', re.I), '请检查请求的资源是否存在'),
+    (re.compile(r'ptp links support at most'), '该节点已有足够接口，不要重复添加'),
+    (
+        re.compile(r'NoneType.*to_proto', re.I),
+        '请求体格式有误 — 缺少必填字段或字段类型不匹配（例如缺少 iface1/iface2 或 type 字段）',
+    ),
 ]
 
 
@@ -115,15 +131,15 @@ def _hint_from_detail(detail: str) -> str:
     for pattern, hint in _HINTS:
         if pattern.search(detail):
             return hint
-    return ""
+    return ''
 
 
-def _error_response(status_code: int, error: str, detail: str = "", hint: str = "") -> JSONResponse:
-    body: dict[str, str] = {"error": error}
+def _error_response(status_code: int, error: str, detail: str = '', hint: str = '') -> JSONResponse:
+    body: dict[str, str] = {'error': error}
     if detail:
-        body["detail"] = detail
+        body['detail'] = detail
     if hint:
-        body["hint"] = hint
+        body['hint'] = hint
     return JSONResponse(status_code=status_code, content=body)
 
 
@@ -139,11 +155,13 @@ async def lifespan(_app: FastAPI):
     global bridge
     bridge = CoreGrpcBridge(settings.core_address)
     bridge.connect()
-    logger.info("bridge connected to core-daemon")
+    logger.info('bridge connected to core-daemon')
     try:
         import platform_db
+
         platform_db.init()
         import jobs
+
         jobs.recover()
         __import__('image_services').recover()
         __import__('network_activity').recover()
@@ -155,23 +173,23 @@ async def lifespan(_app: FastAPI):
         except Exception:
             logger.exception('realhost restore failed')
         __import__('validation_sequences').start(bridge)
-        platform_db.start_sampler()   # reconciler + 事件落库 + 指标采样（5s）
-        logger.info("platform db sampler started")
+        platform_db.start_sampler()  # reconciler + 事件落库 + 指标采样（5s）
+        logger.info('platform db sampler started')
     except Exception:
-        logger.exception("platform_db startup failed")
+        logger.exception('platform_db startup failed')
     yield
-    await asyncio.to_thread(__import__("jobs").shutdown)
+    await asyncio.to_thread(__import__('jobs').shutdown)
     await asyncio.to_thread(__import__('validation_sequences').shutdown)
     __import__('image_services').shutdown()
     await asyncio.to_thread(__import__('network_activity').shutdown)
     bridge.close()
-    logger.info("bridge closed")
+    logger.info('bridge closed')
 
 
 app = FastAPI(
-    title="CORE HTTP Bridge",
-    description="HTTP REST API 包装 CORE 网络仿真器的 gRPC 接口",
-    version="1.1.0",
+    title='CORE HTTP Bridge',
+    description='HTTP REST API 包装 CORE 网络仿真器的 gRPC 接口',
+    version='1.1.0',
     lifespan=lifespan,
     docs_url=None,
 )
@@ -203,21 +221,23 @@ def swagger_oauth_redirect():
 async def global_exception_handler(request, exc):
     grpc_err = _parse_grpc_error(exc)
     if grpc_err:
-        detail = grpc_err["detail"]
+        detail = grpc_err['detail']
         hint = _hint_from_detail(detail)
-        logger.warning("gRPC %s %s %s -> %s: %s", request.method, request.url.path, grpc_err["status"], detail)
+        logger.warning(
+            'gRPC %s %s %s -> %s: %s', request.method, request.url.path, grpc_err['status'], detail
+        )
         return _error_response(
-            status_code=grpc_err["http"],
+            status_code=grpc_err['http'],
             error=detail,
-            detail="gRPC status: " + grpc_err["status"],
+            detail='gRPC status: ' + grpc_err['status'],
             hint=hint,
         )
-    logger.exception("unhandled exception on %s %s", request.method, request.url.path)
+    logger.exception('unhandled exception on %s %s', request.method, request.url.path)
     return _error_response(
         status_code=500,
-        error="internal server error",
+        error='internal server error',
         detail=str(exc)[:200],
-        hint="check server logs for details",
+        hint='check server logs for details',
     )
 
 
@@ -225,14 +245,17 @@ async def global_exception_handler(request, exc):
 # Pydantic 模型
 # ---------------------------------------------------------------------------
 
+
 class PositionModel(BaseModel):
     x: float = 0
     y: float = 0
+
 
 class GeoModel(BaseModel):
     lat: float = 0
     lon: float = 0
     alt: float = 0
+
 
 class InterfaceModel(BaseModel):
     model_config = {'extra': 'allow'}
@@ -245,6 +268,7 @@ class InterfaceModel(BaseModel):
     ip6_mask: int | None = None
     mtu: int | None = None
     node_id: int | None = None
+
 
 class LinkOptionsModel(BaseModel):
     model_config = {'extra': 'allow'}
@@ -260,12 +284,14 @@ class LinkOptionsModel(BaseModel):
     unidirectional: bool | None = None
     buffer: int | None = None
 
+
 class LinkModel(BaseModel):
     node1_id: int
     node2_id: int
     iface1: InterfaceModel | None = None
     iface2: InterfaceModel | None = None
     options: LinkOptionsModel | None = None
+
 
 class NodeModel(BaseModel):
     model_config = {'extra': 'allow'}
@@ -283,13 +309,15 @@ class NodeModel(BaseModel):
     instance_version: int | None = None
     service_overrides: dict[str, str | None] | None = None
     service_configs: dict[str, ServiceConfig | None] | None = None
-    instance: str | None = None   # 来源实例名——部署即登记引用（实例锁定扳机, 设计 §5.2）
+    instance: str | None = None  # 来源实例名——部署即登记引用（实例锁定扳机, 设计 §5.2）
     # 验证序列角色标记（V1.1 §2）：序列执行节点 / HTTP 验证目标（每拓扑至多一组）
     validation_source: bool | None = None
     validation_http_port: int | None = Field(default=None, ge=1, le=65535)
 
+
 class StartSessionRequest(BaseModel):
     definition: bool = False
+
 
 class LinkedRequest(BaseModel):
     node1_id: int
@@ -298,23 +326,27 @@ class LinkedRequest(BaseModel):
     iface2_id: int
     linked: bool
 
+
 class NodeCommandRequest(BaseModel):
     command: str
     wait: bool = True
     shell: bool = False
 
+
 class MobilityActionRequest(BaseModel):
     node_id: int
     action: str  # START | PAUSE | STOP
+
 
 class ServiceActionRequest(BaseModel):
     node_id: int
     service: str
     action: str  # START | STOP | RESTART | VALIDATE
 
+
 class CreateServiceRequest(BaseModel):
     name: str
-    group: str = "Custom"
+    group: str = 'Custom'
     executables: list[str] = []
     dependencies: list[str] = []
     directories: list[str] = []
@@ -325,27 +357,33 @@ class CreateServiceRequest(BaseModel):
     templates: dict[str, str] = {}
     recreate: bool = False
 
+
 class AlertBody(BaseModel):
     level: str  # DEFAULT|FATAL|ERROR|WARNING|NOTICE
     source: str
     text: str
     node_id: int | None = None
 
+
 class OpenXmlBody(BaseModel):
     data: str
     start: bool = False
 
+
 class ExecuteScriptBody(BaseModel):
     script: str
-    args: str = ""
+    args: str = ''
+
 
 class SetWlanConfigBody(BaseModel):
     wlan_id: int
     config: dict[str, str]
 
+
 class SetMobilityConfigBody(BaseModel):
     node_id: int
     config: dict[str, str]
+
 
 class SetEmaneModelConfigBody(BaseModel):
     node_id: int
@@ -353,22 +391,26 @@ class SetEmaneModelConfigBody(BaseModel):
     config: dict[str, str]
     iface_id: int | None = None
 
+
 class WlanLinkBody(BaseModel):
     wlan_id: int
     node1_id: int
     node2_id: int
     linked: bool
 
+
 class EmaneLinkBody(BaseModel):
     nem1: int
     nem2: int
     linked: bool
+
 
 class WirelessLinkedBody(BaseModel):
     wireless_id: int
     node1_id: int
     node2_id: int
     linked: bool
+
 
 class EmanePathlossesBody(BaseModel):
     node1_id: int
@@ -383,13 +425,14 @@ class EmanePathlossesBody(BaseModel):
 # 拓扑导入 模型
 # ---------------------------------------------------------------------------
 
+
 class TopologyNode(BaseModel):
     model_config = {'extra': 'allow'}
     """拓扑中的节点定义。"""
     id: int
     name: str
-    model: str | None = "PC"
-    type: str = "default"  # default | switch | wlan | wireless | hub | docker | emane
+    model: str | None = 'PC'
+    type: str = 'default'  # default | switch | wlan | wireless | hub | docker | emane
     x: float = 200
     y: float = 200
     services: list[str] | None = None
@@ -405,6 +448,7 @@ class TopologyNode(BaseModel):
     emane: str | None = None
     validation_source: bool | None = None
     validation_http_port: int | None = Field(default=None, ge=1, le=65535)
+
 
 class TopologyLink(BaseModel):
     model_config = {'extra': 'allow'}
@@ -424,6 +468,7 @@ class TopologyLink(BaseModel):
     jitter: int | None = None
     dup: int | None = None
 
+
 class NativeServicePreviewRequest(BaseModel):
     node_id: int = Field(default=1, ge=1)
     model: str = 'bare'
@@ -439,17 +484,18 @@ class TopologyWlan(BaseModel):
     name: str
     x: float = 200
     y: float = 200
-    range: str = "275"
-    bandwidth: str = "54000000"
-    delay: str = "5000"
-    jitter: str = "0"
-    error: str = "0"
+    range: str = '275'
+    bandwidth: str = '54000000'
+    delay: str = '5000'
+    jitter: str = '0'
+    error: str = '0'
+
 
 class TopologyInput(BaseModel):
     model_config = {'extra': 'allow'}
     """完整拓扑描述（JSON/XML 均可）。"""
     schema_version: int = 2
-    name: str = "topology"
+    name: str = 'topology'
     options: dict[str, str] | None = None
     nodes: list[TopologyNode] = []
     links: list[TopologyLink] = []
@@ -461,210 +507,294 @@ class TopologyInput(BaseModel):
 # 序列化辅助
 # ---------------------------------------------------------------------------
 
+
 def _enum_val(e: Any) -> int:
-    return e.value if hasattr(e, "value") else e
+    return e.value if hasattr(e, 'value') else e
+
 
 def _session_to_dict(s: wrappers.Session) -> dict:
     return {
-        "id": s.id,
-        "state": _enum_val(s.state),
-        "nodes": [_node_to_dict(n) for n in s.nodes.values()],
-        "links": [_link_to_dict(l) for l in (s.links or [])],
-        "dir": s.dir,
-        "user": s.user,
-        "file": str(s.file) if s.file else None,
+        'id': s.id,
+        'state': _enum_val(s.state),
+        'nodes': [_node_to_dict(n) for n in s.nodes.values()],
+        'links': [_link_to_dict(l) for l in (s.links or [])],
+        'dir': s.dir,
+        'user': s.user,
+        'file': str(s.file) if s.file else None,
     }
 
+
 def _session_summary_to_dict(s: wrappers.SessionSummary) -> dict:
-    return {"id": s.id, "state": _enum_val(s.state), "nodes": s.nodes, "file": s.file, "dir": s.dir}
+    return {'id': s.id, 'state': _enum_val(s.state), 'nodes': s.nodes, 'file': s.file, 'dir': s.dir}
+
 
 def _node_to_dict(n: wrappers.Node) -> dict:
     from native_services import from_core
 
     overrides, external = from_core(getattr(n, 'service_configs', {}) or {})
     return {
-        "id": n.id,
-        "name": n.name,
-        "type": _enum_val(n.type),
-        "model": n.model,
-        "position": {"x": n.position.x, "y": n.position.y} if n.position else None,
-        "geo": {"lat": n.geo.lat, "lon": n.geo.lon, "alt": n.geo.alt} if n.geo else None,
-        "services": list(n.services) if n.services else [],
-        **({"service_configs": overrides} if overrides else {}),
-        **({"external_service_files": external} if external else {}),
-        "emane": n.emane,
-        "icon": n.icon,
-        "image": n.image,
-        "server": n.server,
-        "dir": n.dir,
-        "channel": n.channel,
-        "canvas": n.canvas,
+        'id': n.id,
+        'name': n.name,
+        'type': _enum_val(n.type),
+        'model': n.model,
+        'position': {'x': n.position.x, 'y': n.position.y} if n.position else None,
+        'geo': {'lat': n.geo.lat, 'lon': n.geo.lon, 'alt': n.geo.alt} if n.geo else None,
+        'services': list(n.services) if n.services else [],
+        **({'service_configs': overrides} if overrides else {}),
+        **({'external_service_files': external} if external else {}),
+        'emane': n.emane,
+        'icon': n.icon,
+        'image': n.image,
+        'server': n.server,
+        'dir': n.dir,
+        'channel': n.channel,
+        'canvas': n.canvas,
     }
+
 
 def _link_to_dict(l: wrappers.Link) -> dict:
     return {
-        "node1_id": l.node1_id,
-        "node2_id": l.node2_id,
-        "type": _enum_val(l.type),
-        "iface1": _iface_to_dict(l.iface1) if l.iface1 else None,
-        "iface2": _iface_to_dict(l.iface2) if l.iface2 else None,
-        "options": _link_options_to_dict(l.options) if l.options else None,
+        'node1_id': l.node1_id,
+        'node2_id': l.node2_id,
+        'type': _enum_val(l.type),
+        'iface1': _iface_to_dict(l.iface1) if l.iface1 else None,
+        'iface2': _iface_to_dict(l.iface2) if l.iface2 else None,
+        'options': _link_options_to_dict(l.options) if l.options else None,
     }
+
 
 def _iface_to_dict(i: wrappers.Interface) -> dict:
     return {
-        "id": i.id, "name": i.name, "mac": i.mac, "ip4": i.ip4, "ip4_mask": i.ip4_mask,
-        "ip6": i.ip6, "ip6_mask": i.ip6_mask, "mtu": i.mtu, "node_id": i.node_id,
+        'id': i.id,
+        'name': i.name,
+        'mac': i.mac,
+        'ip4': i.ip4,
+        'ip4_mask': i.ip4_mask,
+        'ip6': i.ip6,
+        'ip6_mask': i.ip6_mask,
+        'mtu': i.mtu,
+        'node_id': i.node_id,
     }
+
 
 def _link_options_to_dict(o: wrappers.LinkOptions) -> dict:
     return {
-        "jitter": o.jitter, "key": o.key, "mburst": o.mburst, "mer": o.mer,
-        "loss": o.loss, "bandwidth": o.bandwidth, "burst": o.burst, "delay": o.delay,
-        "dup": o.dup, "unidirectional": o.unidirectional, "buffer": o.buffer,
+        'jitter': o.jitter,
+        'key': o.key,
+        'mburst': o.mburst,
+        'mer': o.mer,
+        'loss': o.loss,
+        'bandwidth': o.bandwidth,
+        'burst': o.burst,
+        'delay': o.delay,
+        'dup': o.dup,
+        'unidirectional': o.unidirectional,
+        'buffer': o.buffer,
     }
+
 
 def _config_option_to_dict(co: wrappers.ConfigOption) -> dict:
     return {
-        "label": co.label, "name": co.name, "value": co.value, "type": co.type,
-        "select": list(co.select) if co.select else [], "group": co.group,
+        'label': co.label,
+        'name': co.name,
+        'value': co.value,
+        'type': co.type,
+        'select': list(co.select) if co.select else [],
+        'group': co.group,
     }
+
 
 def _config_option_dict_to_dict(d: dict[str, wrappers.ConfigOption]) -> dict[str, dict]:
     return {k: _config_option_to_dict(v) for k, v in d.items()}
 
+
 def _wrappers_node(m: NodeModel) -> wrappers.Node:
     from native_services import to_core
 
-    pos = wrappers.Position(x=m.position.x, y=m.position.y) if m.position else wrappers.Position(x=200,y=200)
+    pos = (
+        wrappers.Position(x=m.position.x, y=m.position.y)
+        if m.position
+        else wrappers.Position(x=200, y=200)
+    )
     geo = wrappers.Geo(lat=m.geo.lat, lon=m.geo.lon, alt=m.geo.alt) if m.geo else None
     return wrappers.Node(
-        id=m.id, name=m.name,
+        id=m.id,
+        name=m.name,
         type=wrappers.NodeType(m.type) if m.type is not None else wrappers.NodeType.DEFAULT,
-        model=m.model, position=pos, geo=geo,
+        model=m.model,
+        position=pos,
+        geo=geo,
         services=set(m.services) if m.services else None,
         service_configs=to_core(bridge, m.service_configs),
-        emane=m.emane, icon=m.icon, image=m.image, server=m.server,
+        emane=m.emane,
+        icon=m.icon,
+        image=m.image,
+        server=m.server,
     )
+
 
 def _wrappers_iface(m: InterfaceModel | None) -> wrappers.Interface | None:
     if m is None:
         return None
     return wrappers.Interface(
-        id=m.id, name=m.name, mac=m.mac, ip4=m.ip4, ip4_mask=m.ip4_mask,
-        ip6=m.ip6, ip6_mask=m.ip6_mask, mtu=m.mtu, node_id=m.node_id,
+        id=m.id,
+        name=m.name,
+        mac=m.mac,
+        ip4=m.ip4,
+        ip4_mask=m.ip4_mask,
+        ip6=m.ip6,
+        ip6_mask=m.ip6_mask,
+        mtu=m.mtu,
+        node_id=m.node_id,
     )
+
 
 def _wrappers_link_opts(m: LinkOptionsModel | None) -> wrappers.LinkOptions | None:
     if m is None:
         return None
     return wrappers.LinkOptions(
-        jitter=m.jitter, key=m.key, mburst=m.mburst, mer=m.mer, loss=m.loss,
-        bandwidth=m.bandwidth, burst=m.burst, delay=m.delay, dup=m.dup,
-        unidirectional=m.unidirectional, buffer=m.buffer,
+        jitter=m.jitter,
+        key=m.key,
+        mburst=m.mburst,
+        mer=m.mer,
+        loss=m.loss,
+        bandwidth=m.bandwidth,
+        burst=m.burst,
+        delay=m.delay,
+        dup=m.dup,
+        unidirectional=m.unidirectional,
+        buffer=m.buffer,
     )
+
 
 # ---------------------------------------------------------------------------
 # 健康检查
 # ---------------------------------------------------------------------------
 
-@app.get("/health")
+
+@app.get('/health')
 def health():
     if bridge is None:
-        return _error_response(503, "bridge not initialized", hint="check server startup logs")
+        return _error_response(503, 'bridge not initialized', hint='check server startup logs')
     try:
         sessions = bridge.get_sessions()
-        return {"status": "ok", "sessions": len(sessions)}
+        return {'status': 'ok', 'sessions': len(sessions)}
     except Exception as e:
-        return _error_response(503, "bridge unavailable", detail=str(e)[:100],
-                               hint="ensure core-daemon is running on localhost:50051")
+        return _error_response(
+            503,
+            'bridge unavailable',
+            detail=str(e)[:100],
+            hint='ensure core-daemon is running on localhost:50051',
+        )
+
 
 # ── Frontend (SPA) ──
 # ── Static files ──
 
-@app.middleware("http")
+
+@app.middleware('http')
 async def _no_cache_html(request, call_next):
     """静态资源禁止启发式缓存：HTML 之外，JS/CSS 同样须每次协商——浏览器默认按
     last-modified 启发式缓存，改了 JS 可能数小时不生效（2026-12-01 前端审查抓出）。
     no-cache=每次带 ETag 协商，命中仍 304，不增流量只保鲜。"""
     response = await call_next(request)
     p = request.url.path
-    if p == "/" or (p.startswith("/static/") and p.endswith((".html", ".js", ".css"))):
-        response.headers["Cache-Control"] = "no-cache"
+    if p == '/' or (p.startswith('/static/') and p.endswith(('.html', '.js', '.css'))):
+        response.headers['Cache-Control'] = 'no-cache'
     return response
 
-_static_dir = os.path.join(os.path.dirname(__file__), "static")
+
+_static_dir = os.path.join(os.path.dirname(__file__), 'static')
 if os.path.isdir(_static_dir):
-    app.mount("/static", StaticFiles(directory=_static_dir), name="static")
+    app.mount('/static', StaticFiles(directory=_static_dir), name='static')
 
 # ── Frontend SPA ──
 
-@app.get("/term.html", include_in_schema=False)
+
+@app.get('/term.html', include_in_schema=False)
 def term_page():
     """Redirect to static term page."""
     import os
-    path = os.path.join(os.path.dirname(__file__), "static", "term.html")
-    if os.path.exists(path):
-        with open(path, encoding="utf-8") as f:
-            return HTMLResponse(content=f.read())
-    return HTMLResponse("<h1>Terminal page not found</h1>")
 
-@app.get("/", include_in_schema=False)
+    path = os.path.join(os.path.dirname(__file__), 'static', 'term.html')
+    if os.path.exists(path):
+        with open(path, encoding='utf-8') as f:
+            return HTMLResponse(content=f.read())
+    return HTMLResponse('<h1>Terminal page not found</h1>')
+
+
+@app.get('/', include_in_schema=False)
 def index():
     """Serve the frontend SPA from static/."""
-    path = os.path.join(os.path.dirname(__file__), "static", "index.html")
+    path = os.path.join(os.path.dirname(__file__), 'static', 'index.html')
     if os.path.exists(path):
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding='utf-8') as f:
             return HTMLResponse(content=f.read())
-    return HTMLResponse("<h1>CORE HTTP Bridge</h1><p>Frontend not found.</p>")
-@app.get("/api/sessions")
+    return HTMLResponse('<h1>CORE HTTP Bridge</h1><p>Frontend not found.</p>')
+
+
+@app.get('/api/sessions')
 def list_sessions():
     """获取所有会话摘要列表"""
     sessions = bridge.get_sessions()
     import repository
-    pending=repository.read('identity_diagnostics')
-    return [{**_session_summary_to_dict(s),'identity_status':pending.get(str(s.id),{}).get('status','unchecked')} for s in sessions]
 
-@app.post("/api/sessions", status_code=201)
+    pending = repository.read('identity_diagnostics')
+    return [
+        {
+            **_session_summary_to_dict(s),
+            'identity_status': pending.get(str(s.id), {}).get('status', 'unchecked'),
+        }
+        for s in sessions
+    ]
+
+
+@app.post('/api/sessions', status_code=201)
 def create_session(body: dict | None = None):
     """创建新会话。同时签发演练身份 drill_id（数据主键; CORE 会话号可回收, 见 platform_db）"""
-    session_id = body.get("session_id") if body else None
+    session_id = body.get('session_id') if body else None
     s = bridge.create_session(session_id)
     d = _session_to_dict(s)
     try:
         import platform_db
-        d["drill_id"] = platform_db.ensure_drill(s.id)
+
+        d['drill_id'] = platform_db.ensure_drill(s.id)
         platform_db.subscribe_events(s.id)  # 创建即订阅, 头几秒动作不漏录
     except Exception as e:
-        d.update(drill_id=None,identity_status="pending",identity_message=str(e))
-        logger.exception("issue drill failed")
+        d.update(drill_id=None, identity_status='pending', identity_message=str(e))
+        logger.exception('issue drill failed')
     return d
 
-@app.get("/api/sessions/{session_id}")
+
+@app.get('/api/sessions/{session_id}')
 def get_session(session_id: int):
     """获取指定会话详情"""
     s = bridge.get_session(session_id)
     data = _session_to_dict(s)
-    import topologies
     import platform_db
+    import topologies
+
     try:
-        data['drill_id']=platform_db.ensure_drill(session_id)
-        data['identity_status']='confirmed'
-        bound=topologies.bindings(session_id)
-        for node in data['nodes']: node.update(bound.get(str(node['id']),{}))
+        data['drill_id'] = platform_db.ensure_drill(session_id)
+        data['identity_status'] = 'confirmed'
+        bound = topologies.bindings(session_id)
+        for node in data['nodes']:
+            node.update(bound.get(str(node['id']), {}))
     except platform_db.IdentityUnconfirmed as e:
-        data.update(drill_id=None,identity_status='pending',identity_message=str(e))
+        data.update(drill_id=None, identity_status='pending', identity_message=str(e))
     return data
 
-@app.delete("/api/sessions/{session_id}")
+
+@app.delete('/api/sessions/{session_id}')
 def delete_session(session_id: int):
     """删除会话（演练身份正常关闭; 该会话的 metrics/events 保留供复盘, audit 永久保留）。
     stop 是异步收尾: 会话仍在 RUNTIME/DATACOLLECT 时先补 stop 并等状态退出（实测立即 delete 会失败）"""
     import time as _t
+
     __import__('network_activity').stop(session_id)
     try:
         s = bridge.get_session(session_id)
-        st = getattr(s.state, "value", s.state)
+        st = getattr(s.state, 'value', s.state)
         if st in (4, 5):
             try:
                 bridge.stop_session(session_id)
@@ -672,31 +802,35 @@ def delete_session(session_id: int):
                 pass
             for _ in range(20):  # 最多等 10s 让节点收尾
                 _t.sleep(0.5)
-                st2 = getattr(bridge.get_session(session_id).state, "value", None)
+                st2 = getattr(bridge.get_session(session_id).state, 'value', None)
                 if st2 not in (4, 5):
                     break
     except Exception:
         pass  # 会话已不存在等情况 → 直接尝试删除
     result = bridge.delete_session(session_id)
     if not result:
-        return {"result":False}
+        return {'result': False}
     import topologies
-    topologies.state(session_id,"closed")
+
+    topologies.state(session_id, 'closed')
     try:
         import platform_db
+
         platform_db.unsubscribe_events(session_id)
         platform_db.release_deploy_refs(core_sid=session_id)  # 会话删除 → 实例引用解除
-        platform_db.close_drill(session_id, status="closed")
+        platform_db.close_drill(session_id, status='closed')
     except Exception:
-        logger.exception("close drill failed")
-    return {"result": result}
+        logger.exception('close drill failed')
+    return {'result': result}
 
-@app.get("/api/sessions/{session_id}/check")
+
+@app.get('/api/sessions/{session_id}/check')
 def check_session(session_id: int):
     """检查会话是否存在"""
-    return {"result": bridge.check_session(session_id)}
+    return {'result': bridge.check_session(session_id)}
 
-@app.post("/api/sessions/{session_id}/start")
+
+@app.post('/api/sessions/{session_id}/start')
 def start_session(session_id: int, body: StartSessionRequest):
     """启动会话 (definition=True 仅定义, False 实例化并启动服务)"""
     import network_activity
@@ -729,15 +863,20 @@ def start_session(session_id: int, body: StartSessionRequest):
         # 真机接入（docs/真机接入拓扑-开发方案.md）：实例化成功后接管；失败只记状态不阻塞 RUNTIME
         if not body.definition and (definition.get('real_hosts') or []):
             import realhost
+
             def node_command(node_id: int, command: str):
                 # 回程路由须在节点 netns 内生效（shell=True 走 bash -c，与终端命令同通道）
                 return bridge.node_command(session_id, node_id, command, wait=True, shell=True)
+
             try:
-                response['real_hosts'] = realhost.takeover(definition, definition['real_hosts'], session_id,
-                                                          node_command=node_command)
+                response['real_hosts'] = realhost.takeover(
+                    definition, definition['real_hosts'], session_id, node_command=node_command
+                )
             except Exception as error:
                 logger.exception('realhost takeover failed for session %s', session_id)
-                response['real_hosts'] = [{'ok': False, 'step': 'exception', 'error': str(error)[:350]}]
+                response['real_hosts'] = [
+                    {'ok': False, 'step': 'exception', 'error': str(error)[:350]}
+                ]
             if response['real_hosts']:
                 record = topologies.for_session(session_id)
                 record['realhost_state'] = response['real_hosts']
@@ -758,7 +897,8 @@ def start_session(session_id: int, body: StartSessionRequest):
             repository.put('deployments', record['deployment_id'], record)
         return response
 
-@app.post("/api/sessions/{session_id}/stop")
+
+@app.post('/api/sessions/{session_id}/stop')
 def stop_session(session_id: int):
     """停止运行中的会话。停止后保留拓扑定义（节点/链路不丢失），
     状态重置为 DEFINITION_STATE，可再次 start。"""
@@ -770,102 +910,154 @@ def stop_session(session_id: int):
         bridge.stop_session(session_id)
         # 3. 从保存的定义中恢复拓扑（节点/链路仍保留）
         result, exceptions = bridge.start_session(session_data, definition=True)
-        if not result: return {'result':False,'exceptions':exceptions}
+        if not result:
+            return {'result': False, 'exceptions': exceptions}
         import topologies
-        topologies.state(session_id,'stopped')
-        return {"result": True}
+
+        topologies.state(session_id, 'stopped')
+        return {'result': True}
     except Exception as e:
         grpc_err = _parse_grpc_error(e)
         if grpc_err:
             return _error_response(
-                grpc_err["http"], grpc_err["detail"],
-                detail="gRPC status: " + grpc_err["status"],
-                hint=_hint_from_detail(grpc_err["detail"]),
+                grpc_err['http'],
+                grpc_err['detail'],
+                detail='gRPC status: ' + grpc_err['status'],
+                hint=_hint_from_detail(grpc_err['detail']),
             )
-        logger.exception("stop_session failed")
-        return _error_response(500, "internal server error", detail=str(e)[:200])
+        logger.exception('stop_session failed')
+        return _error_response(500, 'internal server error', detail=str(e)[:200])
 
-@app.post("/api/sessions/{session_id}/alert")
+
+@app.post('/api/sessions/{session_id}/alert')
 def session_alert(session_id: int, body: AlertBody):
     """发送告警到会话"""
     level_map = {
-        "DEFAULT": wrappers.AlertLevel.DEFAULT,
-        "FATAL": wrappers.AlertLevel.FATAL,
-        "ERROR": wrappers.AlertLevel.ERROR,
-        "WARNING": wrappers.AlertLevel.WARNING,
-        "NOTICE": wrappers.AlertLevel.NOTICE,
+        'DEFAULT': wrappers.AlertLevel.DEFAULT,
+        'FATAL': wrappers.AlertLevel.FATAL,
+        'ERROR': wrappers.AlertLevel.ERROR,
+        'WARNING': wrappers.AlertLevel.WARNING,
+        'NOTICE': wrappers.AlertLevel.NOTICE,
     }
     level = level_map.get(body.level.upper())
     if level is None:
-        return _error_response(400, "invalid alert level",
-                               detail=f"supported: {', '.join(level_map)}")
-    return {"result": bridge.alert(session_id, level, body.source, body.text, body.node_id)}
+        return _error_response(
+            400, 'invalid alert level', detail=f'supported: {", ".join(level_map)}'
+        )
+    return {'result': bridge.alert(session_id, level, body.source, body.text, body.node_id)}
 
 
 # ===================================================================
 # Node RPCs
 # ===================================================================
 
-@app.post("/api/sessions/{session_id}/nodes", status_code=201)
+
+@app.post('/api/sessions/{session_id}/nodes', status_code=201)
 def add_node(session_id: int, body: NodeModel):
     """添加节点 (type: 0=DEFAULT, 1=PHYSICAL, 4=SWITCH, 6=WIRELESS_LAN, 10=EMANE, 15=DOCKER, 17=WIRELESS, 18=PODMAN)。
     body.instance 为来源实例名时自动登记部署引用（实例锁定扳机, 设计 §5.2）"""
-    import native_services, topologies, versions
+    import native_services
+    import topologies
+    import versions
     from core_adapter import activate
+
     with topologies.mutation_lock:
         binding = {}
-        request_name = body.name   # 用户标签（重命名前留档, display_name 用）
+        request_name = body.name  # 用户标签（重命名前留档, display_name 用）
         if body.instance:
             try:
-                resets = [name for name, value in (body.service_configs or {}).items() if value is None]
-                resolved, dirs = versions.resolve(body.instance,body.instance_version,body.service_overrides)
+                resets = [
+                    name for name, value in (body.service_configs or {}).items() if value is None
+                ]
+                resolved, dirs = versions.resolve(
+                    body.instance, body.instance_version, body.service_overrides
+                )
                 # Incoming resolved fields are compatibility hints, never a second authority.
-                template = __import__('repository').revision('template',body.instance,resolved['instance_version'])
-                if body.image and body.image not in (resolved.get('image'),resolved.get('image_ref'),template.get('image_tag')):
+                template = __import__('repository').revision(
+                    'template', body.instance, resolved['instance_version']
+                )
+                if body.image and body.image not in (
+                    resolved.get('image'),
+                    resolved.get('image_ref'),
+                    template.get('image_tag'),
+                ):
                     raise ValueError('请求镜像与模板绑定不一致')
-                if body.services is not None and set(body.services) not in ({x['name'] for x in template.get('services',[])},set(resolved['services'])):
+                if body.services is not None and set(body.services) not in (
+                    {x['name'] for x in template.get('services', [])},
+                    set(resolved['services']),
+                ):
                     raise ValueError('请求服务与模板绑定不一致')
-                if body.type not in (None,0,15 if resolved['type']=='docker' else 0):
+                if body.type not in (None, 0, 15 if resolved['type'] == 'docker' else 0):
                     raise ValueError('节点类型与模板绑定不一致')
                 raw = resolved.pop('service_configs', {})
-                inherited = {name: ServiceConfig.model_validate(value) for name, value in raw.items()}
+                inherited = {
+                    name: ServiceConfig.model_validate(value) for name, value in raw.items()
+                }
                 if inherited or body.service_configs:
                     if resolved['type'] != 'default':
                         raise ValueError('只有 CORE 原生节点支持服务配置覆盖')
                     native_services.check_selection(resolved['services'], body.service_configs)
-                    resolved['service_configs'] = native_services.effective_configs(inherited, body.service_configs, resolved['services'])
+                    resolved['service_configs'] = native_services.effective_configs(
+                        inherited, body.service_configs, resolved['services']
+                    )
                 dep = topologies.for_session(session_id)
                 if body.id is None:
-                    body.id = max(bridge.get_session(session_id).nodes.keys(),default=0)+1
+                    body.id = max(bridge.get_session(session_id).nodes.keys(), default=0) + 1
                 display = body.name or body.instance
-                body = body.model_copy(update={**resolved,'type':15 if resolved['type']=='docker' else 0,'name':f'chb-{dep["deployment_id"][-12:]}-{body.id}' if resolved['type']=='docker' else display})
+                body = body.model_copy(
+                    update={
+                        **resolved,
+                        'type': 15 if resolved['type'] == 'docker' else 0,
+                        'name': f'chb-{dep["deployment_id"][-12:]}-{body.id}'
+                        if resolved['type'] == 'docker'
+                        else display,
+                    }
+                )
                 if dirs:
-                    result=activate(bridge,dirs,body.services or [])
-                    if result['missing']: raise ValueError('服务未在 daemon 注册: '+', '.join(result['missing']))
-                binding={k:resolved[k] for k in ('instance','instance_version','target_name','target_version','image_ref','service_overrides','service_selection','effective_services') if k in resolved}
+                    result = activate(bridge, dirs, body.services or [])
+                    if result['missing']:
+                        raise ValueError('服务未在 daemon 注册: ' + ', '.join(result['missing']))
+                binding = {
+                    k: resolved[k]
+                    for k in (
+                        'instance',
+                        'instance_version',
+                        'target_name',
+                        'target_version',
+                        'image_ref',
+                        'service_overrides',
+                        'service_selection',
+                        'effective_services',
+                    )
+                    if k in resolved
+                }
                 # 验证序列角色标记随节点绑定固化（部署时进运行快照, 验证序列受理依赖）
-                if body.validation_source: binding['validation_source'] = True
-                if body.validation_http_port: binding['validation_http_port'] = body.validation_http_port
+                if body.validation_source:
+                    binding['validation_source'] = True
+                if body.validation_http_port:
+                    binding['validation_http_port'] = body.validation_http_port
                 if resets:
                     binding['native_service_resets'] = resets
-                binding.update(display_name=display,runtime_name=body.name)
+                binding.update(display_name=display, runtime_name=body.name)
             except ValueError as e:
-                raise HTTPException(400,str(e))
-        if body.type in (None,0):
+                raise HTTPException(400, str(e))
+        if body.type in (None, 0):
             if body.id is None:
-                body.id=max(bridge.get_session(session_id).nodes.keys(),default=0)+1
-            body=body.model_copy(update={'name':f'n{body.id}'})
+                body.id = max(bridge.get_session(session_id).nodes.keys(), default=0) + 1
+            body = body.model_copy(update={'name': f'n{body.id}'})
         # 非 instance 路径（原生/docker+image）绑定同样要落 display/runtime_name——
         # 运行期 Docker 命名空间解析按 bindings.runtime_name 对账（deploy_definition 路径对所有节点都落）；
         # display 在重命名之前取，用户标签与运行名分离
-        display=binding.get('display_name') or request_name
-        binding.update(display_name=display,runtime_name=body.name)
+        display = binding.get('display_name') or request_name
+        binding.update(display_name=display, runtime_name=body.name)
         # 验证序列角色标记（非 instance 路径也要带上——部署绑定依赖）
-        if body.validation_source: binding['validation_source'] = True
-        if body.validation_http_port: binding['validation_http_port'] = body.validation_http_port
+        if body.validation_source:
+            binding['validation_source'] = True
+        if body.validation_http_port:
+            binding['validation_http_port'] = body.validation_http_port
         try:
             if body.service_configs:
-                if body.type not in (None,0):
+                if body.type not in (None, 0):
                     raise ValueError('只有 CORE 原生节点支持服务配置覆盖')
                 native_services.check_selection(body.services or [], body.service_configs)
             node_id = bridge.add_node(session_id, _wrappers_node(body))
@@ -874,33 +1066,39 @@ def add_node(session_id: int, body: NodeModel):
         if binding:
             import platform_db
             import repository
-            try:
-                drill=platform_db.ensure_drill(session_id)
-                with repository.transaction():
-                    topologies.bind(session_id,node_id,binding)
-                    if body.instance:
-                        platform_db.register_deploy_ref(drill,session_id,node_id,body.instance,body.instance_version)
-            except Exception:
-                bridge.delete_node(session_id,node_id)
-                raise
-        return {"node_id": node_id}
 
-@app.get("/api/sessions/{session_id}/nodes/{node_id}")
+            try:
+                drill = platform_db.ensure_drill(session_id)
+                with repository.transaction():
+                    topologies.bind(session_id, node_id, binding)
+                    if body.instance:
+                        platform_db.register_deploy_ref(
+                            drill, session_id, node_id, body.instance, body.instance_version
+                        )
+            except Exception:
+                bridge.delete_node(session_id, node_id)
+                raise
+        return {'node_id': node_id}
+
+
+@app.get('/api/sessions/{session_id}/nodes/{node_id}')
 def get_node(session_id: int, node_id: int):
     """获取节点详情（含接口和链路）"""
     node, ifaces, links = bridge.get_node(session_id, node_id)
     return {
-        "node": _node_to_dict(node),
-        "interfaces": [_iface_to_dict(i) for i in ifaces],
-        "links": [_link_to_dict(l) for l in links],
+        'node': _node_to_dict(node),
+        'interfaces': [_iface_to_dict(i) for i in ifaces],
+        'links': [_link_to_dict(l) for l in links],
     }
 
-@app.patch("/api/sessions/{session_id}/nodes/{node_id}")
+
+@app.patch('/api/sessions/{session_id}/nodes/{node_id}')
 def edit_node(session_id: int, node_id: int, icon: str | None = None):
     """编辑节点图标"""
-    return {"result": bridge.edit_node(session_id, node_id, icon=icon)}
+    return {'result': bridge.edit_node(session_id, node_id, icon=icon)}
 
-@app.delete("/api/sessions/{session_id}/nodes/{node_id}")
+
+@app.delete('/api/sessions/{session_id}/nodes/{node_id}')
 def delete_node(session_id: int, node_id: int):
     """删除节点。CORE delete_node 不级联删链——孤儿链路在节点 id 复用后会"嫁接"到新节点
     （实测：删节点→新拖节点同 id→链路视觉自动连上且删不掉）。先删该节点全部链路再删节点"""
@@ -908,50 +1106,64 @@ def delete_node(session_id: int, node_id: int):
         _node, _ifaces, links = bridge.get_node(session_id, node_id)
         for l in links:
             try:
-                bridge.delete_link(session_id, wrappers.Link(
-                    node1_id=l.node1_id, node2_id=l.node2_id,
-                    iface1=l.iface1, iface2=l.iface2))
+                bridge.delete_link(
+                    session_id,
+                    wrappers.Link(
+                        node1_id=l.node1_id, node2_id=l.node2_id, iface1=l.iface1, iface2=l.iface2
+                    ),
+                )
             except Exception as e:
-                logger.warning("cascade delete link %s-%s failed: %s", l.node1_id, l.node2_id, e)
+                logger.warning('cascade delete link %s-%s failed: %s', l.node1_id, l.node2_id, e)
     except Exception:
         pass  # 节点已不存在等情况 → 直接删
-    result = bridge.delete_node(session_id,node_id)
+    result = bridge.delete_node(session_id, node_id)
     if result:
-        import platform_db, topologies
-        platform_db.release_deploy_ref_node(session_id,node_id)
-        topologies.unbind(session_id,node_id)
-    return {'result':result}
+        import platform_db
+        import topologies
 
-@app.post("/api/sessions/{session_id}/nodes/{node_id}/move")
-def move_node(session_id: int, node_id: int,
-                    position: PositionModel | None = None, geo: GeoModel | None = None):
+        platform_db.release_deploy_ref_node(session_id, node_id)
+        topologies.unbind(session_id, node_id)
+    return {'result': result}
+
+
+@app.post('/api/sessions/{session_id}/nodes/{node_id}/move')
+def move_node(
+    session_id: int,
+    node_id: int,
+    position: PositionModel | None = None,
+    geo: GeoModel | None = None,
+):
     """移动节点（坐标或经纬度）"""
     if not position and not geo:
-        return _error_response(400, "must provide position or geo")
+        return _error_response(400, 'must provide position or geo')
     pos = wrappers.Position(x=position.x, y=position.y) if position else None
     g = wrappers.Geo(lat=geo.lat, lon=geo.lon, alt=geo.alt) if geo else None
-    return {"result": bridge.move_node(session_id, node_id, position=pos, geo=g)}
+    return {'result': bridge.move_node(session_id, node_id, position=pos, geo=g)}
 
-@app.post("/api/sessions/{session_id}/nodes/{node_id}/command")
+
+@app.post('/api/sessions/{session_id}/nodes/{node_id}/command')
 def node_command(session_id: int, node_id: int, body: NodeCommandRequest):
     """在节点上执行命令（需要会话已启动）。同步 def 交由 FastAPI 线程池执行，不阻塞事件循环。"""
     rc, output = bridge.node_command(session_id, node_id, body.command, body.wait, body.shell)
-    return {"return_code": rc, "output": output}
+    return {'return_code': rc, 'output': output}
 
-@app.get("/api/sessions/{session_id}/nodes/{node_id}/terminal")
+
+@app.get('/api/sessions/{session_id}/nodes/{node_id}/terminal')
 def get_node_terminal(session_id: int, node_id: int):
     """获取节点的终端命令字符串"""
-    return {"terminal": bridge.get_node_terminal(session_id, node_id)}
+    return {'terminal': bridge.get_node_terminal(session_id, node_id)}
 
 
 # ===================================================================
 # Link RPCs
 # ===================================================================
 
-@app.post("/api/sessions/{session_id}/links", status_code=201)
+
+@app.post('/api/sessions/{session_id}/links', status_code=201)
 def add_link(session_id: int, body: LinkModel):
     """添加链路。iface 未指定时按 CORE GUI 行为自动取节点下一个空闲接口 id
     （否则 proto3 默认实例让 daemon 收到 id=0，第二条链路报 interface already exists）"""
+
     def _next_iface_id(node_id: int) -> int:
         _node, ifaces, _links = bridge.get_node(session_id, node_id)
         used = {i.id for i in ifaces}
@@ -967,18 +1179,21 @@ def add_link(session_id: int, body: LinkModel):
     if iface2 is None:
         iface2 = InterfaceModel(id=_next_iface_id(body.node2_id))
     link = wrappers.Link(
-        node1_id=body.node1_id, node2_id=body.node2_id,
-        iface1=_wrappers_iface(iface1), iface2=_wrappers_iface(iface2),
+        node1_id=body.node1_id,
+        node2_id=body.node2_id,
+        iface1=_wrappers_iface(iface1),
+        iface2=_wrappers_iface(iface2),
         options=_wrappers_link_opts(body.options),
     )
     result, iface1, iface2 = bridge.add_link(session_id, link)
     return {
-        "result": result,
-        "iface1": _iface_to_dict(iface1) if iface1 else None,
-        "iface2": _iface_to_dict(iface2) if iface2 else None,
+        'result': result,
+        'iface1': _iface_to_dict(iface1) if iface1 else None,
+        'iface2': _iface_to_dict(iface2) if iface2 else None,
     }
 
-@app.patch("/api/sessions/{session_id}/links")
+
+@app.patch('/api/sessions/{session_id}/links')
 def edit_link(session_id: int, body: LinkModel):
     """编辑链路参数（bandwidth/delay/loss/jitter）及(未运行时)接口 IP。
 
@@ -995,7 +1210,7 @@ def edit_link(session_id: int, body: LinkModel):
     cur_if2: wrappers.Interface | None = None
     try:
         s = bridge.get_session(session_id)
-        for l in (s.links or []):
+        for l in s.links or []:
             if l.node1_id == body.node1_id and l.node2_id == body.node2_id:
                 if l.options:
                     cur_dict = _link_options_to_dict(l.options)
@@ -1008,7 +1223,9 @@ def edit_link(session_id: int, body: LinkModel):
         cur_dict.update(body.options.model_dump(exclude_unset=True))
     merged = LinkOptionsModel(**cur_dict) if cur_dict else None
 
-    def _iface_with_ip(m: InterfaceModel | None, cur: wrappers.Interface | None) -> wrappers.Interface | None:
+    def _iface_with_ip(
+        m: InterfaceModel | None, cur: wrappers.Interface | None
+    ) -> wrappers.Interface | None:
         """重建接口：以当前接口为基准保留 id/name/mac/node_id/mtu,
         覆盖 body 传入的 ip4/ip4_mask（未传的字段保留当前值）。"""
         if m is None:
@@ -1042,173 +1259,224 @@ def edit_link(session_id: int, body: LinkModel):
         if running:
             return _error_response(
                 409,
-                f"会话运行中({state.name})不可在线修改接口 IP",
-                detail="CORE 协议 EditLinkRequest 无 ip4 字段，运行中接口 IP 被锁定；"
-                       "要改 IP 请先停止会话（POST /api/sessions/{id}/stop）再 PATCH，"
-                       "桥后端会自动删链重建；或运行中直接删链后以新 IP 重建。"
-                       "仅 QoS（带宽/时延/丢包等）在运行中可改。",
-                hint="先停止会话，再改 IP；QoS 可直接改",
+                f'会话运行中({state.name})不可在线修改接口 IP',
+                detail='CORE 协议 EditLinkRequest 无 ip4 字段，运行中接口 IP 被锁定；'
+                '要改 IP 请先停止会话（POST /api/sessions/{id}/stop）再 PATCH，'
+                '桥后端会自动删链重建；或运行中直接删链后以新 IP 重建。'
+                '仅 QoS（带宽/时延/丢包等）在运行中可改。',
+                hint='先停止会话，再改 IP；QoS 可直接改',
             )
         # 未运行：删链 + 以新 IP 重建（保留原接口 id/name/mac 与合并后的 QoS）
         nif1 = _iface_with_ip(body.iface1, cur_if1)
         nif2 = _iface_with_ip(body.iface2, cur_if2)
-        bridge.delete_link(session_id, wrappers.Link(
-            node1_id=body.node1_id, node2_id=body.node2_id,
-            iface1=nif1, iface2=nif2,
-        ))
-        bridge.add_link(session_id, wrappers.Link(
-            node1_id=body.node1_id, node2_id=body.node2_id,
-            iface1=nif1, iface2=nif2,
-            options=_wrappers_link_opts(merged),
-        ))
-        return {"result": True, "action": "replace_ip", "state": state.name}
+        bridge.delete_link(
+            session_id,
+            wrappers.Link(
+                node1_id=body.node1_id,
+                node2_id=body.node2_id,
+                iface1=nif1,
+                iface2=nif2,
+            ),
+        )
+        bridge.add_link(
+            session_id,
+            wrappers.Link(
+                node1_id=body.node1_id,
+                node2_id=body.node2_id,
+                iface1=nif1,
+                iface2=nif2,
+                options=_wrappers_link_opts(merged),
+            ),
+        )
+        return {'result': True, 'action': 'replace_ip', 'state': state.name}
 
     # --- 3. 仅 QoS：走 EditLink（保留 id，不含 ip4）---
     link = wrappers.Link(
-        node1_id=body.node1_id, node2_id=body.node2_id,
+        node1_id=body.node1_id,
+        node2_id=body.node2_id,
         # 协议只用 iface 的 id(接口序号), ip4 等字段传不上去, 保留 id 即可
         iface1=_wrappers_iface(body.iface1) if body.iface1 else None,
         iface2=_wrappers_iface(body.iface2) if body.iface2 else None,
         options=_wrappers_link_opts(merged),
     )
-    return {"result": bridge.edit_link(session_id, link)}
+    return {'result': bridge.edit_link(session_id, link)}
 
-@app.delete("/api/sessions/{session_id}/links")
+
+@app.delete('/api/sessions/{session_id}/links')
 def delete_link(session_id: int, body: LinkModel):
     """删除链路"""
     link = wrappers.Link(
-        node1_id=body.node1_id, node2_id=body.node2_id,
-        iface1=_wrappers_iface(body.iface1), iface2=_wrappers_iface(body.iface2),
+        node1_id=body.node1_id,
+        node2_id=body.node2_id,
+        iface1=_wrappers_iface(body.iface1),
+        iface2=_wrappers_iface(body.iface2),
     )
-    return {"result": bridge.delete_link(session_id, link)}
+    return {'result': bridge.delete_link(session_id, link)}
 
-@app.post("/api/sessions/{session_id}/links/linked")
+
+@app.post('/api/sessions/{session_id}/links/linked')
 def linked(session_id: int, body: LinkedRequest):
     """切换链路通断（Linked=False 断开, True 接通）"""
-    bridge.linked(session_id, body.node1_id, body.node2_id,
-                  body.iface1_id, body.iface2_id, body.linked)
-    return {"result": True}
+    bridge.linked(
+        session_id, body.node1_id, body.node2_id, body.iface1_id, body.iface2_id, body.linked
+    )
+    return {'result': True}
 
 
 # ===================================================================
 # WLAN RPCs
 # ===================================================================
 
-@app.get("/api/sessions/{session_id}/wlan/{node_id}")
+
+@app.get('/api/sessions/{session_id}/wlan/{node_id}')
 def get_wlan_config(session_id: int, node_id: int):
     """获取 WLAN 配置"""
     return _config_option_dict_to_dict(bridge.get_wlan_config(session_id, node_id))
 
-@app.post("/api/sessions/{session_id}/wlan")
+
+@app.post('/api/sessions/{session_id}/wlan')
 def set_wlan_config(session_id: int, body: SetWlanConfigBody):
     """设置 WLAN 配置（range/bandwidth/delay/jitter/error等）"""
-    return {"result": bridge.set_wlan_config(session_id, body.wlan_id, body.config)}
+    return {'result': bridge.set_wlan_config(session_id, body.wlan_id, body.config)}
 
-@app.post("/api/sessions/{session_id}/wlan/link")
+
+@app.post('/api/sessions/{session_id}/wlan/link')
 def wlan_link(session_id: int, body: WlanLinkBody):
     """WLAN 节点间链路控制"""
-    return {"result": bridge.wlan_link(session_id, body.wlan_id, body.node1_id,
-                                        body.node2_id, body.linked)}
+    return {
+        'result': bridge.wlan_link(
+            session_id, body.wlan_id, body.node1_id, body.node2_id, body.linked
+        )
+    }
 
 
 # ===================================================================
 # Mobility RPCs
 # ===================================================================
 
-@app.get("/api/sessions/{session_id}/mobility/{node_id}")
+
+@app.get('/api/sessions/{session_id}/mobility/{node_id}')
 def get_mobility_config(session_id: int, node_id: int):
     """获取移动模型配置"""
     return _config_option_dict_to_dict(bridge.get_mobility_config(session_id, node_id))
 
-@app.post("/api/sessions/{session_id}/mobility")
+
+@app.post('/api/sessions/{session_id}/mobility')
 def set_mobility_config(session_id: int, body: SetMobilityConfigBody):
     """设置移动模型配置"""
-    return {"result": bridge.set_mobility_config(session_id, body.node_id, body.config)}
+    return {'result': bridge.set_mobility_config(session_id, body.node_id, body.config)}
 
-@app.post("/api/sessions/{session_id}/mobility/action")
+
+@app.post('/api/sessions/{session_id}/mobility/action')
 def mobility_action(session_id: int, body: MobilityActionRequest):
     """移动模型动作控制 (START/PAUSE/STOP)"""
-    action_map = {"START": wrappers.MobilityAction.START,
-                  "PAUSE": wrappers.MobilityAction.PAUSE,
-                  "STOP": wrappers.MobilityAction.STOP}
+    action_map = {
+        'START': wrappers.MobilityAction.START,
+        'PAUSE': wrappers.MobilityAction.PAUSE,
+        'STOP': wrappers.MobilityAction.STOP,
+    }
     action = action_map.get(body.action.upper())
     if action is None:
-        return _error_response(400, "invalid mobility action",
-                               detail=f"supported: {', '.join(action_map)}")
-    return {"result": bridge.mobility_action(session_id, body.node_id, action)}
+        return _error_response(
+            400, 'invalid mobility action', detail=f'supported: {", ".join(action_map)}'
+        )
+    return {'result': bridge.mobility_action(session_id, body.node_id, action)}
 
 
 # ===================================================================
 # Service RPCs
 # ===================================================================
 
-@app.get("/api/sessions/{session_id}/services/defaults")
+
+@app.get('/api/sessions/{session_id}/services/defaults')
 def get_service_defaults(session_id: int, node_id: int, name: str):
     """获取服务默认配置"""
     d = bridge.get_service_defaults(session_id, node_id, name)
     return {
-        "templates": d.templates,
-        "config": _config_option_dict_to_dict(d.config),
-        "modes": [{"name": m.name, "config": m.config} for m in (d.modes or [])],
+        'templates': d.templates,
+        'config': _config_option_dict_to_dict(d.config),
+        'modes': [{'name': m.name, 'config': m.config} for m in (d.modes or [])],
     }
 
-@app.get("/api/sessions/{session_id}/services/node")
+
+@app.get('/api/sessions/{session_id}/services/node')
 def get_node_service(session_id: int, node_id: int, name: str):
     """获取节点上某服务的配置值"""
-    return {"config": bridge.get_node_service(session_id, node_id, name)}
+    return {'config': bridge.get_node_service(session_id, node_id, name)}
 
-@app.get("/api/sessions/{session_id}/services/rendered")
+
+@app.get('/api/sessions/{session_id}/services/rendered')
 def get_service_rendered(session_id: int, node_id: int, name: str):
     """获取服务渲染后的文件内容"""
-    return {"rendered": bridge.get_service_rendered(session_id, node_id, name)}
+    return {'rendered': bridge.get_service_rendered(session_id, node_id, name)}
 
 
-@app.post("/native-services/{name}/preview")
+@app.post('/native-services/{name}/preview')
 def preview_native_service(name: str, body: NativeServicePreviewRequest):
     from native_services import render_preview
 
-    links = [link for link in _topology_links(body.links)
-             if body.node_id in (link.node1_id, link.node2_id) and link.node1_id != link.node2_id]
-    return {'ok': True, 'data': {'files': render_preview(
-        bridge, name, body.node_id, body.model, links, body.peer_types, body.config
-    )}}
+    links = [
+        link
+        for link in _topology_links(body.links)
+        if body.node_id in (link.node1_id, link.node2_id) and link.node1_id != link.node2_id
+    ]
+    return {
+        'ok': True,
+        'data': {
+            'files': render_preview(
+                bridge, name, body.node_id, body.model, links, body.peer_types, body.config
+            )
+        },
+    }
 
-@app.post("/api/sessions/{session_id}/services/action")
+
+@app.post('/api/sessions/{session_id}/services/action')
 def service_action(session_id: int, body: ServiceActionRequest):
     """服务动作: START/STOP/RESTART/VALIDATE"""
-    action_map = {"START": wrappers.ServiceAction.START,
-                  "STOP": wrappers.ServiceAction.STOP,
-                  "RESTART": wrappers.ServiceAction.RESTART,
-                  "VALIDATE": wrappers.ServiceAction.VALIDATE}
+    action_map = {
+        'START': wrappers.ServiceAction.START,
+        'STOP': wrappers.ServiceAction.STOP,
+        'RESTART': wrappers.ServiceAction.RESTART,
+        'VALIDATE': wrappers.ServiceAction.VALIDATE,
+    }
     action = action_map.get(body.action.upper())
     if action is None:
-        return _error_response(400, "invalid service action",
-                               detail=f"supported: {', '.join(action_map)}")
-    return {"result": bridge.service_action(session_id, body.node_id, body.service, action)}
+        return _error_response(
+            400, 'invalid service action', detail=f'supported: {", ".join(action_map)}'
+        )
+    return {'result': bridge.service_action(session_id, body.node_id, body.service, action)}
 
-@app.post("/api/services/create")
+
+@app.post('/api/services/create')
 def create_service(body: CreateServiceRequest):
     """运行时创建自定义服务"""
     service = wrappers.Service(
-        name=body.name, group=body.group,
-        executables=body.executables, dependencies=body.dependencies,
-        directories=body.directories, files=body.files,
-        startup=body.startup, validate=body.validate, shutdown=body.shutdown,
+        name=body.name,
+        group=body.group,
+        executables=body.executables,
+        dependencies=body.dependencies,
+        directories=body.directories,
+        files=body.files,
+        startup=body.startup,
+        validate=body.validate,
+        shutdown=body.shutdown,
     )
-    return {"result": bridge.create_service(service, body.templates, body.recreate)}
+    return {'result': bridge.create_service(service, body.templates, body.recreate)}
 
 
 # ===================================================================
 # Wireless RPCs
 # ===================================================================
 
-@app.post("/api/sessions/{session_id}/wireless/linked")
+
+@app.post('/api/sessions/{session_id}/wireless/linked')
 def wireless_linked(session_id: int, body: WirelessLinkedBody):
     """控制 Wireless 节点间链路通断"""
     bridge.wireless_linked(session_id, body.wireless_id, body.node1_id, body.node2_id, body.linked)
-    return {"result": True}
+    return {'result': True}
 
-@app.get("/api/sessions/{session_id}/wireless/{node_id}")
+
+@app.get('/api/sessions/{session_id}/wireless/{node_id}')
 def get_wireless_config(session_id: int, node_id: int):
     """获取 Wireless 节点配置"""
     return _config_option_dict_to_dict(bridge.get_wireless_config(session_id, node_id))
@@ -1218,95 +1486,126 @@ def get_wireless_config(session_id: int, node_id: int):
 # EMANE RPCs
 # ===================================================================
 
-@app.get("/api/sessions/{session_id}/emane/model")
+
+@app.get('/api/sessions/{session_id}/emane/model')
 def get_emane_model_config(session_id: int, node_id: int, model: str, iface_id: int = -1):
     """获取 EMANE 模型配置"""
     return _config_option_dict_to_dict(
-        bridge.get_emane_model_config(session_id, node_id, model, iface_id))
+        bridge.get_emane_model_config(session_id, node_id, model, iface_id)
+    )
 
-@app.post("/api/sessions/{session_id}/emane/model")
+
+@app.post('/api/sessions/{session_id}/emane/model')
 def set_emane_model_config(session_id: int, body: SetEmaneModelConfigBody):
     """设置 EMANE 模型配置"""
-    emc = wrappers.EmaneModelConfig(node_id=body.node_id, model=body.model,
-                                     config=body.config, iface_id=body.iface_id)
-    return {"result": bridge.set_emane_model_config(session_id, emc)}
+    emc = wrappers.EmaneModelConfig(
+        node_id=body.node_id, model=body.model, config=body.config, iface_id=body.iface_id
+    )
+    return {'result': bridge.set_emane_model_config(session_id, emc)}
 
-@app.get("/api/sessions/{session_id}/emane/channel")
+
+@app.get('/api/sessions/{session_id}/emane/channel')
 def get_emane_event_channel(session_id: int, nem_id: int):
     """获取 EMANE 事件通道信息"""
     ch = bridge.get_emane_event_channel(session_id, nem_id)
-    return {"group": ch.group, "port": ch.port, "device": ch.device}
+    return {'group': ch.group, 'port': ch.port, 'device': ch.device}
 
-@app.post("/api/sessions/{session_id}/emane/link")
+
+@app.post('/api/sessions/{session_id}/emane/link')
 def emane_link(session_id: int, body: EmaneLinkBody):
     """EMANE NEM 链路控制"""
-    return {"result": bridge.emane_link(session_id, body.nem1, body.nem2, body.linked)}
+    return {'result': bridge.emane_link(session_id, body.nem1, body.nem2, body.linked)}
 
-@app.post("/api/sessions/{session_id}/emane/pathlosses")
+
+@app.post('/api/sessions/{session_id}/emane/pathlosses')
 def emane_pathlosses(session_id: int, body: EmanePathlossesBody):
     """发布 EMANE 路径损耗（单次）"""
     pl = grpc_client.EmanePathlossesStreamer()
     import threading
+
     t = threading.Thread(target=lambda: bridge.emane_pathlosses(pl), daemon=True)
     t.start()
-    pl.send(wrappers.EmanePathlossesRequest(
-        session_id=session_id, node1_id=body.node1_id, iface1_id=body.iface1_id,
-        node2_id=body.node2_id, iface2_id=body.iface2_id, rx1=body.rx1, rx2=body.rx2))
+    pl.send(
+        wrappers.EmanePathlossesRequest(
+            session_id=session_id,
+            node1_id=body.node1_id,
+            iface1_id=body.iface1_id,
+            node2_id=body.node2_id,
+            iface2_id=body.iface2_id,
+            rx1=body.rx1,
+            rx2=body.rx2,
+        )
+    )
     pl.send(None)
     t.join(timeout=2)
-    return {"result": True}
+    return {'result': True}
 
 
 # ===================================================================
 # XML RPCs
 # ===================================================================
 
-@app.get("/api/sessions/{session_id}/xml")
+
+@app.get('/api/sessions/{session_id}/xml')
 def save_xml(session_id: int):
     """导出会话为 EmulationScript XML"""
     import native_xml
-    return {'data':native_xml.export(bridge,session_id),'session_id':session_id}
+
+    return {'data': native_xml.export(bridge, session_id), 'session_id': session_id}
+
 
 @app.post('/api/xml/open')
 def open_xml(body: OpenXmlBody):
     """Native XML with platform bindings, a new deployment identity and unique runtime names."""
     import native_xml
-    return native_xml.load(bridge,body.data,body.start)
+
+    return native_xml.load(bridge, body.data, body.start)
 
 
 # ===================================================================
 # Utility RPCs
 # ===================================================================
 
-@app.get("/api/interfaces")
+
+@app.get('/api/interfaces')
 def get_interfaces():
     """获取宿主机可用网络接口"""
-    return {"interfaces": bridge.get_interfaces()}
+    return {'interfaces': bridge.get_interfaces()}
 
-@app.post("/api/execute")
+
+@app.post('/api/execute')
 def execute_script(body: ExecuteScriptBody):
     """在 CoreEmu 上下文中执行 Python 脚本"""
-    with request_file(".py") as path:
-        path.write_text(body.script, encoding="utf-8")
+    with request_file('.py') as path:
+        path.write_text(body.script, encoding='utf-8')
         session_id = bridge.execute_script(str(path), body.args)
-    return {"session_id": session_id}
+    return {'session_id': session_id}
 
 
 # ===================================================================
 # Global RPCs
 # ===================================================================
 
-@app.get("/api/config")
+
+@app.get('/api/config')
 def get_config():
     """获取系统全局配置（可用服务列表 + EMANE 模型列表）"""
     cfg = bridge.get_config()
     return {
-        "services": [{
-            "name": s.name, "group": s.group, "executables": s.executables,
-            "directories": s.directories, "files": s.files,
-            "startup": s.startup, "validate": s.validate, "shutdown": s.shutdown,
-        } for s in cfg.services],
-        "emane_models": cfg.emane_models,
+        'services': [
+            {
+                'name': s.name,
+                'group': s.group,
+                'executables': s.executables,
+                'directories': s.directories,
+                'files': s.files,
+                'startup': s.startup,
+                'validate': s.validate,
+                'shutdown': s.shutdown,
+            }
+            for s in cfg.services
+        ],
+        'emane_models': cfg.emane_models,
     }
 
 
@@ -1314,118 +1613,178 @@ def get_config():
 # Server-Streaming → SSE
 # ===================================================================
 
+
 def _event_to_dict(event: wrappers.Event) -> dict:
     """会话事件 → 结构化详情（实现收敛到 platform_db.event_to_dict, 与落库共用一份）"""
     import platform_db
+
     return platform_db.event_to_dict(event)
 
 
 @app.get('/api/sessions/{session_id}/events/stream')
-def events_stream(session_id:int,request:Request):
+def events_stream(session_id: int, request: Request):
     """Stream persisted event IDs; history and live data share one journal and cursor."""
-    import platform_db,time
-    try: drill_id=platform_db.ensure_drill(session_id)
-    except platform_db.IdentityUnconfirmed as e: raise HTTPException(503,str(e))
+    import time
+
+    import platform_db
+
+    try:
+        drill_id = platform_db.ensure_drill(session_id)
+    except platform_db.IdentityUnconfirmed as e:
+        raise HTTPException(503, str(e))
     if not platform_db.subscribe_events(session_id):
-        raise HTTPException(503,'CORE 事件订阅暂未就绪，正在退避重连')
-    cursor=platform_db.event_cursor(drill_id)
-    header=request.headers.get('last-event-id')
-    if header and header.isdigit(): cursor=min(int(header),cursor)
+        raise HTTPException(503, 'CORE 事件订阅暂未就绪，正在退避重连')
+    cursor = platform_db.event_cursor(drill_id)
+    header = request.headers.get('last-event-id')
+    if header and header.isdigit():
+        cursor = min(int(header), cursor)
+
     def generate():
         nonlocal cursor
         yield 'retry: 1000\n\n'
-        yield 'event: ready\ndata: '+json.dumps({'ready':True,'drill_id':drill_id,'cursor':cursor})+'\n\n'
-        check_at=0;heartbeat_at=0
+        yield (
+            'event: ready\ndata: '
+            + json.dumps({'ready': True, 'drill_id': drill_id, 'cursor': cursor})
+            + '\n\n'
+        )
+        check_at = 0
+        heartbeat_at = 0
         while True:
-            if time.monotonic()>=check_at:
-                check_at=time.monotonic()+1
+            if time.monotonic() >= check_at:
+                check_at = time.monotonic() + 1
                 try:
-                    current=platform_db.ensure_drill(session_id)
-                    stream=platform_db._event_subs.get(session_id)
-                    if current!=drill_id:
-                        yield 'event: identity-changed\ndata: '+json.dumps({'drill_id':current})+'\n\n'
+                    current = platform_db.ensure_drill(session_id)
+                    stream = platform_db._event_subs.get(session_id)
+                    if current != drill_id:
+                        yield (
+                            'event: identity-changed\ndata: '
+                            + json.dumps({'drill_id': current})
+                            + '\n\n'
+                        )
                         return
                     if stream is None or not stream.is_active():
                         yield 'event: upstream-error\ndata: {"message":"CORE 事件订阅中断，正在重连"}\n\n'
                         return
                 except Exception as e:
-                    yield 'event: identity-pending\ndata: '+json.dumps({'message':str(e)},ensure_ascii=False)+'\n\n'
+                    yield (
+                        'event: identity-pending\ndata: '
+                        + json.dumps({'message': str(e)}, ensure_ascii=False)
+                        + '\n\n'
+                    )
                     return
-            rows=platform_db.query_events(drill_id=drill_id,after_id=cursor,limit=250)
+            rows = platform_db.query_events(drill_id=drill_id, after_id=cursor, limit=250)
             for row in rows:
-                event={**row['detail'],'event_id':row['id'],'drill_id':row['drill_id'],'ts':row['ts']}
-                cursor=row['id']
-                yield f'id: {cursor}\ndata: '+json.dumps(event,ensure_ascii=False)+'\n\n'
-            if time.monotonic()>=heartbeat_at:
-                heartbeat_at=time.monotonic()+5
+                event = {
+                    **row['detail'],
+                    'event_id': row['id'],
+                    'drill_id': row['drill_id'],
+                    'ts': row['ts'],
+                }
+                cursor = row['id']
+                yield f'id: {cursor}\ndata: ' + json.dumps(event, ensure_ascii=False) + '\n\n'
+            if time.monotonic() >= heartbeat_at:
+                heartbeat_at = time.monotonic() + 5
                 yield ': heartbeat\n\n'
-            time.sleep(.1)
-    return StreamingResponse(generate(),media_type='text/event-stream')
+            time.sleep(0.1)
 
-@app.get("/api/sessions/{session_id}/throughputs/stream")
+    return StreamingResponse(generate(), media_type='text/event-stream')
+
+
+@app.get('/api/sessions/{session_id}/throughputs/stream')
 async def throughputs_stream(session_id: int):
     """SSE 吞吐量流（每 3 秒）。注意 handler 必须传给 bridge（CORE 客户端后台线程驱动）"""
+
     def generate():
         tps = deque(maxlen=32)
         lock = threading.Lock()
+
         def handler(event: wrappers.ThroughputsEvent):
             with lock:
-                tps.append(json.dumps({
-                    "session_id": event.session_id,
-                    "ifaces": [{"node_id": f.node_id, "iface_id": f.iface_id,
-                                "throughput": f.throughput} for f in event.iface_throughputs],
-                    "bridges": [{"node_id": getattr(b,"node_id",None), "node1_id": getattr(b,"node1_id",None), "node2_id": getattr(b,"node2_id",None),
-                                 "throughput": b.throughput} for b in event.bridge_throughputs],
-                }))
+                tps.append(
+                    json.dumps(
+                        {
+                            'session_id': event.session_id,
+                            'ifaces': [
+                                {
+                                    'node_id': f.node_id,
+                                    'iface_id': f.iface_id,
+                                    'throughput': f.throughput,
+                                }
+                                for f in event.iface_throughputs
+                            ],
+                            'bridges': [
+                                {
+                                    'node_id': getattr(b, 'node_id', None),
+                                    'node1_id': getattr(b, 'node1_id', None),
+                                    'node2_id': getattr(b, 'node2_id', None),
+                                    'throughput': b.throughput,
+                                }
+                                for b in event.bridge_throughputs
+                            ],
+                        }
+                    )
+                )
+
         stream = bridge.throughputs(session_id, handler)
         try:
             while True:
-                if hasattr(stream,'is_active') and not stream.is_active():
+                if hasattr(stream, 'is_active') and not stream.is_active():
                     yield 'event: upstream-error\ndata: {"message":"CORE 订阅中断，正在重连"}\n\n'
                     return
                 with lock:
-                    batch=list(tps)
+                    batch = list(tps)
                     tps.clear()
                 for item in batch:
-                    yield f"data: {item}\n\n"
-                yield ": heartbeat\n\n"
-                import time; time.sleep(1)
+                    yield f'data: {item}\n\n'
+                yield ': heartbeat\n\n'
+                import time
+
+                time.sleep(1)
         finally:
             stream.cancel()
-    return StreamingResponse(generate(), media_type="text/event-stream")
 
-@app.get("/api/cpu-usage/stream")
+    return StreamingResponse(generate(), media_type='text/event-stream')
+
+
+@app.get('/api/cpu-usage/stream')
 async def cpu_usage_stream(delay: int = 1):
     """SSE CPU 使用率流。含 1s 心跳兜底（daemon 不发事件时前端也知道流是活的）"""
+
     def generate():
         cpus = deque(maxlen=32)
         lock = threading.Lock()
+
         def handler(event: wrappers.CpuUsageEvent):
             with lock:
-                cpus.append(json.dumps({"usage": event.usage}))
+                cpus.append(json.dumps({'usage': event.usage}))
+
         stream = bridge.cpu_usage(delay, handler)
         try:
             while True:
-                if hasattr(stream,'is_active') and not stream.is_active():
+                if hasattr(stream, 'is_active') and not stream.is_active():
                     yield 'event: upstream-error\ndata: {"message":"CORE 订阅中断，正在重连"}\n\n'
                     return
                 with lock:
-                    batch=list(cpus)
+                    batch = list(cpus)
                     cpus.clear()
                 for item in batch:
-                    yield f"data: {item}\n\n"
-                yield ": heartbeat\n\n"
-                import time; time.sleep(1)
+                    yield f'data: {item}\n\n'
+                yield ': heartbeat\n\n'
+                import time
+
+                time.sleep(1)
         finally:
             stream.cancel()
-    return StreamingResponse(generate(), media_type="text/event-stream")
+
+    return StreamingResponse(generate(), media_type='text/event-stream')
 
 
 # ===================================================================
 # Client-Streaming → WebSocket
 # ===================================================================
 
-@app.websocket("/api/sessions/{session_id}/move-nodes/ws")
+
+@app.websocket('/api/sessions/{session_id}/move-nodes/ws')
 async def move_nodes_ws(websocket: WebSocket, session_id: int):
     await websocket.accept()
     streamer = bridge.move_nodes_streamer(session_id)
@@ -1434,20 +1793,24 @@ async def move_nodes_ws(websocket: WebSocket, session_id: int):
     try:
         while True:
             data = await websocket.receive_json()
-            if data.get("stop"):
+            if data.get('stop'):
                 break
-            if "position" in data:
-                p = data["position"]
-                streamer.send_position(data["node_id"], p.get("x", 0), p.get("y", 0))
-            elif "geo" in data:
-                g = data["geo"]
-                streamer.send_geo(data["node_id"], g.get("lon", 0), g.get("lat", 0), g.get("alt", 0))
+            if 'position' in data:
+                p = data['position']
+                streamer.send_position(data['node_id'], p.get('x', 0), p.get('y', 0))
+            elif 'geo' in data:
+                g = data['geo']
+                streamer.send_geo(
+                    data['node_id'], g.get('lon', 0), g.get('lat', 0), g.get('alt', 0)
+                )
     except WebSocketDisconnect:
         pass
     finally:
-        streamer.stop(); t.join(timeout=2)
+        streamer.stop()
+        t.join(timeout=2)
 
-@app.websocket("/api/sessions/{session_id}/emane-pathlosses/ws")
+
+@app.websocket('/api/sessions/{session_id}/emane-pathlosses/ws')
 async def emane_pathlosses_ws(websocket: WebSocket, session_id: int):
     await websocket.accept()
     streamer = bridge.emane_pathlosses_streamer()
@@ -1456,19 +1819,27 @@ async def emane_pathlosses_ws(websocket: WebSocket, session_id: int):
     try:
         while True:
             data = await websocket.receive_json()
-            if data.get("stop"):
+            if data.get('stop'):
                 break
-            streamer.send(wrappers.EmanePathlossesRequest(
-                session_id=session_id, node1_id=data["node1_id"],
-                iface1_id=data.get("iface1_id", 0), node2_id=data["node2_id"],
-                iface2_id=data.get("iface2_id", 0),
-                rx1=data.get("rx1", 0.0), rx2=data.get("rx2", 0.0)))
+            streamer.send(
+                wrappers.EmanePathlossesRequest(
+                    session_id=session_id,
+                    node1_id=data['node1_id'],
+                    iface1_id=data.get('iface1_id', 0),
+                    node2_id=data['node2_id'],
+                    iface2_id=data.get('iface2_id', 0),
+                    rx1=data.get('rx1', 0.0),
+                    rx2=data.get('rx2', 0.0),
+                )
+            )
     except WebSocketDisconnect:
         pass
     finally:
-        streamer.send(None); t.join(timeout=2)
+        streamer.send(None)
+        t.join(timeout=2)
 
-@app.websocket("/api/sessions/{session_id}/emane-events/ws")
+
+@app.websocket('/api/sessions/{session_id}/emane-events/ws')
 async def emane_events_ws(websocket: WebSocket, session_id: int):
     await websocket.accept()
     streamer = bridge.emane_events_streamer()
@@ -1477,34 +1848,45 @@ async def emane_events_ws(websocket: WebSocket, session_id: int):
     try:
         while True:
             data = await websocket.receive_json()
-            if data.get("stop"):
+            if data.get('stop'):
                 break
-            event_type = data.get("type", "location")
-            if event_type == "location":
-                loc = data.get("location", {})
+            event_type = data.get('type', 'location')
+            if event_type == 'location':
+                loc = data.get('location', {})
                 event = wrappers.EmaneEventsRequest(
                     session_id=session_id,
                     location=wrappers.LocationEvent(
-                        node_id=loc.get("node_id", 0), iface_id=loc.get("iface_id", 0),
-                        lon=loc.get("lon", 0.0), lat=loc.get("lat", 0.0), alt=loc.get("alt", 0.0)))
-            elif event_type == "comm_effect":
-                ce = data.get("comm_effect", {})
+                        node_id=loc.get('node_id', 0),
+                        iface_id=loc.get('iface_id', 0),
+                        lon=loc.get('lon', 0.0),
+                        lat=loc.get('lat', 0.0),
+                        alt=loc.get('alt', 0.0),
+                    ),
+                )
+            elif event_type == 'comm_effect':
+                ce = data.get('comm_effect', {})
                 event = wrappers.EmaneEventsRequest(
                     session_id=session_id,
                     comm_effect=wrappers.CommEffectEvent(
-                        node1_id=ce.get("node1_id", 0), iface1_id=ce.get("iface1_id", 0),
-                        node2_id=ce.get("node2_id", 0), iface2_id=ce.get("iface2_id", 0),
-                        delay=ce.get("delay", 0), jitter=ce.get("jitter", 0),
-                        loss=ce.get("loss", 0.0), dup=ce.get("dup", 0)))
+                        node1_id=ce.get('node1_id', 0),
+                        iface1_id=ce.get('iface1_id', 0),
+                        node2_id=ce.get('node2_id', 0),
+                        iface2_id=ce.get('iface2_id', 0),
+                        delay=ce.get('delay', 0),
+                        jitter=ce.get('jitter', 0),
+                        loss=ce.get('loss', 0.0),
+                        dup=ce.get('dup', 0),
+                    ),
+                )
             else:
-                await websocket.send_json({"error": f"unknown event type: {event_type}"})
+                await websocket.send_json({'error': f'unknown event type: {event_type}'})
                 continue
             streamer.send(event)
     except WebSocketDisconnect:
         pass
     finally:
-        streamer.send(None); t.join(timeout=2)
-
+        streamer.send(None)
+        t.join(timeout=2)
 
 
 # ===================================================================
@@ -1512,54 +1894,81 @@ async def emane_events_ws(websocket: WebSocket, session_id: int):
 # ===================================================================
 
 _NODE_TYPE_MAP = {
-    "default": 0, "router": 0, "host": 0, "PC": 0, "pc": 0,
-    "switch": 4, "hub": 5,
-    "wlan": 6, "wireless_lan": 6,
-    "rj45": 7, "tunnel": 8,
-    "emane": 10, "tap_bridge": 11,
-    "docker": 15,
-    "wireless": 17, "podman": 18,
+    'default': 0,
+    'router': 0,
+    'host': 0,
+    'PC': 0,
+    'pc': 0,
+    'switch': 4,
+    'hub': 5,
+    'wlan': 6,
+    'wireless_lan': 6,
+    'rj45': 7,
+    'tunnel': 8,
+    'emane': 10,
+    'tap_bridge': 11,
+    'docker': 15,
+    'wireless': 17,
+    'podman': 18,
 }
 
 
-def _build_topology(session_id: int, topo: "TopologyInput"):
+def _build_topology(session_id: int, topo: 'TopologyInput'):
     """将 TopologyInput 转换为 session 中的节点和链路。"""
     from native_services import to_core
 
     if topo.options:
-        session=bridge.get_session(session_id)
+        session = bridge.get_session(session_id)
         session.set_options(topo.options)
-        bridge.start_session(session,definition=True)
+        bridge.start_session(session, definition=True)
     # 1. Create nodes
     for node in topo.nodes:
         ntype = _NODE_TYPE_MAP.get(node.type.lower(), 0)
         node_obj = wrappers.Node(
-            id=node.id, name=node.name,
+            id=node.id,
+            name=node.name,
             model=node.model,
             type=wrappers.NodeType(ntype),
             position=wrappers.Position(x=node.x, y=node.y),
             services=set(node.services) if node.services else None,
-            icon=node.icon or None, image=node.image, emane=node.emane,
+            icon=node.icon or None,
+            image=node.image,
+            emane=node.emane,
             service_configs=to_core(bridge, node.service_configs),
         )
         bridge.add_node(session_id, node_obj)
         if node.instance:
             import platform_db
-            platform_db.register_deploy_ref(platform_db.ensure_drill(session_id),session_id,node.id,node.instance,node.instance_version)
+
+            platform_db.register_deploy_ref(
+                platform_db.ensure_drill(session_id),
+                session_id,
+                node.id,
+                node.instance,
+                node.instance_version,
+            )
 
     # 2. Create WLAN nodes (separate because they have config)
     for wlan in topo.wlans:
         node_obj = wrappers.Node(
-            id=wlan.id, name=wlan.name,
+            id=wlan.id,
+            name=wlan.name,
             type=wrappers.NodeType.WIRELESS_LAN,
             position=wrappers.Position(x=wlan.x, y=wlan.y),
         )
         bridge.add_node(session_id, node_obj)
         # Set WLAN config
-        bridge.set_wlan_config(session_id, wlan.id, {
-            "range": wlan.range, "bandwidth": wlan.bandwidth,
-            "delay": wlan.delay, "jitter": wlan.jitter, "error": wlan.error,
-        })
+        bridge.set_wlan_config(
+            session_id,
+            wlan.id,
+            {
+                'range': wlan.range,
+                'bandwidth': wlan.bandwidth,
+                'delay': wlan.delay,
+                'jitter': wlan.jitter,
+                'error': wlan.error,
+            },
+        )
 
     for link in _topology_links(topo.links):
         bridge.add_link(session_id, link)
@@ -1574,7 +1983,7 @@ def _topology_links(links: list[TopologyLink]):
         iface_id_counter[node_id] = value + 1
         return value
 
-    helper = grpc_client.InterfaceHelper(ip4_prefix="10.0.0.0/24")
+    helper = grpc_client.InterfaceHelper(ip4_prefix='10.0.0.0/24')
     for link in links:
         opts = None
         if any([link.bandwidth, link.delay, link.loss, link.jitter, link.dup]):
@@ -1585,10 +1994,11 @@ def _topology_links(links: list[TopologyLink]):
                 jitter=link.jitter or 0,
                 dup=link.dup or 0,
             )
-        if link.options: opts = _wrappers_link_opts(link.options)
-        for nid,iface in ((link.node1_id,link.iface1),(link.node2_id,link.iface2)):
+        if link.options:
+            opts = _wrappers_link_opts(link.options)
+        for nid, iface in ((link.node1_id, link.iface1), (link.node2_id, link.iface2)):
             if iface and iface.id is not None:
-                iface_id_counter[nid]=max(iface_id_counter.get(nid,0),iface.id+1)
+                iface_id_counter[nid] = max(iface_id_counter.get(nid, 0), iface.id + 1)
         # Use custom IPs if provided, else auto-assign
         if link.iface1_ip4:
             iface1 = wrappers.Interface(
@@ -1607,66 +2017,88 @@ def _topology_links(links: list[TopologyLink]):
         else:
             iface2 = helper.create_iface(link.node2_id, next_iface_id(link.node2_id))
         yield wrappers.Link(
-            node1_id=link.node1_id, node2_id=link.node2_id,
-            iface1=_wrappers_iface(link.iface1) if link.iface1 else iface1, iface2=_wrappers_iface(link.iface2) if link.iface2 else iface2, options=opts,
+            node1_id=link.node1_id,
+            node2_id=link.node2_id,
+            iface1=_wrappers_iface(link.iface1) if link.iface1 else iface1,
+            iface2=_wrappers_iface(link.iface2) if link.iface2 else iface2,
+            options=opts,
         )
 
 
-def _parse_xml_topology(xml_str: str) -> "TopologyInput":
+def _parse_xml_topology(xml_str: str) -> 'TopologyInput':
     """解析 XML 格式的拓扑描述。"""
     import xml.etree.ElementTree as ET
+
     root = ET.fromstring(xml_str)
-    if root.tag != "topology":
-        raise ValueError("自定义 XML 根节点须为 topology；原生 XML 使用原生导入")
-    name = root.get("name", "topology")
+    if root.tag != 'topology':
+        raise ValueError('自定义 XML 根节点须为 topology；原生 XML 使用原生导入')
+    name = root.get('name', 'topology')
     nodes: list = []
     links: list = []
     wlans: list = []
-    for elem in root.findall("node"):
-        nid = int(elem.get("id", 0))
-        nname = elem.get("name", f"n{nid}")
-        ntype_raw = elem.get("type", "default")
-        nx = float(elem.get("x", 200))
-        ny = float(elem.get("y", 200))
-        nmodel = elem.get("model", "PC")
-        services_str = elem.get("services", "")
-        services = [s.strip() for s in services_str.split(",") if s.strip()]
-        if ntype_raw.lower() in ("wlan", "wireless_lan"):
-            wlans.append(TopologyWlan(
-                id=nid, name=nname, x=nx, y=ny,
-                range=elem.get("range", "275"),
-                bandwidth=elem.get("bandwidth", "54000000"),
-                delay=elem.get("delay", "5000"),
-            ))
+    for elem in root.findall('node'):
+        nid = int(elem.get('id', 0))
+        nname = elem.get('name', f'n{nid}')
+        ntype_raw = elem.get('type', 'default')
+        nx = float(elem.get('x', 200))
+        ny = float(elem.get('y', 200))
+        nmodel = elem.get('model', 'PC')
+        services_str = elem.get('services', '')
+        services = [s.strip() for s in services_str.split(',') if s.strip()]
+        if ntype_raw.lower() in ('wlan', 'wireless_lan'):
+            wlans.append(
+                TopologyWlan(
+                    id=nid,
+                    name=nname,
+                    x=nx,
+                    y=ny,
+                    range=elem.get('range', '275'),
+                    bandwidth=elem.get('bandwidth', '54000000'),
+                    delay=elem.get('delay', '5000'),
+                )
+            )
         else:
-            nodes.append(TopologyNode(
-                id=nid, name=nname, type=ntype_raw,
-                model=nmodel, x=nx, y=ny,
-                services=services or None,
-            ))
-    for elem in root.findall("link"):
-        node1 = int(elem.get("node1", 0))
-        node2 = int(elem.get("node2", 0))
+            nodes.append(
+                TopologyNode(
+                    id=nid,
+                    name=nname,
+                    type=ntype_raw,
+                    model=nmodel,
+                    x=nx,
+                    y=ny,
+                    services=services or None,
+                )
+            )
+    for elem in root.findall('link'):
+        node1 = int(elem.get('node1', 0))
+        node2 = int(elem.get('node2', 0))
         link = TopologyLink(node1_id=node1, node2_id=node2)
-        ip1 = elem.get("iface1_ip4")
-        if ip1: link.iface1_ip4 = ip1
-        ip1m = elem.get("iface1_ip4_mask")
-        if ip1m: link.iface1_ip4_mask = int(ip1m)
-        ip2 = elem.get("iface2_ip4")
-        if ip2: link.iface2_ip4 = ip2
-        ip2m = elem.get("iface2_ip4_mask")
-        if ip2m: link.iface2_ip4_mask = int(ip2m)
-        bw = elem.get("bandwidth")
-        if bw: link.bandwidth = int(bw)
-        dl = elem.get("delay")
-        if dl: link.delay = int(dl)
-        ls = elem.get("loss")
-        if ls: link.loss = float(ls)
+        ip1 = elem.get('iface1_ip4')
+        if ip1:
+            link.iface1_ip4 = ip1
+        ip1m = elem.get('iface1_ip4_mask')
+        if ip1m:
+            link.iface1_ip4_mask = int(ip1m)
+        ip2 = elem.get('iface2_ip4')
+        if ip2:
+            link.iface2_ip4 = ip2
+        ip2m = elem.get('iface2_ip4_mask')
+        if ip2m:
+            link.iface2_ip4_mask = int(ip2m)
+        bw = elem.get('bandwidth')
+        if bw:
+            link.bandwidth = int(bw)
+        dl = elem.get('delay')
+        if dl:
+            link.delay = int(dl)
+        ls = elem.get('loss')
+        if ls:
+            link.loss = float(ls)
         links.append(link)
     return TopologyInput(name=name, nodes=nodes, links=links, wlans=wlans)
 
 
-@app.post("/api/topology", status_code=201)
+@app.post('/api/topology', status_code=201)
 async def import_topology(request: Request):
     """导入网络拓扑（JSON 或 XML）。
 
@@ -1685,44 +2117,69 @@ async def import_topology(request: Request):
       <node id="3" name="w1" type="wlan" x="200" y="200" range="300"/>
     </topology>
     """
-    content_type = request.headers.get("content-type", "").lower()
-    if "xml" in content_type or content_type.endswith("+xml"):
+    content_type = request.headers.get('content-type', '').lower()
+    if 'xml' in content_type or content_type.endswith('+xml'):
         body = await request.body()
         try:
             import xml.etree.ElementTree as ET
+
             text = body.decode('utf-8')
             if ET.fromstring(text).tag != 'topology':
-                response = await asyncio.to_thread(open_xml,OpenXmlBody(data=text,start=False))
-                if not response['result']: return _error_response(400,'原生 XML 导入失败')
-                session=await asyncio.to_thread(bridge.get_session,response['session_id'])
-                return {**response,'name':session.file,'nodes':len(session.nodes),'links':len(session.links or [])}
+                response = await asyncio.to_thread(open_xml, OpenXmlBody(data=text, start=False))
+                if not response['result']:
+                    return _error_response(400, '原生 XML 导入失败')
+                session = await asyncio.to_thread(bridge.get_session, response['session_id'])
+                return {
+                    **response,
+                    'name': session.file,
+                    'nodes': len(session.nodes),
+                    'links': len(session.links or []),
+                }
             topo = _parse_xml_topology(text)
         except Exception as e:
-            return _error_response(400, "invalid XML", detail=str(e),
-                                   hint="请检查 XML 格式是否正确")
-    elif "json" in content_type or not content_type:
+            return _error_response(
+                400, 'invalid XML', detail=str(e), hint='请检查 XML 格式是否正确'
+            )
+    elif 'json' in content_type or not content_type:
         try:
             body_dict = await request.json()
             topo = TopologyInput(**body_dict)
         except Exception as e:
-            return _error_response(400, "invalid JSON", detail=str(e),
-                                   hint="请检查 JSON 格式是否正确")
+            return _error_response(
+                400, 'invalid JSON', detail=str(e), hint='请检查 JSON 格式是否正确'
+            )
     else:
-        return _error_response(415, "unsupported media type",
-                               detail=f"received: {content_type}",
-                               hint="supported: application/json, application/xml")
+        return _error_response(
+            415,
+            'unsupported media type',
+            detail=f'received: {content_type}',
+            hint='supported: application/json, application/xml',
+        )
 
     try:
         import topologies
-        deployment = await asyncio.to_thread(topologies.deploy_definition,topo.model_dump(exclude_none=True))
-        return {'session_id':deployment['core_sid'],'deployment_id':deployment['deployment_id'],'name':topo.name,'nodes':len(topo.nodes)+len(topo.wlans),'links':len(topo.links)}
+
+        deployment = await asyncio.to_thread(
+            topologies.deploy_definition, topo.model_dump(exclude_none=True)
+        )
+        return {
+            'session_id': deployment['core_sid'],
+            'deployment_id': deployment['deployment_id'],
+            'name': topo.name,
+            'nodes': len(topo.nodes) + len(topo.wlans),
+            'links': len(topo.links),
+        }
     except Exception as e:
-        if isinstance(e,ValueError): return _error_response(400,str(e))
+        if isinstance(e, ValueError):
+            return _error_response(400, str(e))
         grpc = _parse_grpc_error(e)
         if grpc:
-            return _error_response(grpc["http"], grpc["detail"],
-                                   detail="gRPC status: " + grpc["status"],
-                                   hint=_hint_from_detail(grpc["detail"]))
+            return _error_response(
+                grpc['http'],
+                grpc['detail'],
+                detail='gRPC status: ' + grpc['status'],
+                hint=_hint_from_detail(grpc['detail']),
+            )
         raise
 
 
@@ -1730,7 +2187,8 @@ async def import_topology(request: Request):
 # 入口
 # ===================================================================
 
-@app.websocket("/api/sessions/{session_id}/nodes/{node_id}/terminal/ws")
+
+@app.websocket('/api/sessions/{session_id}/nodes/{node_id}/terminal/ws')
 async def terminal_ws(websocket: WebSocket, session_id: int, node_id: int):
     """WebSocket 交互式终端。通过 vcmd 连接到节点的 bash，实现双向交互。
 
@@ -1744,9 +2202,11 @@ async def terminal_ws(websocket: WebSocket, session_id: int, node_id: int):
     process: subprocess.Popen | None = None
     try:
         # 获取 vcmd 终端命令
-        terminal = await asyncio.to_thread(bridge.get_node_terminal,session_id,node_id)
+        terminal = await asyncio.to_thread(bridge.get_node_terminal, session_id, node_id)
         if not terminal:
-            await websocket.send_json({"error": "terminal not available (session not instantiated?)"})
+            await websocket.send_json(
+                {'error': 'terminal not available (session not instantiated?)'}
+            )
             await websocket.close(code=1011)
             return
 
@@ -1755,17 +2215,17 @@ async def terminal_ws(websocket: WebSocket, session_id: int, node_id: int):
         # 否则 termioraw()/tcgetattr()/SIGWINCH ioctl() 全失败并打印报错。
         # 所以用 pty.openpty() 生成一对真实终端, vcmd 挂到 slave 上,
         # 后端只读写 master 端。
-        parts = terminal.split(" -- ", 1)
+        parts = terminal.split(' -- ', 1)
         if len(parts) == 2:
             vcmd_part = parts[0]
             shell_cmd = parts[1]
             # 在 -c 前插入 -i (PTY 交互), 不加 -q(否则静默无回显)
-            vcmd_part = vcmd_part.replace(" -c ", " -i -c ")
-            cmd = f"{vcmd_part} -- {shell_cmd}"
+            vcmd_part = vcmd_part.replace(' -c ', ' -i -c ')
+            cmd = f'{vcmd_part} -- {shell_cmd}'
         else:
             cmd = terminal
 
-        logger.info("terminal_ws: running %s", cmd)
+        logger.info('terminal_ws: running %s', cmd)
 
         # 创建真实 PTY 对: vcmd -i 需要 tty, 否则 tcgetattr/ioctl 报错
         master_fd, slave_fd = pty.openpty()
@@ -1784,7 +2244,8 @@ async def terminal_ws(websocket: WebSocket, session_id: int, node_id: int):
 
         loop = asyncio.get_running_loop()
         from buffers import PtyQueue
-        read_queue = PtyQueue(loop,master_fd)
+
+        read_queue = PtyQueue(loop, master_fd)
 
         def _on_master_readable():
             """PTY master 可读回调: 读数据入队, EOF/IO 错 → None 终止"""
@@ -1810,7 +2271,7 @@ async def terminal_ws(websocket: WebSocket, session_id: int, node_id: int):
                     data = await read_queue.get()
                     if data is None:
                         break
-                    text = data.decode(errors="replace")
+                    text = data.decode(errors='replace')
                     try:
                         _feed_output(text)
                     except Exception:
@@ -1819,7 +2280,7 @@ async def terminal_ws(websocket: WebSocket, session_id: int, node_id: int):
             except (WebSocketDisconnect, ConnectionResetError):
                 pass
             except Exception:
-                logger.exception("terminal_ws stdout pipe error")
+                logger.exception('terminal_ws stdout pipe error')
 
         reader_task = asyncio.create_task(pipe_stdout_to_ws())
 
@@ -1827,41 +2288,48 @@ async def terminal_ws(websocket: WebSocket, session_id: int, node_id: int):
         # 输出按行缓冲(剥 ANSI), 直到下一命令输入 / Ctrl+C / 断开时 flush 上一条。
         # 交互式程序(top/vim)的输出归并不保证可读——演练"命令→结果"形态为准。
         import re as _re
+
         _ansi_re = _re.compile(r'\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[=>]')
-        node_name = ""
+        node_name = ''
         try:
             node, _ifaces, _links = bridge.get_node(session_id, node_id)
             node_name = node.name
         except Exception:
             pass
-        pending = {"input": None, "output": []}
+        pending = {'input': None, 'output': []}
 
         def _flush_cmd():
-            if not pending["input"]:
+            if not pending['input']:
                 return
-            out = "\n".join(pending["output"])[:2000]
+            out = '\n'.join(pending['output'])[:2000]
             try:
                 import platform_db
-                platform_db.write_audit("term.node", session_id=session_id, node_id=node_id,
-                                         node=node_name or str(node_id),
-                                         input=pending["input"][:500], output=out)
+
+                platform_db.write_audit(
+                    'term.node',
+                    session_id=session_id,
+                    node_id=node_id,
+                    node=node_name or str(node_id),
+                    input=pending['input'][:500],
+                    output=out,
+                )
             except Exception:
-                logger.exception("terminal audit failed")
-            pending["input"] = None
-            pending["output"] = []
+                logger.exception('terminal audit failed')
+            pending['input'] = None
+            pending['output'] = []
 
         def _on_line(line: str):
-            line = line.replace("\x7f", "").strip()
-            _flush_cmd()                      # 上一条命令连同其输出落库
+            line = line.replace('\x7f', '').strip()
+            _flush_cmd()  # 上一条命令连同其输出落库
             if line:
-                pending["input"] = line
-                pending["output"] = []
+                pending['input'] = line
+                pending['output'] = []
 
         def _feed_output(chunk: str):
             for ln in _ansi_re.sub('', chunk.replace('\r', '')).split('\n'):
                 ln = ln.strip()
                 if ln:
-                    if sum(map(len,pending['output'])) < 4000:
+                    if sum(map(len, pending['output'])) < 4000:
                         pending['output'].append(ln[:2000])
                     elif not pending['output'][-1].endswith('[输出已截断]'):
                         pending['output'].append('[输出已截断]')
@@ -1875,21 +2343,23 @@ async def terminal_ws(websocket: WebSocket, session_id: int, node_id: int):
                 if process.returncode is not None:
                     break
                 # 处理 Ctrl+C / Ctrl+D
-                if raw == "\x03":
-                    os.write(master_fd, b"\x03")  # PTY 会把它变成前台进程的 SIGINT
-                    _on_line("".join(input_buf) + "^C")
+                if raw == '\x03':
+                    os.write(master_fd, b'\x03')  # PTY 会把它变成前台进程的 SIGINT
+                    _on_line(''.join(input_buf) + '^C')
                     input_buf.clear()
-                elif raw == "\x04":
-                    os.write(master_fd, b"\x04")
+                elif raw == '\x04':
+                    os.write(master_fd, b'\x04')
                 else:
                     os.write(master_fd, raw.encode())
                     for ch in raw:
-                        if ch in ("\n", "\r"):
-                            _on_line("".join(input_buf))
+                        if ch in ('\n', '\r'):
+                            _on_line(''.join(input_buf))
                             input_buf.clear()
-                        elif ch >= " ":
-                            if len(input_buf)<8192: input_buf.append(ch)
-                            elif input_buf[-1]!='[输入已截断]': input_buf.append('[输入已截断]')
+                        elif ch >= ' ':
+                            if len(input_buf) < 8192:
+                                input_buf.append(ch)
+                            elif input_buf[-1] != '[输入已截断]':
+                                input_buf.append('[输入已截断]')
         except WebSocketDisconnect:
             pass
         finally:
@@ -1926,35 +2396,47 @@ async def terminal_ws(websocket: WebSocket, session_id: int, node_id: int):
             except Exception:
                 pass
     except Exception as e:
-        logger.exception("terminal_ws error")
+        logger.exception('terminal_ws error')
         try:
-            await websocket.send_json({"error": str(e)[:200]})
+            await websocket.send_json({'error': str(e)[:200]})
             await websocket.close(code=1011)
         except Exception:
             pass
 
+
 # ── 靶标包管理路由（Tab1 镜像管理 + Tab2 独立容器管理）──
 from target_admin import router as target_admin_router
-app.include_router(target_admin_router, tags=["靶标管理"])
-from topologies import router as topology_router
-app.include_router(topology_router, tags=["拓扑草稿与部署"])
-from publications import router as publications_router
-app.include_router(publications_router,tags=["版本草稿与发布"])
-from jobs import router as jobs_router
-app.include_router(jobs_router, tags=["导入任务"])
-from image_services import router as image_services_router
-app.include_router(image_services_router, tags=["镜像服务管理"])
-from native_services import router as native_services_router
-app.include_router(native_services_router, tags=["CORE 原生服务"])
-from network_activity import router as network_activity_router
-app.include_router(network_activity_router, tags=["背景流量与 Snort"])
-from validation_sequences import router as validation_router
-app.include_router(validation_router, tags=["容器平台验证接口"])
-from validation_actions import router as validation_actions_router
-app.include_router(validation_actions_router, tags=["验证动作映射"])
-from realhost import router as realhost_router
-app.include_router(realhost_router, tags=["真机接入"])
 
-if __name__ == "__main__":
+app.include_router(target_admin_router, tags=['靶标管理'])
+from topologies import router as topology_router
+
+app.include_router(topology_router, tags=['拓扑草稿与部署'])
+from publications import router as publications_router
+
+app.include_router(publications_router, tags=['版本草稿与发布'])
+from jobs import router as jobs_router
+
+app.include_router(jobs_router, tags=['导入任务'])
+from image_services import router as image_services_router
+
+app.include_router(image_services_router, tags=['镜像服务管理'])
+from native_services import router as native_services_router
+
+app.include_router(native_services_router, tags=['CORE 原生服务'])
+from network_activity import router as network_activity_router
+
+app.include_router(network_activity_router, tags=['背景流量与 Snort'])
+from validation_sequences import router as validation_router
+
+app.include_router(validation_router, tags=['容器平台验证接口'])
+from validation_actions import router as validation_actions_router
+
+app.include_router(validation_actions_router, tags=['验证动作映射'])
+from realhost import router as realhost_router
+
+app.include_router(realhost_router, tags=['真机接入'])
+
+if __name__ == '__main__':
     import uvicorn
-    uvicorn.run("app:app", host=settings.host, port=settings.port)
+
+    uvicorn.run('app:app', host=settings.host, port=settings.port)

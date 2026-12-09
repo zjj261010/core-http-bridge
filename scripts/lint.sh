@@ -10,7 +10,10 @@ DEPS="$HOME/.local/share/core-http-bridge/tools/python-deps"
 export PYTHONPATH="$DEPS${PYTHONPATH:+:$PYTHONPATH}"
 cd "$(dirname "$0")/.."
 if "$VENV/bin/python" -m ruff --version >/dev/null 2>&1; then
-    exec "$VENV/bin/python" -m ruff check .
+    "$VENV/bin/python" -m ruff check . || exit 1
+    # 格式闸门（2026-12-09 风格统一后固化）：排版漂移在提交前被拦。
+    # 漂移修复：直接跑 ruff format <file>（或全量 ruff format .）
+    exec "$VENV/bin/python" -m ruff format --check .
 else
     echo 'ruff 不可用（安装命令见本脚本头注）。当前降级：仅语法编译检查。'
     "$VENV/bin/python" -m compileall -q . && echo '✓ 语法编译通过'

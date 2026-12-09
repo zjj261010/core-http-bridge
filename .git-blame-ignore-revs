@@ -1,0 +1,12 @@
+# git blame 忽略登记（https://git-scm.com/docs/git-config#git-config-blameignoreRevs）
+# 用法：git blame --ignore-revs-file .git-blame-ignore-revs <file>
+# 或一次性开启：git config blame.ignoreRevsFile .git-blame-ignore-revs
+
+# 273b642 style: ruff format 全量格式化（2026-12-09 风格统一）
+# 57 个 .py 一次性重排（行宽 100 / 单引号），AST 逐文件等价已验证，无语义变化。
+# blame 追溯历史逻辑时忽略此提交。
+273b642281a12325cca0d3a30b8ec9cdfdf42ea6
+
+# 03f7b26 style: import 排序统一（ruff I 规则 --fix）
+# 45 个文件 import 块重排，isort 保证语义不变。
+03f7b26c320964288aaa72229c073ccc76797959

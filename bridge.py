@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 class CoreGrpcBridge:
     """对 CoreGrpcClient 的高层封装，提供便捷的连接管理。"""
 
-    def __init__(self, address: str = "localhost:50051") -> None:
+    def __init__(self, address: str = 'localhost:50051') -> None:
         self.address = address
         self._client: grpc_client.CoreGrpcClient | None = None
 
@@ -32,19 +32,19 @@ class CoreGrpcBridge:
     @property
     def client(self) -> grpc_client.CoreGrpcClient:
         if self._client is None:
-            raise RuntimeError("bridge not connected — call .connect() first")
+            raise RuntimeError('bridge not connected — call .connect() first')
         return self._client
 
     def connect(self) -> None:
         self._client = grpc_client.CoreGrpcClient(address=self.address)
         self._client.connect()
-        logger.info("connected to core-daemon at %s", self.address)
+        logger.info('connected to core-daemon at %s', self.address)
 
     def close(self) -> None:
         if self._client:
             self._client.close()
             self._client = None
-            logger.info("disconnected from core-daemon")
+            logger.info('disconnected from core-daemon')
 
     @contextmanager
     def context(self) -> Generator[CoreGrpcBridge, None, None]:
@@ -95,9 +95,7 @@ class CoreGrpcBridge:
     # Node RPCs
     # ------------------------------------------------------------------
 
-    def add_node(
-        self, session_id: int, node: wrappers.Node, source: str | None = None
-    ) -> int:
+    def add_node(self, session_id: int, node: wrappers.Node, source: str | None = None) -> int:
         return self.client.add_node(session_id, node, source)
 
     def get_node(
@@ -114,9 +112,7 @@ class CoreGrpcBridge:
     ) -> bool:
         return self.client.edit_node(session_id, node_id, icon, source)
 
-    def delete_node(
-        self, session_id: int, node_id: int, source: str | None = None
-    ) -> bool:
+    def delete_node(self, session_id: int, node_id: int, source: str | None = None) -> bool:
         return self.client.delete_node(session_id, node_id, source)
 
     def move_node(
@@ -151,14 +147,10 @@ class CoreGrpcBridge:
     ) -> tuple[bool, wrappers.Interface | None, wrappers.Interface | None]:
         return self.client.add_link(session_id, link, source)
 
-    def edit_link(
-        self, session_id: int, link: wrappers.Link, source: str | None = None
-    ) -> bool:
+    def edit_link(self, session_id: int, link: wrappers.Link, source: str | None = None) -> bool:
         return self.client.edit_link(session_id, link, source)
 
-    def delete_link(
-        self, session_id: int, link: wrappers.Link, source: str | None = None
-    ) -> bool:
+    def delete_link(self, session_id: int, link: wrappers.Link, source: str | None = None) -> bool:
         return self.client.delete_link(session_id, link, source)
 
     def linked(
@@ -176,14 +168,10 @@ class CoreGrpcBridge:
     # WLAN RPCs
     # ------------------------------------------------------------------
 
-    def get_wlan_config(
-        self, session_id: int, node_id: int
-    ) -> dict[str, wrappers.ConfigOption]:
+    def get_wlan_config(self, session_id: int, node_id: int) -> dict[str, wrappers.ConfigOption]:
         return self.client.get_wlan_config(session_id, node_id)
 
-    def set_wlan_config(
-        self, session_id: int, node_id: int, config: dict[str, str]
-    ) -> bool:
+    def set_wlan_config(self, session_id: int, node_id: int, config: dict[str, str]) -> bool:
         return self.client.set_wlan_config(session_id, node_id, config)
 
     def wlan_link(
@@ -205,9 +193,7 @@ class CoreGrpcBridge:
     ) -> dict[str, wrappers.ConfigOption]:
         return self.client.get_mobility_config(session_id, node_id)
 
-    def set_mobility_config(
-        self, session_id: int, node_id: int, config: dict[str, str]
-    ) -> bool:
+    def set_mobility_config(self, session_id: int, node_id: int, config: dict[str, str]) -> bool:
         return self.client.set_mobility_config(session_id, node_id, config)
 
     def mobility_action(
@@ -227,14 +213,10 @@ class CoreGrpcBridge:
     ) -> wrappers.ServiceDefaults:
         return self.client.get_service_defaults(session_id, node_id, name)
 
-    def get_node_service(
-        self, session_id: int, node_id: int, name: str
-    ) -> dict[str, str]:
+    def get_node_service(self, session_id: int, node_id: int, name: str) -> dict[str, str]:
         return self.client.get_node_service(session_id, node_id, name)
 
-    def get_service_rendered(
-        self, session_id: int, node_id: int, name: str
-    ) -> dict[str, str]:
+    def get_service_rendered(self, session_id: int, node_id: int, name: str) -> dict[str, str]:
         return self.client.get_service_rendered(session_id, node_id, name)
 
     def service_action(
@@ -277,9 +259,7 @@ class CoreGrpcBridge:
         options1: wrappers.LinkOptions,
         options2: wrappers.LinkOptions | None = None,
     ) -> None:
-        self.client.wireless_config(
-            session_id, wireless_id, node1_id, node2_id, options1, options2
-        )
+        self.client.wireless_config(session_id, wireless_id, node1_id, node2_id, options1, options2)
 
     def get_wireless_config(
         self, session_id: int, node_id: int
@@ -302,14 +282,10 @@ class CoreGrpcBridge:
     ) -> bool:
         return self.client.set_emane_model_config(session_id, emane_model_config)
 
-    def get_emane_event_channel(
-        self, session_id: int, nem_id: int
-    ) -> wrappers.EmaneEventChannel:
+    def get_emane_event_channel(self, session_id: int, nem_id: int) -> wrappers.EmaneEventChannel:
         return self.client.get_emane_event_channel(session_id, nem_id)
 
-    def emane_link(
-        self, session_id: int, nem1: int, nem2: int, linked: bool
-    ) -> bool:
+    def emane_link(self, session_id: int, nem1: int, nem2: int, linked: bool) -> bool:
         return self.client.emane_link(session_id, nem1, nem2, linked)
 
     # ------------------------------------------------------------------
@@ -329,7 +305,7 @@ class CoreGrpcBridge:
     def get_interfaces(self) -> list[str]:
         return self.client.get_ifaces()
 
-    def execute_script(self, script: str, args: str = "") -> int | None:
+    def execute_script(self, script: str, args: str = '') -> int | None:
         return self.client.execute_script(script, args)
 
     # ------------------------------------------------------------------

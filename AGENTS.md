@@ -12,9 +12,9 @@
 
 在代码任务中，不要反复运行测试或进行循环验证。默认只做最小必要验证，优先通过阅读代码、静态检查、类型检查来确认。同一个测试最多运行一次，除非用户明确要求，或环境变化导致上次结果无效。测试失败后先分析根因并集中修复，不要连续重跑同一测试命令；不要为微小改动反复跑全套测试。若确实需要多轮测试，先说明原因并征得用户同意。任务结束时简要报告：已运行的测试、未运行的测试、剩余风险。此规则优先于“尽量多测试”的默认倾向，但不要跳过用户已明确要求的测试。
 
-## 开发约定（2026-12-09 立约，先立后清）
+## 开发约定（2026-12-09 立约；同日风格统一完成，"接触即清"升级为"闸门固化"）
 
-**风格基线**：`.editorconfig`（py 4 空格 / js·html·css 2 空格 / LF / 末行换行）+ `ruff.toml`（只开正确性类 E9/F，格式类暂不启用——三代风格并存，格式统一另议）。检查入口统一走 `scripts/lint.sh`（ruff 未装时降级为语法编译检查）。存量不搞一次性重排；**接触即清**——改动哪个文件，顺手让该文件符合基线。
+**风格基线**：`.editorconfig`（py 4 空格 / js·html·css 2 空格 / LF / 末行换行）+ `ruff.toml`（正确性类 E9/F + import 排序 I + `[format]` 单引号/行宽 100；`docs` 与 `*.md` 排除在 format 外——ruff 0.17 的 format 会格式化 markdown 内 python 代码块，文档示例排版不入代码闸门）。检查入口统一走 `scripts/lint.sh`（= `ruff check` + `ruff format --check`，ruff 未装时降级为语法编译检查）。**提交前 lint.sh 必须全绿**；py 排版漂移直接 `ruff format <file>` 修复。历史追溯用 `git config blame.ignoreRevsFile .git-blame-ignore-revs`（仓库级已开）——两笔纯排版提交（03f7b26 import 排序 / 273b642 全量格式化）不污染 blame；旧排版快照见 tag `pre-style-unify`。
 
 **响应信封**：统一返回 `{ok, data}` / `{ok:false, error{code,message}}`；域层校验失败抛 `ValueError`（含 `RealhostError` 等子类），由路由层转 HTTPException——**异常三层（域 ValueError → 路由 HTTPException）是刻意分层**，前端 `errorText` 同时认 `data.error` 与 `data.detail`。不要在域层直接抛 HTTPException。
 

@@ -1,4 +1,5 @@
 """Shared SQLite transactions and filesystem commit/rollback hooks per thread."""
+
 import contextlib
 import os
 import sqlite3

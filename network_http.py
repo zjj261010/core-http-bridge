@@ -1,4 +1,5 @@
 """Simple paced HTTP GET client. Executed only inside a CORE node namespace."""
+
 import concurrent.futures
 import http.client
 import json
@@ -14,7 +15,9 @@ def report(status, **metrics):
 def request(address, port, path):
     connection = http.client.HTTPConnection(address, port, timeout=1)
     try:
-        connection.request('GET', path, headers={'Connection': 'close', 'User-Agent': 'CORE Background Traffic'})
+        connection.request(
+            'GET', path, headers={'Connection': 'close', 'User-Agent': 'CORE Background Traffic'}
+        )
         response = connection.getresponse()
         data = response.read(64 * 1024)
         return int(response.status >= 400), len(data)
@@ -76,14 +79,29 @@ def run(address, port, path, rate, duration):
                     skipped += 1
                 next_request = now + 1 / rate
             if now - last_sample >= 1:
-                report('running', requests=total, errors=errors, bytes=size, skipped=skipped,
-                       successes=total - errors,
-                       requests_per_second=round((total - last_total) / max(0.01, now - last_sample), 2))
+                report(
+                    'running',
+                    requests=total,
+                    errors=errors,
+                    bytes=size,
+                    skipped=skipped,
+                    successes=total - errors,
+                    requests_per_second=round(
+                        (total - last_total) / max(0.01, now - last_sample), 2
+                    ),
+                )
                 last_sample, last_total = now, total
             if now < end or pending:
                 time.sleep(max(0.001, min(0.02, next_request - now)) if now < end else 0.02)
-    report('done', requests=total, successes=total - errors, errors=errors, bytes=size, skipped=skipped,
-           requests_per_second=round(total / max(duration, time.monotonic() - start), 2))
+    report(
+        'done',
+        requests=total,
+        successes=total - errors,
+        errors=errors,
+        bytes=size,
+        skipped=skipped,
+        requests_per_second=round(total / max(duration, time.monotonic() - start), 2),
+    )
 
 
 if __name__ == '__main__':

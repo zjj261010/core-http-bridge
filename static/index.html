@@ -365,9 +365,9 @@ function screenToWorld(cx, cy) {
 // ── Tab4 实例库 ──
 let _ilSig = '';
 // ── P-库: 实例库检索（搜索/分组折叠/常用置顶, 状态存 localStorage）──
-var ilQuery = '';
-var ilCollapsed = JSON.parse(localStorage.getItem('ilCollapsed') || '{"docker":false,"netns":false}');
-var ilFavs = JSON.parse(localStorage.getItem('ilFavs') || '[]');
+let ilQuery = '';
+let ilCollapsed = JSON.parse(localStorage.getItem('ilCollapsed') || '{"docker":false,"netns":false}');
+let ilFavs = JSON.parse(localStorage.getItem('ilFavs') || '[]');
 function ilPersist() {
   localStorage.setItem('ilCollapsed', JSON.stringify(ilCollapsed));
   localStorage.setItem('ilFavs', JSON.stringify(ilFavs));
@@ -482,12 +482,12 @@ function log(msg, type='info') {
 
 function addLog(msg, type) {
   if (!type) type = 'info';
-  var t = new Date().toLocaleTimeString();
+  let t = new Date().toLocaleTimeString();
   state.log.push({t: t, msg: msg, type: type});
   /* also append to DOM if log container exists */
-  var lc = document.getElementById('logContainer');
+  let lc = document.getElementById('logContainer');
   if (lc) {
-    var entry = '<div class="log-entry"><span class="log-time">['+t+']</span> <span class="log-'+type+'">'+msg+'</span></div>';
+    let entry = '<div class="log-entry"><span class="log-time">['+t+']</span> <span class="log-'+type+'">'+msg+'</span></div>';
     lc.innerHTML += entry;
     lc.scrollTop = lc.scrollHeight;
   }
@@ -761,14 +761,14 @@ async function handleLinkClick(nid) {
 async function addComponent(kind) {
   if (!state.currentSid) { addLog('先选择/创建会话', 'err'); return; }
   if (sessionRunning()) { addLog('🔒 RUNTIME 已冻结：不可新建节点（设计 §6.2）', 'err'); return; }
-  var type = kind === 'hub' ? 5 : 4;
-  var prefix = kind === 'hub' ? 'hub' : 'switch';
-  var used = Object.values(state.nodes).map(n => n.name);
-  var name = prefix, i = 2;
+  let type = kind === 'hub' ? 5 : 4;
+  let prefix = kind === 'hub' ? 'hub' : 'switch';
+  let used = Object.values(state.nodes).map(n => n.name);
+  let name = prefix, i = 2;
   while (used.includes(name)) { name = prefix + i; i++; }
-  var canvas = document.getElementById('canvas');
-  var wx = canvas.clientWidth / 2, wy = canvas.clientHeight / 2;
-  var w = screenToWorld(canvas.getBoundingClientRect().left + wx, canvas.getBoundingClientRect().top + wy);
+  let canvas = document.getElementById('canvas');
+  let wx = canvas.clientWidth / 2, wy = canvas.clientHeight / 2;
+  let w = screenToWorld(canvas.getBoundingClientRect().left + wx, canvas.getBoundingClientRect().top + wy);
   try {
     const r = await api('POST', `/api/sessions/${state.currentSid}/nodes`, {
       name, type, position: { x: Math.round(w.x - 60), y: Math.round(w.y - 40) } });
@@ -1019,7 +1019,7 @@ function switchPanel(name) {
       <div id="quickCmdResult" style="font-size:12px;color:var(--fg2);margin-top:4px"></div>
     </div>`;
   } else if (name === 'events') {
-    var existingEvents = document.getElementById('eventsOutput');
+    let existingEvents = document.getElementById('eventsOutput');
     if (!existingEvents) {
       pc.innerHTML = '<div style="display:flex;gap:8px;margin-bottom:8px">' +
         '<button class="btn btn-secondary btn-sm" onclick="startEvents()">▶ 开启事件流</button>' +
@@ -1027,7 +1027,7 @@ function switchPanel(name) {
         '</div><div id="eventsOutput" style="font-size:12px;color:var(--fg2)">等待开启...</div>';
     } else {
       /* events container already exists, just show it */
-      var parent = existingEvents.parentNode;
+      let parent = existingEvents.parentNode;
       parent.style.display = 'block';
     }
   } else if (name === 'topology') {
@@ -1036,22 +1036,22 @@ function switchPanel(name) {
 }
 
 function renderLog() {
-  var pc = document.getElementById('panelContent');
-  var lc = document.getElementById('logContainer');
+  let pc = document.getElementById('panelContent');
+  let lc = document.getElementById('logContainer');
   if (!lc) {
     pc.innerHTML = '<div id="logContainer"></div>';
     lc = document.getElementById('logContainer');
   }
-  var items = state.log.slice(-200);
-  var html = '';
+  let items = state.log.slice(-200);
+  let html = '';
   for (var i = 0; i < items.length; i++) {
-    var l = items[i];
+    let l = items[i];
     html += '<div class="log-entry"><span class="log-time">['+l.t+']</span> <span class="log-'+l.type+'">'+l.msg+'</span></div>';
   }
   lc.innerHTML = html;
   pc.scrollTop = pc.scrollHeight;
 }
-var eventsActive = false;
+let eventsActive = false;
 function startEvents() {
   if (!state.currentSid || eventsActive) return;
   eventsActive = true;
@@ -1227,11 +1227,11 @@ init();
 
 <script>
 // ── Context Menu ──
-var ctxNodeId = null;
+let ctxNodeId = null;
 
 document.addEventListener('contextmenu', function(e) {
-  var menu = document.getElementById('contextMenu');
-  var box = e.target.closest('.node-box');
+  let menu = document.getElementById('contextMenu');
+  let box = e.target.closest('.node-box');
   if (!box) {
     // Tab4: 画布空白右键 → 实例快捷创建（仅定义态；RUNTIME 冻结, §6.2）
     if (state.currentSid && !sessionRunning() && state.instanceLib.length &&
@@ -1252,9 +1252,9 @@ document.addEventListener('contextmenu', function(e) {
   e.preventDefault();
   ctxNodeId = parseInt(box.id.replace('node-', ''));
   // Tab4 §6.2: RUNTIME 冻结后右键仅剩「查看/终端」, 删除与连线入口全部禁用
-  var items = [];
-  var ctxNd = state.nodes[ctxNodeId];
-  var isComp = ctxNd && (ctxNd.type === 4 || ctxNd.type === 5);  // switch/hub 纯构件: 无终端
+  let items = [];
+  let ctxNd = state.nodes[ctxNodeId];
+  let isComp = ctxNd && (ctxNd.type === 4 || ctxNd.type === 5);  // switch/hub 纯构件: 无终端
   if (state.linkMode && state.linkFrom !== null && state.linkFrom !== ctxNodeId && !sessionRunning()) {
     items.push({ label: '连线到此节点', action: 'handleLinkClick('+ctxNodeId+')' }, { type: 'divider' });
   }
@@ -1297,19 +1297,19 @@ document.addEventListener('click', function(e) {
 });
 
 function showCtxMenu(x, y, items) {
-  var menu = document.getElementById('contextMenu');
-  var html = '';
+  let menu = document.getElementById('contextMenu');
+  let html = '';
   for (var i = 0; i < items.length; i++) {
-    var item = items[i];
+    let item = items[i];
     if (item.type === 'divider') { html += '<div class="context-menu-divider"></div>'; continue; }
-    var cls = 'context-menu-item' + (item.danger ? ' danger' : '');
+    let cls = 'context-menu-item' + (item.danger ? ' danger' : '');
     html += '<div class="'+cls+'" onclick="'+item.action+'">'+item.label+'</div>';
   }
   menu.innerHTML = html;
   menu.style.display = 'block';
   menu.style.left = x + 'px';
   menu.style.top = y + 'px';
-  var r = menu.getBoundingClientRect();
+  let r = menu.getBoundingClientRect();
   if (r.right > window.innerWidth) menu.style.left = (window.innerWidth - r.width - 10) + 'px';
   if (r.bottom > window.innerHeight) menu.style.top = (window.innerHeight - r.height - 10) + 'px';
 }
@@ -1317,7 +1317,7 @@ function showCtxMenu(x, y, items) {
 // ── 节点属性 ──
 function showNodeProps(nid) {
   document.getElementById('contextMenu').style.display = 'none';
-  var node = state.nodes[nid];
+  let node = state.nodes[nid];
   if (!node) return;
   document.getElementById('propModalTitle').textContent = '📟 ' + (node.name||'Node-'+nid);
   document.getElementById('propModalBody').innerHTML = `
@@ -1521,9 +1521,9 @@ function saveLinkProps() {
 
 function copyNodeJson(nid) {
   document.getElementById('contextMenu').style.display = 'none';
-  var node = state.nodes[nid];
+  let node = state.nodes[nid];
   if (!node) return;
-  var obj = {id:nid, name:node.name, model:node.model, type:node.type, x:node.x, y:node.y, services:node.services};
+  let obj = {id:nid, name:node.name, model:node.model, type:node.type, x:node.x, y:node.y, services:node.services};
   Platform.download(new Blob([JSON.stringify(obj, null, 2)], {type:'application/json'}), 'node-'+nid+'.json');
   addLog('节点配置已导出', 'ok');
 }
@@ -1532,7 +1532,7 @@ function deleteNode(nid) {
   document.getElementById('contextMenu').style.display = 'none';
   if (sessionRunning()) { addLog('🔒 RUNTIME 已冻结：不可删除节点（设计 §6.2）', 'err'); return; }
   if (!confirm('Delete node '+nid+'?')) return;
-  var sid = state.currentSid;
+  let sid = state.currentSid;
   if (!sid) return;
   api('DELETE', '/api/sessions/'+sid+'/nodes/'+nid).then(function(){
     delete state.nodes[nid];
@@ -1543,12 +1543,12 @@ function deleteNode(nid) {
 
 // ── WebSocket Interactive Terminal ──
 // ── Terminal Popups ──
-var termPopups = {};
+let termPopups = {};
 
 function openTerminal(nid) {
-  var sid = state.currentSid;
+  let sid = state.currentSid;
   if (!sid) return;
-  var nm = (state.nodes[nid]||{}).name || '';
+  let nm = (state.nodes[nid]||{}).name || '';
   window.open('/static/term.html?sid='+sid+'&nid='+nid+'&name='+encodeURIComponent(nm));
   document.getElementById('contextMenu').style.display = 'none';
   state.selectedNode = nid;
