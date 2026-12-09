@@ -1470,7 +1470,6 @@ def precheck(session_id: int, wait: int = 8):
 
     drill_id = platform_db.ensure_drill(session_id)
     validate_map = _service_validate_map()
-    ports_map = _manifest_ports_map()
 
     # L1: 容器状态（DockerNode 容器名=节点名）
     out, _c = _docker("ps --format '{{.Names}}\\t{{.Status}}'", 30)

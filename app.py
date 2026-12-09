@@ -581,7 +581,6 @@ def health():
 
 # ── Frontend (SPA) ──
 # ── Static files ──
-import os
 
 @app.middleware("http")
 async def _no_cache_html(request, call_next):
@@ -1246,7 +1245,7 @@ def emane_link(session_id: int, body: EmaneLinkBody):
 @app.post("/api/sessions/{session_id}/emane/pathlosses")
 def emane_pathlosses(session_id: int, body: EmanePathlossesBody):
     """发布 EMANE 路径损耗（单次）"""
-    pl = client.EmanePathlossesStreamer()
+    pl = grpc_client.EmanePathlossesStreamer()
     import threading
     t = threading.Thread(target=lambda: bridge.emane_pathlosses(pl), daemon=True)
     t.start()

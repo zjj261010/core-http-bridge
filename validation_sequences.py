@@ -551,7 +551,6 @@ def _run_engine(bridge, task, context, steps, requests):
     逐步 execute_step → 实时落 validation_steps → 终止传播 → freeze。
     引擎对结果中立：SUCCESS/FAIL/SKIPPED 皆为有效产出（2026-11-30 定稿口径）。"""
     import action_executor
-    task_id = task['task_id']
     # 观测上下文初始化（与 legacy _run 对齐；M2 分流时遗漏导致 Q3 恒空——2026-12-01 演练抓出）
     context.update(observation_start=time.time(), cursor=platform_db.event_cursor(context['drill_id']),
                    run_id=None, probes={})
