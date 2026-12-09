@@ -14,13 +14,16 @@ Core HTTP Bridge — FastAPI 服务，将 CORE gRPC 接口暴露为 HTTP REST AP
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import logging
 import os
 import pty
 import re
 import signal
+import struct
 import subprocess
+import termios
 import threading
 from collections import deque
 from contextlib import asynccontextmanager
@@ -2240,6 +2243,9 @@ async def terminal_ws(websocket: WebSocket, session_id: int, node_id: int):
             start_new_session=True,
         )
         os.close(slave_fd)  # 父进程只保留 master 端
+        # openpty 默认 winsize 是 0x0, top/vim 等全屏程序 ioctl 拿到 0 尺寸行为未定义;
+        # 前端 xterm.js 网格也是 80x24, 两端对齐 (resize 同步未做, 固定尺寸)
+        fcntl.ioctl(master_fd, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))
         os.set_blocking(master_fd, False)
 
         loop = asyncio.get_running_loop()
