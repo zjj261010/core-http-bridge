@@ -7,6 +7,9 @@ exclude = [
     ".venv", "venv", "__pycache__", ".pytest_cache",
     "deploy",           # 部署产物
     "static",           # 前端非 Python
+    "docs",             # 文档目录——ruff 0.17 的 format 会格式化 md 内 python 代码块，
+                        # 文档示例的排版（★ 对齐注释等）是给人看的刻意排版，不入代码闸门
+    "*.md",             # 根目录散件文档同理（README/AGENTS/CHANGELOG 等）
 ]
 
 [lint]

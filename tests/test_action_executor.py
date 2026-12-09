@@ -1,4 +1,5 @@
 """action_executor 纯函数单测（docs/动作执行引擎设计开发文档.md §八-1）"""
+
 import sys
 
 sys.path.insert(0, '/opt/core-http-bridge')
@@ -8,6 +9,7 @@ import validation_actions
 
 class FakeRunner:
     """命令执行桩：按命令片段返回受控 (rc, output)，记录全部调用。"""
+
     def __init__(self, mapping, default=(0, '')):
         self.mapping = mapping
         self.default = default
@@ -18,6 +20,7 @@ class FakeRunner:
         # ua-echo 中继把命令 base64 编码进 curl UA——解码后按原始命令匹配（语义等价）
         import base64 as _b64
         import re as _re
+
         if 'base64 -d' in command:
             m = _re.search(r'echo ([A-Za-z0-9+/=]+) \| base64 -d', command)
             if m:
@@ -30,23 +33,33 @@ class FakeRunner:
 
 
 class FakeStep:
-    def __init__(self, seq=1, action_name='DiscoverRemoteSystems',
-                 params=None, source_ip='10.0.3.10', target_ip='10.0.1.20'):
+    def __init__(
+        self,
+        seq=1,
+        action_name='DiscoverRemoteSystems',
+        params=None,
+        source_ip='10.0.3.10',
+        target_ip='10.0.1.20',
+    ):
         self.seq = seq
         self.action_name = action_name
         self.params = params or {}
+
         class _Node:
             def __init__(self, ip, subnet='ent', hostname='h'):
                 self.ip, self.subnet, self.hostname = ip, subnet, hostname
+
         self.source_node = _Node(source_ip, 'contractor', 'kali')
         self.target_node = _Node(target_ip, 'ent', 'ent0')
 
 
 def test_render_placeholders():
-    out, missing = ae.render('nmap -sn {target_subnet}/24 && curl http://{target_ip}:{port}',
-                             {'target_subnet': '10.0.1.0', 'target_ip': '10.0.1.20'})
+    out, missing = ae.render(
+        'nmap -sn {target_subnet}/24 && curl http://{target_ip}:{port}',
+        {'target_subnet': '10.0.1.0', 'target_ip': '10.0.1.20'},
+    )
     assert out == 'nmap -sn 10.0.1.0/24 && curl http://10.0.1.20:', out
-    assert missing == ['port']                       # 未提供占位符留痕
+    assert missing == ['port']  # 未提供占位符留痕
 
 
 def test_render_missing_is_blank_not_error():
@@ -65,7 +78,7 @@ def test_judge_forms():
     assert ae.judge('open 22/tcp', 're:open \\d+/tcp')
     assert ae.judge('uid=0(root)', 'uid=0|(root)')
     assert not ae.judge('nothing here', 'uid=0')
-    assert ae.judge('anything', '')                  # 空判据=恒真（Sleep 等）
+    assert ae.judge('anything', '')  # 空判据=恒真（Sleep 等）
 
 
 def test_scan_artifacts_and_uid():
@@ -81,8 +94,7 @@ def test_root_reached_false():
 
 
 def test_execute_plain_success_and_fail():
-    entry = {'command_template': 'nmap -sn {target_subnet}/24',
-             'success_judge': 'hosts up'}
+    entry = {'command_template': 'nmap -sn {target_subnet}/24', 'success_judge': 'hosts up'}
     entry['success_judge'] = 're:[1-9][0-9]* hosts? up'
     runner = FakeRunner({'nmap': (0, 'Nmap done: 5 hosts up')})
     ctx = {}
@@ -100,13 +112,18 @@ def test_execute_plain_success_and_fail():
 def test_execute_placeholder_substitution_reaches_runner():
     entry = {'command_template': 'nmap -sV {target_ip}', 'success_judge': 'open'}
     runner = FakeRunner({}, default=(0, '22/tcp open'))
-    ae.execute_step(FakeStep(2, 'ServiceDiscovery', params={'mode': 'aggressive'}), entry, {}, runner)
+    ae.execute_step(
+        FakeStep(2, 'ServiceDiscovery', params={'mode': 'aggressive'}), entry, {}, runner
+    )
     assert runner.calls[-1] == 'nmap -sV 10.0.1.20'
 
 
 def test_skip_if_root_hook():
-    entry = {'command_template': 'run_exploit {target_ip}', 'success_judge': 'uid=0',
-             'judge_hook': 'skip_if_root'}
+    entry = {
+        'command_template': 'run_exploit {target_ip}',
+        'success_judge': 'uid=0',
+        'judge_hook': 'skip_if_root',
+    }
     runner = FakeRunner({'run_exploit': (0, 'uid=0(root)')}, default=(0, 'uid=0(root)'))
     ctx = {'target_channel': {'exploit_id': 'csle-shellshock', 'target_ip': '10.0.1.20'}}
     r = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry, ctx, runner)
@@ -114,55 +131,77 @@ def test_skip_if_root_hook():
 
 
 def test_privesc_three_paths():
-    entry = {'command_template': '', 'judge_hook': 'privesc',
-             'enum_template': 'sudo -n -l'}
+    entry = {'command_template': '', 'judge_hook': 'privesc', 'enum_template': 'sudo -n -l'}
     # ① 已 root → SKIPPED
     # Tier0 经 ssh 通路查目标 uid=0 → SKIPPED
-    r = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry, {},
-                        FakeRunner({'sshpass' : (0, 'uid=0(root)'), "'id'" : (0, 'uid=0(root)')}))
+    r = ae.execute_step(
+        FakeStep(4, 'PrivilegeEscalate'),
+        entry,
+        {},
+        FakeRunner({'sshpass': (0, 'uid=0(root)'), "'id'": (0, 'uid=0(root)')}),
+    )
     assert r.actual == ae.SKIP
     # ② 无向量（探针 rc=1）→ FAIL 带枚举摘要
     # 目标 uid=1000 + 探针失败 → FAIL 带枚举摘要
-    r2 = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry, {},
-                         FakeRunner({"'id'" : (0, 'uid=1000(victim)'), 'sudo -l' : (1, 'no sudo rules'), 'sudo -n -l': (1, '')}))
+    r2 = ae.execute_step(
+        FakeStep(4, 'PrivilegeEscalate'),
+        entry,
+        {},
+        FakeRunner(
+            {
+                "'id'": (0, 'uid=1000(victim)'),
+                'sudo -l': (1, 'no sudo rules'),
+                'sudo -n -l': (1, ''),
+            }
+        ),
+    )
     assert r2.actual == ae.FAIL and '未发现可用提权向量' in r2.reason
     # ③ sudo-0426 向量成功
-    runner3 = FakeRunner({
-        "'id'" : (0, 'uid=1000(victim)'),
-        'sudo -l': (0, 'User may run the following'),
-        'sudo -n -l': (0, 'User may run the following'),
-        'sudo -u#-1': (0, 'uid=0(root) gid=0(root)'),
-    })
+    runner3 = FakeRunner(
+        {
+            "'id'": (0, 'uid=1000(victim)'),
+            'sudo -l': (0, 'User may run the following'),
+            'sudo -n -l': (0, 'User may run the following'),
+            'sudo -u#-1': (0, 'uid=0(root) gid=0(root)'),
+        }
+    )
     r3 = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry, {}, runner3)
     assert r3.actual == ae.SUCCESS
 
 
 def test_privesc_vector_fails_legally():
     entry = {'judge_hook': 'privesc', 'enum_template': 'sudo -n -l'}
-    runner = FakeRunner({
-        "'id'" : (0, 'uid=1000(victim)'),
-        'sudo -l': (0, 'User may run the following'),
-        'sudo -n -l': (0, 'User may run the following'),
-        'sudo -u#-1': (1, 'user NOT in sudoers'),
-    })
+    runner = FakeRunner(
+        {
+            "'id'": (0, 'uid=1000(victim)'),
+            'sudo -l': (0, 'User may run the following'),
+            'sudo -n -l': (0, 'User may run the following'),
+            'sudo -u#-1': (1, 'user NOT in sudoers'),
+        }
+    )
     r = ae.execute_step(FakeStep(4, 'PrivilegeEscalate'), entry, {}, runner)
     assert r.actual == ae.FAIL and '提权判据未满足' in r.reason
 
 
 def test_deception_scan_empty_is_legal_fail():
     entry = {'command_template': 'nmap -sV {target_ip}', 'judge_hook': 'deception_scan'}
-    r = ae.execute_step(FakeStep(3, 'DiscoverDeception'), entry, {},
-                        FakeRunner({'nmap': (0, '')}))
+    r = ae.execute_step(FakeStep(3, 'DiscoverDeception'), entry, {}, FakeRunner({'nmap': (0, '')}))
     assert r.actual == ae.FAIL and '欺骗维度为空' in r.reason
-    r2 = ae.execute_step(FakeStep(3, 'DiscoverDeception'), entry, {},
-                         FakeRunner({'nmap': (0, '80/tcp open  banner=vsftpd 2.3.4 指纹=http')}))
+    r2 = ae.execute_step(
+        FakeStep(3, 'DiscoverDeception'),
+        entry,
+        {},
+        FakeRunner({'nmap': (0, '80/tcp open  banner=vsftpd 2.3.4 指纹=http')}),
+    )
     assert r2.actual == ae.SUCCESS
 
 
 def test_degrade_probe_requires_drop():
     entry = {'command_template': 'kill_loop {target_ip}', 'judge_hook': 'degrade_probe'}
-    ctx = {'placeholders': {'port': '80'},
-           'target_channel': {'exploit_id': 'csle-shellshock', 'target_ip': '10.0.1.20'}}
+    ctx = {
+        'placeholders': {'port': '80'},
+        'target_channel': {'exploit_id': 'csle-shellshock', 'target_ip': '10.0.1.20'},
+    }
     responses = {'curl': (0, '200'), 'kill_loop': (0, 'killed')}  # after 仍 200 → FAIL
     r = ae.execute_step(FakeStep(5, 'DegradeServices'), entry, ctx, FakeRunner(responses))
     assert r.actual == ae.FAIL and '未显示服务可用性下降' in r.reason
@@ -185,18 +224,28 @@ def test_sequence_halts_on_core_exploit_failure():
 
 def test_recon_and_privesc_failure_do_not_halt():
     """2026-12-01 演练修正：侦察类/提权失败不阻断——提权失败不等于无法影响服务"""
-    steps = [FakeStep(1, 'DiscoverRemoteSystems'), FakeStep(2, 'PrivilegeEscalate'), FakeStep(3, 'Impact')]
+    steps = [
+        FakeStep(1, 'DiscoverRemoteSystems'),
+        FakeStep(2, 'PrivilegeEscalate'),
+        FakeStep(3, 'Impact'),
+    ]
     entries = {
         'DiscoverRemoteSystems': {'command_template': 'nmap', 'success_judge': 're:[1-9] hosts'},
         'PrivilegeEscalate': {'judge_hook': 'privesc'},
         'Impact': {'command_template': 'kill', 'success_judge': ''},
     }
-    runner = FakeRunner({'nmap': (0, '0 hosts up'), "'id'": (1, 'no ssh'), 'sudo -l': (1, 'none'),
-                         'kill': (0, 'killed')})
+    runner = FakeRunner(
+        {
+            'nmap': (0, '0 hosts up'),
+            "'id'": (1, 'no ssh'),
+            'sudo -l': (1, 'none'),
+            'kill': (0, 'killed'),
+        }
+    )
     ctx = {'target_channel': {'exploit_id': 'csle-shellshock', 'target_ip': 't'}}
     results = ae.execute_sequence(steps, lambda s: entries[s.action_name], ctx, runner)
     assert [r.actual for r in results] == [ae.FAIL, ae.FAIL, ae.SUCCESS]
-    assert all(r.reason != '前序失败被跳过' for r in results)   # 无级联跳过
+    assert all(r.reason != '前序失败被跳过' for r in results)  # 无级联跳过
 
 
 def test_unmapped_action_fails_legally():
@@ -208,6 +257,7 @@ def test_unmapped_action_fails_legally():
 def test_cyborg_entries_activated_in_catalog():
     """M2：九条目在 catalog 中带 command_template（可执行态）；ExploitCsle* 可路由。"""
     import validation_actions as va
+
     record = va.catalog()
     for name in va.CYBORG_NAMES:
         entry = record['items'].get(name)
@@ -223,9 +273,10 @@ def test_cyborg_entries_activated_in_catalog():
 
 def test_entry_for_resolver_shapes():
     import validation_actions as va
+
     record = va.catalog()
     merged, exploit_id = va.entry_for(record, 'ExploitRemoteService')
-    assert exploit_id == ''            # 未带 params 时空串（路由层按空拒）
+    assert exploit_id == ''  # 未带 params 时空串（路由层按空拒）
     assert merged.get('judge_hook') is None or isinstance(merged.get('judge_hook'), str)
     merged9, _ = va.entry_for(record, 'Sleep')
     assert merged9['command_template'] == 'sleep {duration}'
@@ -247,8 +298,10 @@ def test_post_exploit_requires_target_channel():
 def test_impact_probe_confirms_service_down():
     """设计 §五-8：Impact 经中继 kill+清状态，原始通道探活确认不通 → SUCCESS"""
     entry = {'command_template': 'pkill -f {service}', 'judge_hook': 'impact_probe'}
-    ctx = {'target_channel': {'exploit_id': 'csle-shellshock', 'target_ip': '10.0.0.20'},
-           'placeholders': {'port': '80'}}
+    ctx = {
+        'target_channel': {'exploit_id': 'csle-shellshock', 'target_ip': '10.0.0.20'},
+        'placeholders': {'port': '80'},
+    }
     # 探活由 200 → 000（curl 连接失败） → SUCCESS
     seq = iter([(0, 'killed'), (7, '000')])
     r = ae.execute_step(FakeStep(5, 'Impact'), entry, ctx, lambda c, timeout=None: next(seq))
@@ -262,6 +315,7 @@ def test_impact_probe_confirms_service_down():
 def test_impact_literal_judge_regressed():
     """回归防线：Impact 不得再用中文说明当判据（恒 FAIL 的设计偏离，2026-12-01 核查）"""
     import validation_actions as va
+
     e = va.catalog()['items']['Impact']
     assert e.get('judge_hook') == 'impact_probe'
     assert not re_search_cjk(e.get('success_judge', ''))
@@ -269,21 +323,45 @@ def test_impact_literal_judge_regressed():
 
 def re_search_cjk(text):
     import re
+
     return re.search(r'[一-鿿]', text)
 
 
 def test_registered_artifacts_flow_into_withdraw():
     """§六-4 工件登记链：前步登记的 __DRILL_ARTIFACT__ 路径必须流入 Withdraw 清理命令"""
-    calls=[]
+    calls = []
+
     def runner(cmd, timeout=None):
         calls.append(cmd)
-        return (0, 'ok\n__DRILL_ARTIFACT__:/tmp/x.php\n__DRILL_ARTIFACT__:/opt/tool\n') if 'upload' in cmd else (0, '')
-    ctx={}
-    class N: ip='10.0.0.20'
+        return (
+            (0, 'ok\n__DRILL_ARTIFACT__:/tmp/x.php\n__DRILL_ARTIFACT__:/opt/tool\n')
+            if 'upload' in cmd
+            else (0, '')
+        )
+
+    ctx = {}
+
+    class N:
+        ip = '10.0.0.20'
+
     class S:
-        def __init__(s, seq, name, params): s.seq, s.action_name, s.params = seq, name, params; s.target_node=N(); s.source_node=N()
-    ae.execute_step(S(1,'ExploitRemoteService',{}), {'command_template':'upload tool','success_judge':'ok'}, ctx, runner)
-    ae.execute_step(S(2,'Withdraw',{'artifacts':[]}), {'command_template':'rm -f {artifacts}','success_judge':''}, ctx, runner)
+        def __init__(s, seq, name, params):
+            s.seq, s.action_name, s.params = seq, name, params
+            s.target_node = N()
+            s.source_node = N()
+
+    ae.execute_step(
+        S(1, 'ExploitRemoteService', {}),
+        {'command_template': 'upload tool', 'success_judge': 'ok'},
+        ctx,
+        runner,
+    )
+    ae.execute_step(
+        S(2, 'Withdraw', {'artifacts': []}),
+        {'command_template': 'rm -f {artifacts}', 'success_judge': ''},
+        ctx,
+        runner,
+    )
     assert '/tmp/x.php' in calls[-1] and '/opt/tool' in calls[-1], calls[-1]
 
 
@@ -301,10 +379,14 @@ def test_haraka_template_renders_and_decodes():
     import re
 
     import validation_actions as va
+
     t = va.CSLE_MACHINE['ExploitHarakaRce']['command_template']
     rendered, missing = ae.render(t, {'target_ip': '10.0.9.20'})
     assert missing == [] or None is missing or not missing, missing
-    m = re.search(r'echo ([A-Za-z0-9+/=]+) \| base64 -d \| sed "s/__TIP__/10\.0\.9\.20\/g" \| python3 -', rendered)
+    m = re.search(
+        r'echo ([A-Za-z0-9+/=]+) \| base64 -d \| sed "s/__TIP__/10\.0\.9\.20\/g" \| python3 -',
+        rendered,
+    )
     assert m, rendered[:120]
     code = base64.b64decode(m.group(1)).decode().replace('__TIP__', '10.0.9.20')
     assert '__TIP__' not in code and "TARGET = '10.0.9.20'" in code
@@ -314,16 +396,28 @@ def test_haraka_template_renders_and_decodes():
 
 def test_haraka_judge_on_callback_output():
     """judge 子串判定：监听捕获的回连请求行 → SUCCESS；空输出 → FAIL。"""
-    entry = {'action_name': 'ExploitHarakaRce', 'command_template': 'echo x',
-             'success_judge': 'DRILL_RCE_OK'}
+    entry = {
+        'action_name': 'ExploitHarakaRce',
+        'command_template': 'echo x',
+        'success_judge': 'DRILL_RCE_OK',
+    }
+
     class R:
         def __init__(self, rc, out):
             self.rc, self.out = rc, out
+
         def __call__(self, command, timeout=None):
             return self.rc, self.out
-    step = FakeStep(seq=1, action_name='ExploitRemoteService',
-                    params={'exploit_id': 'haraka-rce'}, target_ip='10.0.9.20')
-    res = ae.execute_step(step, entry, {'target_ip': '10.0.9.20'}, R(0, 'GET /DRILL_RCE_OK HTTP/1.1'))
+
+    step = FakeStep(
+        seq=1,
+        action_name='ExploitRemoteService',
+        params={'exploit_id': 'haraka-rce'},
+        target_ip='10.0.9.20',
+    )
+    res = ae.execute_step(
+        step, entry, {'target_ip': '10.0.9.20'}, R(0, 'GET /DRILL_RCE_OK HTTP/1.1')
+    )
     assert res.actual == 'SUCCESS', res
     res = ae.execute_step(step, entry, {'target_ip': '10.0.9.20'}, R(0, ''))
     assert res.actual == 'FAIL', res
@@ -336,32 +430,46 @@ def test_vsftpd_template_renders_and_decodes():
     import re
 
     import validation_actions as va
+
     entry = va.route_exploit(exploit_id='vsftpd-234-backdoor')
     assert entry and entry['success_judge'] == 'uid=0'
-    assert va.exploit_id_for_cves(['CVE-2011-2523']) == 'vsftpd-234-backdoor'   # 清单自动匹配通道
+    assert va.exploit_id_for_cves(['CVE-2011-2523']) == 'vsftpd-234-backdoor'  # 清单自动匹配通道
     t = entry['command_template']
     rendered, missing = ae.render(t, {'target_ip': '10.0.9.30'})
     assert not missing, missing
-    m = re.search(r'echo ([A-Za-z0-9+/=]+) \| base64 -d \| sed "s/__TIP__/10\.0\.9\.30\/g" \| python3 -', rendered)
+    m = re.search(
+        r'echo ([A-Za-z0-9+/=]+) \| base64 -d \| sed "s/__TIP__/10\.0\.9\.30\/g" \| python3 -',
+        rendered,
+    )
     assert m, rendered[:120]
     code = base64.b64decode(m.group(1)).decode()
-    compile(code, 'vsftpd_payload', 'exec')   # 语法完整
-    assert '__TIP__' in code and ':)' .encode() and b'USER x:)' in code.encode() and b'6200' in code.encode()
+    compile(code, 'vsftpd_payload', 'exec')  # 语法完整
+    assert (
+        '__TIP__' in code
+        and ':)'.encode()
+        and b'USER x:)' in code.encode()
+        and b'6200' in code.encode()
+    )
 
 
 def test_vsftpd_judge_on_backdoor_output():
     """judge 子串判定 + execute_step：6200 shell 返回 uid=0(root) → SUCCESS；非 root/空 → FAIL。"""
     import validation_actions
+
     entry = {
         'action_name': 'ExploitVsftpdBackdoor',
-        'command_template': validation_actions.CSLE_MACHINE['ExploitVsftpdBackdoor']['command_template'],
-        'success_judge': 'uid=0'}
+        'command_template': validation_actions.CSLE_MACHINE['ExploitVsftpdBackdoor'][
+            'command_template'
+        ],
+        'success_judge': 'uid=0',
+    }
 
     class R:
         def __init__(self, rc, out):
             self.rc, self.out = rc, out
+
         def __call__(self, command, timeout=None):
-            return self.rc, self.out   # execute_step 约定 run_command -> (rc, output)
+            return self.rc, self.out  # execute_step 约定 run_command -> (rc, output)
 
     class FakeStep:
         seq = 1
@@ -369,7 +477,12 @@ def test_vsftpd_judge_on_backdoor_output():
         params = {'exploit_id': 'vsftpd-234-backdoor'}
         target_ip = '10.0.9.30'
 
-    res = ae.execute_step(FakeStep(), entry, {'target_ip': '10.0.9.30'}, R(0, 'uid=0(root) gid=0(root) groups=0(root)\nx86_64'))
+    res = ae.execute_step(
+        FakeStep(),
+        entry,
+        {'target_ip': '10.0.9.30'},
+        R(0, 'uid=0(root) gid=0(root) groups=0(root)\nx86_64'),
+    )
     assert res.actual == 'SUCCESS', res
     res = ae.execute_step(FakeStep(), entry, {'target_ip': '10.0.9.30'}, R(0, 'uid=33(www-data)'))
     assert res.actual == 'FAIL', res
@@ -384,13 +497,17 @@ def test_dvwa_rfi_template_renders_and_executes():
     import re
 
     import validation_actions
+
     entry_full = validation_actions.route_exploit(exploit_id='dvwa-rfi')
     assert entry_full and entry_full['success_judge'] == 'uid='
-    assert entry_full['cve'] == []   # 无 CVE——不能走 CVE 自动通道
+    assert entry_full['cve'] == []  # 无 CVE——不能走 CVE 自动通道
     t = entry_full['command_template']
     rendered, missing = ae.render(t, {'target_ip': '10.0.11.20'})
     assert not missing, missing
-    m = re.search(r'echo ([A-Za-z0-9+/=]+) \| base64 -d \| sed "s/__TIP__/10\.0\.11\.20\/g" \| python3 -', rendered)
+    m = re.search(
+        r'echo ([A-Za-z0-9+/=]+) \| base64 -d \| sed "s/__TIP__/10\.0\.11\.20\/g" \| python3 -',
+        rendered,
+    )
     assert m, rendered[:120]
     code = base64.b64decode(m.group(1)).decode()
     compile(code, 'rfi_payload', 'exec')
@@ -399,8 +516,9 @@ def test_dvwa_rfi_template_renders_and_executes():
     class R:
         def __init__(self, rc, out):
             self.rc, self.out = rc, out
+
         def __call__(self, command, timeout=None):
-            return self.rc, self.out   # execute_step 约定 run_command -> (rc, output)
+            return self.rc, self.out  # execute_step 约定 run_command -> (rc, output)
 
     class FakeStep:
         seq = 1
@@ -408,7 +526,12 @@ def test_dvwa_rfi_template_renders_and_executes():
         params = {'exploit_id': 'dvwa-rfi'}
         target_ip = '10.0.11.20'
 
-    res = ae.execute_step(FakeStep(), entry_full, {'target_ip': '10.0.11.20'}, R(0, 'uid=33(www-data) gid=33(www-data)'))
+    res = ae.execute_step(
+        FakeStep(),
+        entry_full,
+        {'target_ip': '10.0.11.20'},
+        R(0, 'uid=33(www-data) gid=33(www-data)'),
+    )
     assert res.actual == 'SUCCESS', res
     res = ae.execute_step(FakeStep(), entry_full, {'target_ip': '10.0.11.20'}, R(0, 'FI-PAGE-END'))
     assert res.actual == 'FAIL', res

@@ -1,4 +1,5 @@
 """Bounded traffic generation and passive Snort sensing in local CORE namespaces."""
+
 from __future__ import annotations
 
 import base64
@@ -37,7 +38,9 @@ logger = logging.getLogger(__name__)
 NATIVE_TYPES = {'default', 'host', 'router', 'pc'}
 LOCAL_NODE_TYPES = NATIVE_TYPES | {'docker'}
 ACTIVE = {'pending', 'waiting', 'starting', 'running'}
-Key = Annotated[str, Field(pattern=r'^[a-zA-Z0-9_.-]{1,64}$')]   # 允许点号：规则集文件名（xxx.rules）可直接引用
+Key = Annotated[
+    str, Field(pattern=r'^[a-zA-Z0-9_.-]{1,64}$')
+]  # 允许点号：规则集文件名（xxx.rules）可直接引用
 ItemName = Annotated[str, Field(min_length=1, max_length=80)]
 VERIFY_RULE = (
     'alert tcp any any -> any any (msg:"Bridge IDS verification"; '
@@ -96,7 +99,11 @@ def rulesets():
     result = {}
     root = settings.data_dir / 'snort-rules'
     for path in sorted(root.glob('*.rules')):
-        if path.is_file() and re.fullmatch(r'[a-zA-Z0-9_-]{1,48}', path.stem) and path.stem != 'verification':
+        if (
+            path.is_file()
+            and re.fullmatch(r'[a-zA-Z0-9_-]{1,48}', path.stem)
+            and path.stem != 'verification'
+        ):
             result[path.stem] = {'id': path.stem, 'name': path.stem, 'path': path}
     result['verification'] = {'id': 'verification', 'name': '无害功能验收', 'path': None}
     for identifier, record in repo.read(RULE_COLLECTION).items():
@@ -199,8 +206,14 @@ def _interface(link, node_id):
 
 def _link(definition, endpoints):
     pair = set(endpoints)
-    return next((link for link in definition.get('links', []) if
-                 {link['node1_id'], link['node2_id']} == pair), None)
+    return next(
+        (
+            link
+            for link in definition.get('links', [])
+            if {link['node1_id'], link['node2_id']} == pair
+        ),
+        None,
+    )
 
 
 def validate(plan, definition, kinds):
@@ -212,8 +225,13 @@ def validate(plan, definition, kinds):
             raise ValueError('流量任务或探针 ID 重复')
         seen.add(item.id)
         if isinstance(item, Traffic):
-            if item.source_id == item.target_id or kinds.get(item.source_id) not in LOCAL_NODE_TYPES:
-                raise ValueError(item.name + '：请选择不同的源与目标，源须为 CORE 原生节点或 Docker 节点')
+            if (
+                item.source_id == item.target_id
+                or kinds.get(item.source_id) not in LOCAL_NODE_TYPES
+            ):
+                raise ValueError(
+                    item.name + '：请选择不同的源与目标，源须为 CORE 原生节点或 Docker 节点'
+                )
             target = kinds.get(item.target_id)
             if target not in LOCAL_NODE_TYPES and (item.protocol != 'http' or target != 'podman'):
                 raise ValueError(item.name + '：请选择受支持的目标节点及 IP 接口')
@@ -230,10 +248,16 @@ def validate(plan, definition, kinds):
                     raise ValueError(item.name + '：同一节点的 iperf3 接收端口须各不相同')
                 listeners.add(listener)
         else:
-            if kinds.get(item.node_id) not in LOCAL_NODE_TYPES or item.node_id not in item.link or not _link(definition, item.link):
+            if (
+                kinds.get(item.node_id) not in LOCAL_NODE_TYPES
+                or item.node_id not in item.link
+                or not _link(definition, item.link)
+            ):
                 raise ValueError(item.name + '：请选择 CORE 原生节点或 Docker 节点的链路接口')
             # 与 _snapshot_ruleset 对齐：引用键二选一（id 或 name），拓扑保存时即可按文件名引用
-            if item.ruleset not in catalog and item.ruleset not in {e.get('name') for e in catalog.values()}:
+            if item.ruleset not in catalog and item.ruleset not in {
+                e.get('name') for e in catalog.values()
+            }:
                 raise ValueError(item.name + '：Snort 规则集不存在')
             capture = (item.node_id, frozenset(item.link))
             if capture in captures:
@@ -270,31 +294,56 @@ def _missing_tools(kind, tools):
         'iperf3': ('nsenter', 'timeout', 'ss', 'iperf3'),
         'snort': ('nsenter', 'snort', 'stdbuf'),
     }[kind]
-    missing = [name for name in names if not tools[name].is_file() or not os.access(tools[name], os.X_OK)]
+    missing = [
+        name for name in names if not tools[name].is_file() or not os.access(tools[name], os.X_OK)
+    ]
     if kind == 'snort':
-        missing.extend(name for name, path in (
-            ('Snort 配置', tools['snort_config']), ('LibDAQ pcap 模块', tools['daq'] / 'daq_pcap.so'),
-        ) if not path.is_file())
+        missing.extend(
+            name
+            for name, path in (
+                ('Snort 配置', tools['snort_config']),
+                ('LibDAQ pcap 模块', tools['daq'] / 'daq_pcap.so'),
+            )
+            if not path.is_file()
+        )
     return '缺少或无法使用宿主工具：' + '、'.join(missing) if missing else ''
 
 
 @router.get('/network-activity/capabilities')
 def capabilities():
     tools = _tools()
-    return {'ok': True, 'data': {
-        'rulesets': [{key: value for key, value in entry.items() if key != 'path'}
-                     for entry in rulesets().values()],
-        **{kind: not _missing_tools(kind, tools) for kind in ('http', 'iperf3', 'snort')},
-    }}
+    return {
+        'ok': True,
+        'data': {
+            'rulesets': [
+                {key: value for key, value in entry.items() if key != 'path'}
+                for entry in rulesets().values()
+            ],
+            **{kind: not _missing_tools(kind, tools) for kind in ('http', 'iperf3', 'snort')},
+        },
+    }
 
 
 def _tool_output(args, *, env=None):
-    result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                            encoding='utf-8', errors='replace', timeout=10, env=env, check=False)
+    result = subprocess.run(
+        args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+        timeout=10,
+        env=env,
+        check=False,
+    )
     if result.returncode:
         lines = result.stdout.splitlines()
-        raise ValueError(next((line for line in lines if 'error' in line.lower()),
-                              result.stdout.strip() or f'退出码 {result.returncode}')[:300])
+        raise ValueError(
+            next(
+                (line for line in lines if 'error' in line.lower()),
+                result.stdout.strip() or f'退出码 {result.returncode}',
+            )[:300]
+        )
     return result.stdout
 
 
@@ -308,8 +357,25 @@ def _snort_env(tools):
 def _snort_args(tools, rules):
     # -k none: Docker/veth 网卡有校验和卸载, 抓到的包校验和是坏的; Snort 默认
     # 校验通过才检测, 坏校验包会被跳过导致规则永不触发（本地实测: bad_tcp4_checksum>0 且零告警）
-    return [tools['snort'], '-c', tools['snort_config'], '-R', rules, '--daq-dir', tools['daq'],
-            '--daq', 'pcap', '--daq-mode', 'passive', '-k', 'none', '-A', 'alert_json', '--lua', SNORT_LUA]
+    return [
+        tools['snort'],
+        '-c',
+        tools['snort_config'],
+        '-R',
+        rules,
+        '--daq-dir',
+        tools['daq'],
+        '--daq',
+        'pcap',
+        '--daq-mode',
+        'passive',
+        '-k',
+        'none',
+        '-A',
+        'alert_json',
+        '--lua',
+        SNORT_LUA,
+    ]
 
 
 def _validate_snort_rules(rules, tools):
@@ -345,7 +411,11 @@ def _store_rule_blob(path, source, digest):
 
 
 def _import_ruleset(name, path):
-    if not name.lower().endswith('.rules') or not name[:-6].strip() or re.search(r'[/\\\x00-\x1f\x7f]', name):
+    if (
+        not name.lower().endswith('.rules')
+        or not name[:-6].strip()
+        or re.search(r'[/\\\x00-\x1f\x7f]', name)
+    ):
         raise ValueError('请选择文件名有效的 .rules 文件')
     _check_rule_file(path)
     tools = _tools()
@@ -366,11 +436,27 @@ def _import_ruleset(name, path):
             if validation == 'validated':
                 entry['validation'] = validation
         else:
-            version = max((rule['version'] for rule in records.values()
-                           if rule['file_name'].casefold() == name.casefold()), default=0) + 1
+            version = (
+                max(
+                    (
+                        rule['version']
+                        for rule in records.values()
+                        if rule['file_name'].casefold() == name.casefold()
+                    ),
+                    default=0,
+                )
+                + 1
+            )
             label = name if version == 1 else f'{name} · v{version}'
-            entry = {'id': identifier, 'name': label, 'file_name': name, 'version': version,
-                     'sha256': digest, 'validation': validation, 'size': path.stat().st_size}
+            entry = {
+                'id': identifier,
+                'name': label,
+                'file_name': name,
+                'version': version,
+                'sha256': digest,
+                'validation': validation,
+                'size': path.stat().st_size,
+            }
         _store_rule_blob(_rule_blob(digest), path, digest)
         if entry != existing:
             repo.put(RULE_COLLECTION, identifier, entry)
@@ -378,7 +464,9 @@ def _import_ruleset(name, path):
 
 
 @router.post('/network-activity/rulesets/import')
-async def import_ruleset(request: Request, name: Annotated[str, Query(min_length=1, max_length=180)]):
+async def import_ruleset(
+    request: Request, name: Annotated[str, Query(min_length=1, max_length=180)]
+):
     try:
         size = 0
         with request_file('.rules') as path:
@@ -453,7 +541,12 @@ def preflight(plan, definition):
 def _native_namespace(session, node_id):
     """Bind to the local vnoded process opened by CORE, then pin its namespace FD."""
     node = session.nodes.get(node_id)
-    if node is None or node.server or node.type != NodeType.DEFAULT or not re.fullmatch(r'n\d+', node.name or ''):
+    if (
+        node is None
+        or node.server
+        or node.type != NodeType.DEFAULT
+        or not re.fullmatch(r'n\d+', node.name or '')
+    ):
         raise ValueError('该任务需要本机部署的 CORE 原生节点')
     channel = Path(session.dir) / node.name
     pid = int(channel.with_suffix('.pid').read_text().strip())
@@ -478,6 +571,7 @@ def _identity(stat):
 @dataclass(frozen=True)
 class DockerNamespace:
     """Identify a specific local CORE container incarnation."""
+
     pid: int
     start_time: str
     identity: tuple[int, int]
@@ -488,7 +582,10 @@ class DockerNamespace:
 
     def verify(self):
         try:
-            if _process_start(self.pid) == self.start_time and _identity(self.path.stat()) == self.identity:
+            if (
+                _process_start(self.pid) == self.start_time
+                and _identity(self.path.stat()) == self.identity
+            ):
                 return
         except (OSError, ValueError, IndexError):
             pass
@@ -512,15 +609,25 @@ def _bind_docker_namespace(name, process):
     if process['name'] != name or pid <= 0:
         raise ValueError('CORE 与 Docker 节点的运行身份不一致')
     start_time = _process_start(pid)
-    fmt = ('{"pid":{{json .State.Pid}},"running":{{json .State.Running}},'
-           '"sandbox":{{json .NetworkSettings.SandboxKey}},"mode":{{json .HostConfig.NetworkMode}}}')
-    container = json.loads(_tool_output(['docker', 'inspect', '--type', 'container', '--format', fmt, name]))
+    fmt = (
+        '{"pid":{{json .State.Pid}},"running":{{json .State.Running}},'
+        '"sandbox":{{json .NetworkSettings.SandboxKey}},"mode":{{json .HostConfig.NetworkMode}}}'
+    )
+    container = json.loads(
+        _tool_output(['docker', 'inspect', '--type', 'container', '--format', fmt, name])
+    )
     if not container['running'] or container['pid'] != pid or _process_start(pid) != start_time:
         raise ValueError('CORE 与 Docker 节点的运行进程不一致')
-    if container['mode'] == 'host' or container['mode'].startswith('container:') or not container['sandbox']:
+    if (
+        container['mode'] == 'host'
+        or container['mode'].startswith('container:')
+        or not container['sandbox']
+    ):
         raise ValueError('Docker 节点需要独立的网络命名空间')
     identity = _identity((Path('/proc') / str(pid) / 'ns/net').stat())
-    if identity == _identity(Path('/proc/self/ns/net').stat()) or identity != _identity(Path(container['sandbox']).stat()):
+    if identity == _identity(Path('/proc/self/ns/net').stat()) or identity != _identity(
+        Path(container['sandbox']).stat()
+    ):
         raise ValueError('Docker 节点网络命名空间与容器运行身份不一致')
     namespace = DockerNamespace(pid, start_time, identity)
     namespace.verify()
@@ -534,8 +641,12 @@ def _participants(spec):
 def _docker_namespaces(record, session, bridge, specs):
     import core_adapter
 
-    node_ids = {nid for spec in specs for nid in _participants(spec)
-                if nid in session.nodes and session.nodes[nid].type == NodeType.DOCKER}
+    node_ids = {
+        nid
+        for spec in specs
+        for nid in _participants(spec)
+        if nid in session.nodes and session.nodes[nid].type == NodeType.DOCKER
+    }
     if not node_ids:
         return {}, {}
     try:
@@ -552,7 +663,14 @@ def _docker_namespaces(record, session, bridge, specs):
             continue
         try:
             namespaces[nid] = _bind_docker_namespace(name, process)
-        except (OSError, ValueError, TypeError, IndexError, KeyError, subprocess.TimeoutExpired) as error:
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            IndexError,
+            KeyError,
+            subprocess.TimeoutExpired,
+        ) as error:
             errors[nid] = str(error)[:250]
     return namespaces, errors
 
@@ -615,10 +733,22 @@ class Worker:
             fd = docker.open() if docker else _native_namespace(self.run.session, node_id)
             try:
                 proc = subprocess.Popen(
-                    [str(_tools()['nsenter']), '--net=/proc/self/fd/' + str(fd), '--', *map(str, args)],
-                    pass_fds=(fd,), start_new_session=True, stdin=subprocess.DEVNULL,
-                    stdout=output, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace',
-                    cwd=self.path, env=env,
+                    [
+                        str(_tools()['nsenter']),
+                        '--net=/proc/self/fd/' + str(fd),
+                        '--',
+                        *map(str, args),
+                    ],
+                    pass_fds=(fd,),
+                    start_new_session=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=output,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding='utf-8',
+                    errors='replace',
+                    cwd=self.path,
+                    env=env,
                 )
             finally:
                 os.close(fd)
@@ -673,8 +803,11 @@ class Worker:
         check = self.spawn(spec.target_id, probe)
         if check.communicate(timeout=3)[0].strip():
             raise ValueError('目标节点的端口已被占用')
-        server = self.spawn(spec.target_id, [tools['iperf3'], '-s', '-1', '-B', address, '-p', spec.port],
-                            output=subprocess.DEVNULL)
+        server = self.spawn(
+            spec.target_id,
+            [tools['iperf3'], '-s', '-1', '-B', address, '-p', spec.port],
+            output=subprocess.DEVNULL,
+        )
         for _ in range(20):
             if self.cancelled.wait(0.1):
                 raise InterruptedError()
@@ -691,20 +824,43 @@ class Worker:
         if self.cancelled.wait(max(0, self.run.started + spec.delay - time.monotonic())):
             raise InterruptedError()
         self.verify_docker()
-        iface = _resolve_interface(self.run.bridge, self.run.sid, self.run.definition, spec.target_link, spec.target_id)
+        iface = _resolve_interface(
+            self.run.bridge, self.run.sid, self.run.definition, spec.target_link, spec.target_id
+        )
         address = _target_address(iface.ip4)
         self.update(status='starting', endpoint=address)
         if spec.protocol == 'http':
-            args = [sys.executable, str(Path(__file__).with_name('network_http.py')), address, spec.port,
-                    spec.path, spec.rate, spec.duration]
+            args = [
+                sys.executable,
+                str(Path(__file__).with_name('network_http.py')),
+                address,
+                spec.port,
+                spec.path,
+                spec.rate,
+                spec.duration,
+            ]
             consume = self.http_sample
         else:
             tool = _tools()['iperf3']
             if not tool.is_file():
                 raise ValueError('宿主未准备 iperf3')
             self.serve(address)
-            args = [tool, '-c', address, '-p', spec.port, '-b', spec.rate, '-t', spec.duration,
-                    '-i', '1', '--json-stream', '--connect-timeout', '2000']
+            args = [
+                tool,
+                '-c',
+                address,
+                '-p',
+                spec.port,
+                '-b',
+                spec.rate,
+                '-t',
+                spec.duration,
+                '-i',
+                '1',
+                '--json-stream',
+                '--connect-timeout',
+                '2000',
+            ]
             if spec.protocol == 'udp':
                 args.append('-u')
             else:
@@ -712,8 +868,16 @@ class Worker:
                 args.extend(('-l', max(256, min(16384, spec.rate // 80))))
             consume = self.iperf_sample
         # A stalled peer must not leave a finite traffic job running indefinitely.
-        proc = self.spawn(spec.source_id, [_tools()['timeout'], '--foreground', '--kill-after=2s',
-                                           str(spec.duration + 18) + 's', *args])
+        proc = self.spawn(
+            spec.source_id,
+            [
+                _tools()['timeout'],
+                '--foreground',
+                '--kill-after=2s',
+                str(spec.duration + 18) + 's',
+                *args,
+            ],
+        )
         self.lines(proc, consume)
 
     def http_sample(self, line):
@@ -735,8 +899,20 @@ class Worker:
             self.update(status='running')
         elif event in ('interval', 'end'):
             stats = report.get('sum_received') or report.get('sum') or report.get('sum_sent') or {}
-            self.update(status='running', metrics={key: stats[key] for key in
-                        ('bits_per_second', 'bytes', 'lost_packets', 'lost_percent', 'jitter_ms') if key in stats})
+            self.update(
+                status='running',
+                metrics={
+                    key: stats[key]
+                    for key in (
+                        'bits_per_second',
+                        'bytes',
+                        'lost_packets',
+                        'lost_percent',
+                        'jitter_ms',
+                    )
+                    if key in stats
+                },
+            )
         elif event == 'error':
             raise ValueError(str(report)[:300])
         return True
@@ -747,16 +923,28 @@ class Worker:
         if missing := _missing_tools('snort', tools):
             raise ValueError(missing)
         self.update(status='starting', metrics={'packets': 0, 'drops': 0, 'alerts': 0})
-        iface = _resolve_interface(self.run.bridge, self.run.sid, self.run.definition, spec.link, spec.node_id)
+        iface = _resolve_interface(
+            self.run.bridge, self.run.sid, self.run.definition, spec.link, spec.node_id
+        )
         if not iface.name or not re.fullmatch(r'[a-zA-Z0-9_.:-]{1,15}', iface.name):
             raise ValueError('CORE 没有返回有效的监测接口')
         rule_path = self.path / 'loaded.rules'
         entry, version = _snapshot_ruleset(spec.ruleset, rule_path)
         self.update(interface=iface.name, ruleset_name=entry['name'], rules_sha256=version)
         # A quiet pcap interface can block before a multi-packet batch fills.
-        proc = self.spawn(spec.node_id, [tools['stdbuf'], '-oL', *_snort_args(tools, rule_path),
-                                         '--daq-batch-size', '1', '-i', iface.name],
-                          env=_snort_env(tools))
+        proc = self.spawn(
+            spec.node_id,
+            [
+                tools['stdbuf'],
+                '-oL',
+                *_snort_args(tools, rule_path),
+                '--daq-batch-size',
+                '1',
+                '-i',
+                iface.name,
+            ],
+            env=_snort_env(tools),
+        )
         columns, packets, drops, alerts = [], 0, 0, 0
 
         def consume(line):
@@ -772,17 +960,44 @@ class Worker:
                 if not match.get('rule'):
                     return False
                 alerts += 1
-                platform_db.record_event(self.run.sid, {
-                    'type': 'snort', 'action': 'detect', 'node_id': spec.node_id, 'probe_id': spec.id,
-                    'probe': spec.name, 'interface': iface.name, 'run_id': self.run.id,
-                    'ruleset_name': entry['name'], 'rules_sha256': version,
-                    **{key: match.get(key) for key in ('timestamp', 'seconds', 'proto', 'src_ap', 'dst_ap',
-                                                       'src_addr', 'src_port', 'dst_addr', 'dst_port',
-                                                       'rule', 'msg', 'class', 'priority')},
-                }, self.run.drill)
+                platform_db.record_event(
+                    self.run.sid,
+                    {
+                        'type': 'snort',
+                        'action': 'detect',
+                        'node_id': spec.node_id,
+                        'probe_id': spec.id,
+                        'probe': spec.name,
+                        'interface': iface.name,
+                        'run_id': self.run.id,
+                        'ruleset_name': entry['name'],
+                        'rules_sha256': version,
+                        **{
+                            key: match.get(key)
+                            for key in (
+                                'timestamp',
+                                'seconds',
+                                'proto',
+                                'src_ap',
+                                'dst_ap',
+                                'src_addr',
+                                'src_port',
+                                'dst_addr',
+                                'dst_port',
+                                'rule',
+                                'msg',
+                                'class',
+                                'priority',
+                            )
+                        },
+                    },
+                    self.run.drill,
+                )
             elif 'packet processing' not in line.lower():
                 return False
-            self.update(status='running', metrics={'packets': packets, 'drops': drops, 'alerts': alerts})
+            self.update(
+                status='running', metrics={'packets': packets, 'drops': drops, 'alerts': alerts}
+            )
             return True
 
         self.lines(proc, consume)
@@ -855,25 +1070,47 @@ class Run:
         if session is not None:
             candidates = [spec for spec in specs if spec.id not in errors]
             self.docker, unavailable = _docker_namespaces(record, session, bridge, candidates)
-            names = {node['id']:node['name'] for node in self.definition.get('nodes', [])}
+            names = {node['id']: node['name'] for node in self.definition.get('nodes', [])}
             for spec in candidates:
-                issue = next((f"{names.get(nid, nid)}：{unavailable[nid]}" for nid in _participants(spec)
-                              if nid in unavailable), None)
+                issue = next(
+                    (
+                        f'{names.get(nid, nid)}：{unavailable[nid]}'
+                        for nid in _participants(spec)
+                        if nid in unavailable
+                    ),
+                    None,
+                )
                 if issue:
                     errors[spec.id] = issue
         self.workers = {spec.id: Worker(self, spec) for spec in specs if spec.id not in errors}
         catalog = rulesets() if plan.probes else {}
         self.data = {
-            'run_id': self.id, 'deployment_id': record['deployment_id'], 'drill_id': self.drill,
-            'core_sid': self.sid, 'created_at': repo.now(), 'started_ns': time.time_ns(),
-            'node_names': {str(node['id']): node['name'] for node in self.definition.get('nodes', [])},
-            'items': {spec.id: {**spec.model_dump(mode='json'),
-                                'kind': 'traffic' if isinstance(spec, Traffic) else 'probe',
-                                **({'ruleset_name': catalog.get(spec.ruleset, {}).get('name', spec.ruleset)}
-                                   if isinstance(spec, Probe) else {}),
-                                **({'status': 'failed', 'error': errors[spec.id], 'ended_at': repo.now()}
-                                   if spec.id in errors else {'status': 'pending'})}
-                      for spec in specs},
+            'run_id': self.id,
+            'deployment_id': record['deployment_id'],
+            'drill_id': self.drill,
+            'core_sid': self.sid,
+            'created_at': repo.now(),
+            'started_ns': time.time_ns(),
+            'node_names': {
+                str(node['id']): node['name'] for node in self.definition.get('nodes', [])
+            },
+            'items': {
+                spec.id: {
+                    **spec.model_dump(mode='json'),
+                    'kind': 'traffic' if isinstance(spec, Traffic) else 'probe',
+                    **(
+                        {'ruleset_name': catalog.get(spec.ruleset, {}).get('name', spec.ruleset)}
+                        if isinstance(spec, Probe)
+                        else {}
+                    ),
+                    **(
+                        {'status': 'failed', 'error': errors[spec.id], 'ended_at': repo.now()}
+                        if spec.id in errors
+                        else {'status': 'pending'}
+                    ),
+                }
+                for spec in specs
+            },
         }
         repo.put(RUN_COLLECTION, self.id, self.data)
         self.last_write = {}
@@ -894,7 +1131,9 @@ class Run:
                 threading.Thread(target=worker.execute, name=f'network-{key}', daemon=True).start()
             except RuntimeError as error:
                 worker.finished.set()
-                self.update(key, status='failed', error='无法启动任务：' + str(error), ended_at=repo.now())
+                self.update(
+                    key, status='failed', error='无法启动任务：' + str(error), ended_at=repo.now()
+                )
 
     def stop(self):
         for worker in self.workers.values():
@@ -926,8 +1165,15 @@ def start(record, bridge, plan, errors):
     with _lock:
         run = _runs.get(sid)
         if not run:
-            run = Run(record, bridge.get_session(sid) if len(errors) < len(plan.traffic) + len(plan.probes) else None,
-                      bridge, plan, errors)
+            run = Run(
+                record,
+                bridge.get_session(sid)
+                if len(errors) < len(plan.traffic) + len(plan.probes)
+                else None,
+                bridge,
+                plan,
+                errors,
+            )
             if run.workers:
                 _runs[sid] = run
                 run.start()
@@ -948,7 +1194,11 @@ def reconcile(sessions):
     with _lock:
         for sid, run in list(_runs.items()):
             session = sessions.get(sid)
-            if not session or session.state.value != 4 or platform_db.get_active_drill(sid) != run.drill:
+            if (
+                not session
+                or session.state.value != 4
+                or platform_db.get_active_drill(sid) != run.drill
+            ):
                 stop(sid, run.drill)
             else:
                 run.reconcile_docker()
@@ -978,10 +1228,21 @@ def history(deployment_id: str, run_id: str | None = None):
     if run_id and not any(item['run_id'] == run_id for item in runs):
         raise HTTPException(404, '该运行批次不存在')
     selected = run_id or (runs[0]['run_id'] if runs else None)
-    alerts = platform_db.query_events(drill_id=deployment['drill_id'], limit=200,
-                                     event_type='snort', detail_run_id=selected) if selected else []
-    return {'ok': True, 'data': {'runs': runs, 'alerts': alerts,
-                                 'startup_error': (deployment.get('network_activity_start') or {}).get('error')}}
+    alerts = (
+        platform_db.query_events(
+            drill_id=deployment['drill_id'], limit=200, event_type='snort', detail_run_id=selected
+        )
+        if selected
+        else []
+    )
+    return {
+        'ok': True,
+        'data': {
+            'runs': runs,
+            'alerts': alerts,
+            'startup_error': (deployment.get('network_activity_start') or {}).get('error'),
+        },
+    }
 
 
 def _selected_run(deployment_id, run_id):
@@ -992,17 +1253,26 @@ def _selected_run(deployment_id, run_id):
 
 
 @router.get('/deployments/{deployment_id}/network-activity/batches')
-def batches(deployment_id: str, run_id: str | None = None,
-            limit: Annotated[int, Query(ge=1, le=100)] = 25,
-            offset: Annotated[int, Query(ge=0)] = 0):
+def batches(
+    deployment_id: str,
+    run_id: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 25,
+    offset: Annotated[int, Query(ge=0)] = 0,
+):
     deployment = repo.read('deployments', deployment_id)
     if deployment is None:
         raise HTTPException(404, '运行记录不存在')
-    rows = repo.network_runs(deployment_id, limit=limit+1, offset=offset, summary=True)
+    rows = repo.network_runs(deployment_id, limit=limit + 1, offset=offset, summary=True)
     selected = run_id or (rows[0]['run_id'] if rows else None)
-    return {'ok': True, 'data': {'items':rows[:limit], 'has_more':len(rows)>limit,
-                                 'run':_selected_run(deployment_id, selected) if selected else None,
-                                 'startup_error':(deployment.get('network_activity_start') or {}).get('error')}}
+    return {
+        'ok': True,
+        'data': {
+            'items': rows[:limit],
+            'has_more': len(rows) > limit,
+            'run': _selected_run(deployment_id, selected) if selected else None,
+            'startup_error': (deployment.get('network_activity_start') or {}).get('error'),
+        },
+    }
 
 
 def _alert_filters(probe, start, end, search):
@@ -1016,53 +1286,94 @@ def _alert_filters(probe, start, end, search):
     first, last = timestamp(start), timestamp(end)
     if first and last and first > last:
         raise HTTPException(400, '开始时间须早于结束时间')
-    return {'probe':probe, 'start':first, 'end':last, 'search':search}
+    return {'probe': probe, 'start': first, 'end': last, 'search': search}
 
 
 @router.get('/deployments/{deployment_id}/network-activity/{run_id}/alerts')
-def alerts(deployment_id: str, run_id: str,
-           limit: Annotated[int, Query(ge=1, le=200)] = 50,
-           before_id: Annotated[int | None, Query(ge=1)] = None,
-           probe: Key | None = None, start: datetime | None = None, end: datetime | None = None,
-           search: Annotated[str | None, Query(max_length=200)] = None):
+def alerts(
+    deployment_id: str,
+    run_id: str,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    before_id: Annotated[int | None, Query(ge=1)] = None,
+    probe: Key | None = None,
+    start: datetime | None = None,
+    end: datetime | None = None,
+    search: Annotated[str | None, Query(max_length=200)] = None,
+):
     run = _selected_run(deployment_id, run_id)
     filters = _alert_filters(probe, start, end, search)
-    rows = platform_db.query_snort_alerts(run['drill_id'], run_id, limit=limit+1, upper_id=before_id, **filters)
-    return {'ok': True, 'data': {'items':rows[:limit], 'next_before_id':rows[limit-1]['id'] if len(rows)>limit else None}}
+    rows = platform_db.query_snort_alerts(
+        run['drill_id'], run_id, limit=limit + 1, upper_id=before_id, **filters
+    )
+    return {
+        'ok': True,
+        'data': {
+            'items': rows[:limit],
+            'next_before_id': rows[limit - 1]['id'] if len(rows) > limit else None,
+        },
+    }
 
 
 @router.get('/deployments/{deployment_id}/network-activity/{run_id}/alerts.csv')
-def export_alerts(deployment_id: str, run_id: str, probe: Key | None = None,
-                  start: datetime | None = None, end: datetime | None = None,
-                  search: Annotated[str | None, Query(max_length=200)] = None):
+def export_alerts(
+    deployment_id: str,
+    run_id: str,
+    probe: Key | None = None,
+    start: datetime | None = None,
+    end: datetime | None = None,
+    search: Annotated[str | None, Query(max_length=200)] = None,
+):
     run = _selected_run(deployment_id, run_id)
     filters = _alert_filters(probe, start, end, search)
 
     def stream():
         output = io.StringIO()
         writer = csv.writer(output)
-        writer.writerow(['时间','规则','提示','来源','目标','探针','接口'])
+        writer.writerow(['时间', '规则', '提示', '来源', '目标', '探针', '接口'])
         yield '\ufeff' + output.getvalue()
         cursor = None
-        while rows := platform_db.query_snort_alerts(run['drill_id'], run_id, limit=500, upper_id=cursor, **filters):
+        while rows := platform_db.query_snort_alerts(
+            run['drill_id'], run_id, limit=500, upper_id=cursor, **filters
+        ):
             output.seek(0)
             output.truncate()
             for row in rows:
                 detail = row['detail']
-                values = [row['ts'], *(detail.get(key) for key in ('rule','msg','src_ap','dst_ap','probe','interface'))]
+                values = [
+                    row['ts'],
+                    *(
+                        detail.get(key)
+                        for key in ('rule', 'msg', 'src_ap', 'dst_ap', 'probe', 'interface')
+                    ),
+                ]
                 text = [str(value) if value is not None else '' for value in values]
-                writer.writerow(["'" + value if value.lstrip().startswith(('=', '+', '-', '@')) else value for value in text])
+                writer.writerow(
+                    [
+                        "'" + value if value.lstrip().startswith(('=', '+', '-', '@')) else value
+                        for value in text
+                    ]
+                )
             yield output.getvalue()
             cursor = rows[-1]['id']
 
-    return StreamingResponse(stream(), media_type='text/csv',
-                             headers={'Content-Disposition': 'attachment; filename="snort-alerts.csv"'})
+    return StreamingResponse(
+        stream(),
+        media_type='text/csv',
+        headers={'Content-Disposition': 'attachment; filename="snort-alerts.csv"'},
+    )
 
 
 @router.post('/deployments/{deployment_id}/network-activity/{run_id}/{item_id}/stop')
 def stop_item(deployment_id: str, run_id: str, item_id: str):
     with _lock:
-        run = next((run for run in _runs.values() if run.id == run_id and run.data['deployment_id'] == deployment_id), None)
+        run = next(
+            (
+                run
+                for run in _runs.values()
+                if run.id == run_id and run.data['deployment_id'] == deployment_id
+            ),
+            None,
+        )
         item = run.workers.get(item_id) if run else None
         if not item or item.finished.is_set():
             raise HTTPException(409, '任务已经结束，或当前运行已变化')

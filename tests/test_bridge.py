@@ -13,33 +13,34 @@ from bridge import CoreGrpcBridge
 # Init / Connection
 # ---------------------------------------------------------------------------
 
+
 class TestInit:
     def test_default_address(self):
         b = CoreGrpcBridge()
-        assert b.address == "localhost:50051"
+        assert b.address == 'localhost:50051'
         assert b._client is None
 
     def test_custom_address(self):
-        b = CoreGrpcBridge(address="10.0.0.1:50052")
-        assert b.address == "10.0.0.1:50052"
+        b = CoreGrpcBridge(address='10.0.0.1:50052')
+        assert b.address == '10.0.0.1:50052'
 
     def test_client_property_raises_when_disconnected(self):
         b = CoreGrpcBridge()
-        with pytest.raises(RuntimeError, match="not connected"):
+        with pytest.raises(RuntimeError, match='not connected'):
             _ = b.client
 
 
 class TestConnection:
-    @patch("bridge.grpc_client.CoreGrpcClient", autospec=True)
+    @patch('bridge.grpc_client.CoreGrpcClient', autospec=True)
     def test_connect(self, mock_cls):
         b = CoreGrpcBridge()
         mock = mock_cls.return_value
         b.connect()
-        mock_cls.assert_called_once_with(address="localhost:50051")
+        mock_cls.assert_called_once_with(address='localhost:50051')
         mock.connect.assert_called_once()
         assert b._client is mock
 
-    @patch("bridge.grpc_client.CoreGrpcClient", autospec=True)
+    @patch('bridge.grpc_client.CoreGrpcClient', autospec=True)
     def test_close(self, mock_cls):
         b = CoreGrpcBridge()
         b.connect()
@@ -48,11 +49,11 @@ class TestConnection:
         mock_client.close.assert_called_once()
         assert b._client is None
 
-    @patch("bridge.grpc_client.CoreGrpcClient", autospec=True)
+    @patch('bridge.grpc_client.CoreGrpcClient', autospec=True)
     def test_close_safe_when_not_connected(self, _mock_cls):
         CoreGrpcBridge().close()  # must not raise
 
-    @patch("bridge.grpc_client.CoreGrpcClient", autospec=True)
+    @patch('bridge.grpc_client.CoreGrpcClient', autospec=True)
     def test_context_manager(self, mock_cls):
         b = CoreGrpcBridge()
         mock = mock_cls.return_value
@@ -67,11 +68,13 @@ class TestConnection:
 # RPC forwarders
 # ---------------------------------------------------------------------------
 
+
 @pytest.fixture
 def bridge():
     b = CoreGrpcBridge()
     b._client = MagicMock()
     yield b
+
 
 class TestSessionRPCs:
     def test_create(self, bridge):
@@ -109,23 +112,23 @@ class TestSessionRPCs:
 
     def test_alert(self, bridge):
         level = MagicMock()
-        bridge.alert(1, level, "src", "msg", node_id=5)
-        bridge.client.alert.assert_called_once_with(1, level, "src", "msg", 5)
+        bridge.alert(1, level, 'src', 'msg', node_id=5)
+        bridge.client.alert.assert_called_once_with(1, level, 'src', 'msg', 5)
 
 
 class TestNodeRPCs:
     def test_add(self, bridge):
         n = MagicMock()
-        bridge.add_node(1, n, source="gui")
-        bridge.client.add_node.assert_called_once_with(1, n, "gui")
+        bridge.add_node(1, n, source='gui')
+        bridge.client.add_node.assert_called_once_with(1, n, 'gui')
 
     def test_get(self, bridge):
         bridge.get_node(1, 2)
         bridge.client.get_node.assert_called_once_with(1, 2)
 
     def test_edit(self, bridge):
-        bridge.edit_node(1, 2, icon="r.png")
-        bridge.client.edit_node.assert_called_once_with(1, 2, "r.png", None)
+        bridge.edit_node(1, 2, icon='r.png')
+        bridge.client.edit_node.assert_called_once_with(1, 2, 'r.png', None)
 
     def test_delete(self, bridge):
         bridge.delete_node(1, 3)
@@ -142,8 +145,8 @@ class TestNodeRPCs:
         bridge.client.move_node.assert_called_once_with(1, 2, None, g, None)
 
     def test_command(self, bridge):
-        bridge.node_command(1, 2, "echo hi", wait=True, shell=False)
-        bridge.client.node_command.assert_called_once_with(1, 2, "echo hi", True, False)
+        bridge.node_command(1, 2, 'echo hi', wait=True, shell=False)
+        bridge.client.node_command.assert_called_once_with(1, 2, 'echo hi', True, False)
 
     def test_terminal(self, bridge):
         bridge.get_node_terminal(1, 2)
@@ -153,8 +156,8 @@ class TestNodeRPCs:
 class TestLinkRPCs:
     def test_add(self, bridge):
         l = MagicMock()
-        bridge.add_link(1, l, source="gui")
-        bridge.client.add_link.assert_called_once_with(1, l, "gui")
+        bridge.add_link(1, l, source='gui')
+        bridge.client.add_link.assert_called_once_with(1, l, 'gui')
 
     def test_edit(self, bridge):
         l = MagicMock()
@@ -177,8 +180,8 @@ class TestWLANRPCs:
         bridge.client.get_wlan_config.assert_called_once_with(1, 2)
 
     def test_set_config(self, bridge):
-        bridge.set_wlan_config(1, 2, {"range": "300"})
-        bridge.client.set_wlan_config.assert_called_once_with(1, 2, {"range": "300"})
+        bridge.set_wlan_config(1, 2, {'range': '300'})
+        bridge.client.set_wlan_config.assert_called_once_with(1, 2, {'range': '300'})
 
     def test_link(self, bridge):
         bridge.wlan_link(1, 4, 1, 2, True)
@@ -191,8 +194,8 @@ class TestMobilityRPCs:
         bridge.client.get_mobility_config.assert_called_once_with(1, 2)
 
     def test_set(self, bridge):
-        bridge.set_mobility_config(1, 2, {"file": "/tmp/m.ns2"})
-        bridge.client.set_mobility_config.assert_called_once_with(1, 2, {"file": "/tmp/m.ns2"})
+        bridge.set_mobility_config(1, 2, {'file': '/tmp/m.ns2'})
+        bridge.client.set_mobility_config.assert_called_once_with(1, 2, {'file': '/tmp/m.ns2'})
 
     def test_action(self, bridge):
         a = MagicMock()
@@ -202,26 +205,26 @@ class TestMobilityRPCs:
 
 class TestServiceRPCs:
     def test_defaults(self, bridge):
-        bridge.get_service_defaults(1, 2, "DR")
-        bridge.client.get_service_defaults.assert_called_once_with(1, 2, "DR")
+        bridge.get_service_defaults(1, 2, 'DR')
+        bridge.client.get_service_defaults.assert_called_once_with(1, 2, 'DR')
 
     def test_node_svc(self, bridge):
-        bridge.get_node_service(1, 2, "DR")
-        bridge.client.get_node_service.assert_called_once_with(1, 2, "DR")
+        bridge.get_node_service(1, 2, 'DR')
+        bridge.client.get_node_service.assert_called_once_with(1, 2, 'DR')
 
     def test_rendered(self, bridge):
-        bridge.get_service_rendered(1, 2, "DR")
-        bridge.client.get_service_rendered.assert_called_once_with(1, 2, "DR")
+        bridge.get_service_rendered(1, 2, 'DR')
+        bridge.client.get_service_rendered.assert_called_once_with(1, 2, 'DR')
 
     def test_action(self, bridge):
         a = MagicMock()
-        bridge.service_action(1, 2, "DR", a)
-        bridge.client.service_action.assert_called_once_with(1, 2, "DR", a)
+        bridge.service_action(1, 2, 'DR', a)
+        bridge.client.service_action.assert_called_once_with(1, 2, 'DR', a)
 
     def test_create(self, bridge):
         s = MagicMock()
-        bridge.create_service(s, {"t": "d"}, recreate=True)
-        bridge.client.create_service.assert_called_once_with(s, {"t": "d"}, True)
+        bridge.create_service(s, {'t': 'd'}, recreate=True)
+        bridge.client.create_service.assert_called_once_with(s, {'t': 'd'}, True)
 
 
 class TestWirelessRPCs:
@@ -241,8 +244,8 @@ class TestWirelessRPCs:
 
 class TestEmaneRPCs:
     def test_get_model(self, bridge):
-        bridge.get_emane_model_config(1, 2, "rfpipe")
-        bridge.client.get_emane_model_config.assert_called_once_with(1, 2, "rfpipe", -1)
+        bridge.get_emane_model_config(1, 2, 'rfpipe')
+        bridge.client.get_emane_model_config.assert_called_once_with(1, 2, 'rfpipe', -1)
 
     def test_set_model(self, bridge):
         c = MagicMock()
@@ -260,8 +263,8 @@ class TestEmaneRPCs:
 
 class TestXmlRPCs:
     def test_save(self, bridge):
-        bridge.save_xml(1, "/tmp/t.xml")
-        bridge.client.save_xml.assert_called_once_with(1, "/tmp/t.xml")
+        bridge.save_xml(1, '/tmp/t.xml')
+        bridge.client.save_xml.assert_called_once_with(1, '/tmp/t.xml')
 
     def test_open(self, bridge):
         p = MagicMock(spec=Path)
@@ -275,8 +278,8 @@ class TestUtilityRPCs:
         bridge.client.get_ifaces.assert_called_once()
 
     def test_execute(self, bridge):
-        bridge.execute_script("/tmp/s.py", "arg")
-        bridge.client.execute_script.assert_called_once_with("/tmp/s.py", "arg")
+        bridge.execute_script('/tmp/s.py', 'arg')
+        bridge.client.execute_script.assert_called_once_with('/tmp/s.py', 'arg')
 
 
 class TestGlobalRPCs:

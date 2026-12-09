@@ -1,4 +1,5 @@
 """CORE service selection and per-node configuration for native nodes."""
+
 import base64
 import binascii
 import logging
@@ -36,8 +37,11 @@ def catalog(bridge):
     from target_admin import _load_manifests
 
     image_names = {
-        service['name'] for manifest in _load_manifests().values() if isinstance(manifest, dict)
-        for service in manifest.get('services') or [] if isinstance(service, dict) and service.get('name')
+        service['name']
+        for manifest in _load_manifests().values()
+        if isinstance(manifest, dict)
+        for service in manifest.get('services') or []
+        if isinstance(service, dict) and service.get('name')
     }
     builtins = builtin_names()
     return {
@@ -48,8 +52,10 @@ def catalog(bridge):
             'dependencies': list(service.dependencies),
         }
         for service in bridge.get_config().services
-        if service.name in builtins or (
-            service.name not in image_names and not service.name.startswith(('svc-', 'imgsvc-', 'imgmode-'))
+        if service.name in builtins
+        or (
+            service.name not in image_names
+            and not service.name.startswith(('svc-', 'imgsvc-', 'imgmode-'))
         )
     }
 
@@ -63,6 +69,7 @@ def check_selection(names, configs=None, *, registered=None, check_dependencies=
         return
     if registered is None and not selected.issubset(builtin_names()):
         import app
+
         try:
             registered = catalog(app.bridge)
         except Exception as error:
@@ -120,6 +127,7 @@ def complete_config(values, defaults):
                     raise ValueError()
             if kind == 9:
                 from math import isfinite
+
                 if not isfinite(float(value)):
                     raise ValueError()
         except (TypeError, ValueError) as error:
@@ -131,7 +139,11 @@ def complete_config(values, defaults):
 def to_core(bridge, configs):
     from core.api.grpc.wrappers import ServiceData
 
-    enabled = {name: value for name, value in (configs or {}).items() if value and (value.config or value.files)}
+    enabled = {
+        name: value
+        for name, value in (configs or {}).items()
+        if value and (value.config or value.files)
+    }
     if not enabled:
         return {}
     result = {}
@@ -158,7 +170,7 @@ def from_core(configs):
         files = {}
         for path, template in data.templates.items():
             if template.startswith(FILE_PREFIX) and template.endswith(FILE_SUFFIX):
-                encoded = template[len(FILE_PREFIX):-len(FILE_SUFFIX)]
+                encoded = template[len(FILE_PREFIX) : -len(FILE_SUFFIX)]
                 try:
                     files[path] = base64.b64decode(encoded, validate=True).decode()
                     continue
@@ -184,16 +196,26 @@ def render_preview(bridge, name, node_id, model, links, peer_types, values):
             raise HTTPException(422, str(error)) from error
         session = bridge.get_session(sid)
         session.nodes = {
-            node_id: wrappers.Node(id=node_id, name=f'n{node_id}', model=model,
-                                   services={name}, service_configs={name: wrappers.ServiceData(config=config)})
+            node_id: wrappers.Node(
+                id=node_id,
+                name=f'n{node_id}',
+                model=model,
+                services={name},
+                service_configs={name: wrappers.ServiceData(config=config)},
+            )
         }
-        network_types = {'switch': wrappers.NodeType.SWITCH, 'hub': wrappers.NodeType.HUB,
-                         'wlan': wrappers.NodeType.WIRELESS_LAN}
+        network_types = {
+            'switch': wrappers.NodeType.SWITCH,
+            'hub': wrappers.NodeType.HUB,
+            'wlan': wrappers.NodeType.WIRELESS_LAN,
+        }
         for link in links:
             peer_id = link.node2_id if link.node1_id == node_id else link.node1_id
             if peer_id not in session.nodes:
                 peer_type = network_types.get(peer_types.get(peer_id), wrappers.NodeType.DEFAULT)
-                session.nodes[peer_id] = wrappers.Node(id=peer_id, name=f'n{peer_id}', type=peer_type, model='bare')
+                session.nodes[peer_id] = wrappers.Node(
+                    id=peer_id, name=f'n{peer_id}', type=peer_type, model='bare'
+                )
         session.links = links
         ready, _ = bridge.start_session(session, definition=True)
         if not ready:
@@ -204,7 +226,11 @@ def render_preview(bridge, name, node_id, model, links, peer_types, values):
 @router.get('/native-services')
 def list_native_services():
     import app
-    return {'ok': True, 'data': sorted(catalog(app.bridge).values(), key=lambda item: item['name'].casefold())}
+
+    return {
+        'ok': True,
+        'data': sorted(catalog(app.bridge).values(), key=lambda item: item['name'].casefold()),
+    }
 
 
 @router.get('/native-services/{name}/defaults')
@@ -215,9 +241,12 @@ def service_defaults(name: str):
         raise HTTPException(404, '该服务未注册或不能用于原生节点')
     with definition_node(app.bridge, [name]) as (sid, nid):
         defaults = app.bridge.get_service_defaults(sid, nid, name)
-    return {'ok': True, 'data': {
-        'config': app._config_option_dict_to_dict(defaults.config),
-        'files': sorted(defaults.templates),
-        'templates': defaults.templates,
-        'modes': defaults.modes,
-    }}
+    return {
+        'ok': True,
+        'data': {
+            'config': app._config_option_dict_to_dict(defaults.config),
+            'files': sorted(defaults.templates),
+            'templates': defaults.templates,
+            'modes': defaults.modes,
+        },
+    }
