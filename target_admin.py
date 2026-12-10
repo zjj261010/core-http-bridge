@@ -43,6 +43,13 @@ TOPOLOGY_STORE = str(settings.data_dir / 'topologies.json')
 AUDIT_LOG = str(settings.data_dir / 'audit.jsonl')
 STANDALONE_PREFIX = 'standalone-'
 
+# ── 镜像类别（2026-12-10 用户定稿）：词表存平台侧，不写入镜像包 ──
+CATEGORY_COLLECTION = 'image_categories'
+CATEGORY_FLAG_COLLECTION = 'image_category_flags'  # 默认类别只播种一次的标记
+CATEGORY_DEFAULTS = ('漏洞靶标', '攻击机', '网络设备', '基础服务节点')
+CATEGORY_NAME_MAX = 40
+CATEGORY_RESERVED = ('未分类', '全部类别', '新增类别…', '管理类别…')  # 与下拉入口项重名
+
 
 # ═══════════════════════════════════════════════
 # 内部工具
@@ -295,6 +302,46 @@ def _manifest_index() -> dict:
     return idx
 
 
+def _docker_images() -> tuple[list, int]:
+    """`docker images` 逐行解析 → ([(ref, 对象)], 返回码)；坏行与无 tag 行跳过"""
+    out, code = _docker("images --format '{{json .}}'", 30)
+    rows = []
+    for ln in out.splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            o = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        repo, tag = o.get('Repository') or '', o.get('Tag') or ''
+        if not repo or repo == '<none>' or tag == '<none>':
+            continue
+        rows.append((f'{repo}:{tag}', o))
+    return rows, code
+
+
+def _managed_refs(mindex: dict | None = None) -> set:
+    """镜像登记口径（2026-11-26 用户定稿）：清单编目 ∪ 导入目录记录 ∪ 导入登记。不调 docker"""
+    managed = set(_manifest_index() if mindex is None else mindex)
+    for record in repository.read('image_catalogs').values():
+        ref = record.get('image_ref') if isinstance(record, dict) else None
+        if ref:
+            managed.add(ref)
+    managed.update(repository.read('image_imports'))
+    return managed
+
+
+def _listed_refs() -> set | None:
+    """列表口径的镜像 ref 集合（docker 实存 ∩ 登记口径，与 GET /targets 的行一致）。
+    docker 不可用时返回 None——调用方不得把"查不到"当成"没有" """
+    managed = _managed_refs()
+    rows, code = _docker_images()
+    if code:
+        return None
+    return {ref for ref, _o in rows if ref in managed}
+
+
 _svc_cache = {'loaded': False, 'names': set(), 'registry': {}}
 
 
@@ -434,26 +481,10 @@ def targets_list():
     暂无清单）；宿主自行 docker load/pull 的不统计。"""
     manifests = _load_manifests()
     mindex = _manifest_index()
-    managed = set(mindex)
-    for record in repository.read('image_catalogs').values():
-        ref = record.get('image_ref') if isinstance(record, dict) else None
-        if ref:
-            managed.add(ref)
-    managed.update(repository.read('image_imports'))
-    out, _code = _docker("images --format '{{json .}}'", 30)
+    managed = _managed_refs(mindex)
+    docker_rows, _code = _docker_images()
     by_id = {}
-    for ln in out.splitlines():
-        ln = ln.strip()
-        if not ln:
-            continue
-        try:
-            o = json.loads(ln)
-        except json.JSONDecodeError:
-            continue
-        repo, tag = o.get('Repository') or '', o.get('Tag') or ''
-        if not repo or repo == '<none>' or tag == '<none>':
-            continue
-        ref = f'{repo}:{tag}'
+    for ref, o in docker_rows:
         if ref not in managed:
             continue
         iid = ref  # 键取 ref：同一镜像 ID 的多个 tag 均可选（历史行为，别名不折叠）
@@ -492,7 +523,25 @@ def targets_list():
     # 规则（用户定稿）: 镜像必须导入（列表行存在的前提）; 服务定义/清单可缺, 进详情补录。
     # 纯 manifest 的孤儿条目不进列表（镜像未导入则整个靶标条目不存在）。
     images = sorted(by_id.values(), key=lambda i: i['import_time'] or '', reverse=True)
-    return JSONResponse({'ok': True, 'data': {'images': images, 'manifests': manifests}})
+    # 镜像类别：行带 category；计数只认本次列出的行（与页面所见一致）
+    _ensure_categories()
+    category_docs = _category_docs()
+    by_ref = _category_ref_map(category_docs)
+    for row in images:
+        cid = by_ref.get(row['ref'])
+        row['category'] = (
+            {'id': cid, 'name': category_docs[cid]['name']} if cid in category_docs else None
+        )
+    return JSONResponse(
+        {
+            'ok': True,
+            'data': {
+                'images': images,
+                'manifests': manifests,
+                'categories': _category_payload(category_docs, {r['ref'] for r in images}),
+            },
+        }
+    )
 
 
 @router.post('/targets/import/image')
@@ -990,6 +1039,227 @@ def targets_image_delete(body: dict):
     if code != 0:
         return _err('RMI_FAILED', out or 'docker rmi 失败', status=500)
     return JSONResponse({'ok': True, 'data': {'ref': ref, 'output': out}})
+
+
+# ── 镜像类别（2026-12-10 用户定稿）──
+# 一个镜像只属于一个类别，按 ref 归类（镜像换 tag / 出新版视为未分类，需重设）。
+# 计数与删除守卫只认列表口径——平台删除镜像不清导入登记，若按登记口径算，
+# 已删掉的镜像会一直占着类别。改类别不经过 image_services.commit：
+# 不碰内容哈希、靶标修订与生效流程。
+
+
+def _category_docs() -> dict:
+    return repository.read(CATEGORY_COLLECTION)
+
+
+def _category_ref_map(docs: dict | None = None) -> dict:
+    """ref -> 类别 id（单选由写入端保证）"""
+    docs = _category_docs() if docs is None else docs
+    out = {}
+    for cid, doc in docs.items():
+        for ref in doc.get('images') or []:
+            out[ref] = cid
+    return out
+
+
+def _category_next_seq(docs: dict) -> int:
+    # repository.read() 不排序（按主键 uuid 序返回）——显式 seq 维持创建顺序
+    return max([int(d.get('seq') or 0) for d in docs.values()] or [0]) + 1
+
+
+def _category_view(doc: dict, count: int | None = None) -> dict:
+    return {
+        'id': doc['id'],
+        'name': doc.get('name') or '',
+        'count': count,
+        'created_at': doc.get('created_at'),
+    }
+
+
+def _category_payload(docs: dict, live: set | None) -> list:
+    """按创建顺序输出。live 给定则只数其中的 ref（列表口径）；None（docker 不可用）记 None"""
+    ordered = sorted(docs.items(), key=lambda kv: (int(kv[1].get('seq') or 0), kv[0]))
+    return [
+        _category_view(
+            doc,
+            None if live is None else sum(1 for r in doc.get('images') or [] if r in live),
+        )
+        for _cid, doc in ordered
+    ]
+
+
+def _validate_category_name(value, docs: dict | None = None, exclude: str | None = None):
+    """→ (name, 错误响应或 None)。去空白、非空、长度上限、无控制字符、非保留名、忽略大小写唯一"""
+    name = str(value or '').strip()
+    if not name:
+        return name, _err('CATEGORY_NAME_INVALID', '类别名称不能为空')
+    if len(name) > CATEGORY_NAME_MAX:
+        return name, _err('CATEGORY_NAME_INVALID', f'类别名称最长 {CATEGORY_NAME_MAX} 个字符')
+    if re.search(r'[\x00-\x1f\x7f]', name):
+        return name, _err('CATEGORY_NAME_INVALID', '类别名称不能包含控制字符')
+    if name in CATEGORY_RESERVED:
+        return name, _err('CATEGORY_NAME_INVALID', f'「{name}」是系统保留名，请换一个名称')
+    docs = _category_docs() if docs is None else docs
+    taken = {str(d.get('name') or '').casefold(): cid for cid, d in docs.items()}
+    owner = taken.get(name.casefold())
+    if owner is not None and owner != exclude:
+        return name, _err('CATEGORY_DUPLICATE', f'类别已存在: {docs[owner]["name"]}', status=409)
+    return name, None
+
+
+@_serialized
+def _seed_categories():
+    """默认四类只播种一次：标记在则直返（并发首请求下，第二个进锁后在这里让路）"""
+    if repository.read(CATEGORY_FLAG_COLLECTION, 'seed'):
+        return
+    docs = _category_docs()
+    stamp = repository.now()
+    seq = _category_next_seq(docs)
+    for name in CATEGORY_DEFAULTS:
+        cid = repository.identifier('cat')
+        record = {'id': cid, 'name': name, 'seq': seq, 'images': [], 'created_at': stamp}
+        docs[cid] = record
+        repository.put(CATEGORY_COLLECTION, cid, record)
+        seq += 1
+    repository.put(
+        CATEGORY_FLAG_COLLECTION, 'seed', {'seeded_at': stamp, 'names': list(CATEGORY_DEFAULTS)}
+    )
+
+
+def _ensure_categories():
+    """懒执行（服务启动与测试 lifespan 都不播种）。标记独立于词表——
+    用户删光默认类别后标记仍在，不会复活"""
+    if repository.read(CATEGORY_FLAG_COLLECTION, 'seed'):
+        return
+    _seed_categories()
+
+
+@router.get('/targets/categories')
+def targets_categories_list():
+    """类别词表（按创建顺序）。count 为列表口径；docker 不可用时为 null"""
+    _ensure_categories()
+    return JSONResponse(
+        {'ok': True, 'data': {'categories': _category_payload(_category_docs(), _listed_refs())}}
+    )
+
+
+@router.post('/targets/categories')
+@_serialized
+def targets_category_create(body: dict):
+    """新增类别。body: {name}"""
+    _ensure_categories()
+    docs = _category_docs()
+    name, err = _validate_category_name(body.get('name'), docs)
+    if err:
+        return err
+    cid = repository.identifier('cat')
+    record = {
+        'id': cid,
+        'name': name,
+        'seq': _category_next_seq(docs),
+        'images': [],
+        'created_at': repository.now(),
+    }
+    repository.put(CATEGORY_COLLECTION, cid, record)
+    _audit('category.create', name=name, category_id=cid)
+    return JSONResponse({'ok': True, 'data': _category_view(record, 0)})
+
+
+@router.post('/targets/categories/{category_id}')
+@_serialized
+def targets_category_rename(category_id: str, body: dict):
+    """类别改名。归属按 id 记，只改显示名。body: {name}"""
+    docs = _category_docs()
+    doc = docs.get(category_id)
+    if not doc:
+        return _err('NOT_FOUND', f'类别不存在: {category_id}', status=404)
+    name, err = _validate_category_name(body.get('name'), docs, exclude=category_id)
+    if err:
+        return err
+    if name != doc['name']:
+        old = doc['name']
+        doc['name'] = name
+        repository.put(CATEGORY_COLLECTION, category_id, doc)
+        _audit('category.rename', name=name, category_id=category_id, old=old)
+    return JSONResponse({'ok': True, 'data': _category_view(doc)})
+
+
+@router.delete('/targets/categories/{category_id}')
+@_serialized
+def targets_category_delete(category_id: str):
+    """删除类别。仍有列表内镜像归属时拒绝——先改派再删"""
+    doc = _category_docs().get(category_id)
+    if not doc:
+        return _err('NOT_FOUND', f'类别不存在: {category_id}', status=404)
+    if doc.get('images'):
+        live = _listed_refs()
+        if live is None:
+            return _err(
+                'DOCKER_UNAVAILABLE', '无法核对镜像占用（docker 不可用），未删除', status=503
+            )
+        assigned = [r for r in doc['images'] if r in live]
+        if assigned:
+            return _err(
+                'CATEGORY_IN_USE',
+                f'该类别下仍有 {len(assigned)} 个镜像，删除被拒：'
+                + '、'.join(assigned[:5])
+                + ('…' if len(assigned) > 5 else '')
+                + '。请先把这些镜像改派到其他类别或设为未分类。',
+                status=409,
+                refs=assigned,
+            )
+    repository.remove(CATEGORY_COLLECTION, category_id)
+    _audit('category.delete', name=doc['name'], category_id=category_id)
+    return JSONResponse({'ok': True, 'data': {'id': category_id}})
+
+
+@router.post('/targets/image/category')
+@_serialized
+def targets_image_category(body: dict):
+    """设置一个或多个镜像的类别（单选）。body: {refs: [...], category_id: 类别 id 或 ''}；
+    '' 表示设为未分类。只改平台侧归类——不改镜像内容、不触发服务生效、不影响模板与部署。
+    refs 按登记口径校验（不调 docker）：归属可以先于镜像载入"""
+    raw = body.get('refs')
+    raw = [raw] if isinstance(raw, str) else raw
+    refs = list(
+        dict.fromkeys(str(r).strip() for r in (raw or []) if r is not None and str(r).strip())
+    )
+    if not refs:
+        return _err('NO_REF', '缺少 refs')
+    docs = _category_docs()
+    category_id = str(body.get('category_id') or '').strip()
+    if category_id and category_id not in docs:
+        return _err('NOT_FOUND', f'类别不存在: {category_id}', status=404)
+    unknown = [r for r in refs if r not in _managed_refs()]
+    if unknown:
+        return _err('REF_UNKNOWN', '镜像未在平台登记: ' + '、'.join(unknown[:5]), unknown=unknown)
+    before = _category_ref_map(docs)
+    for doc in docs.values():
+        if any(r in (doc.get('images') or []) for r in refs):
+            doc['images'] = [r for r in doc['images'] if r not in refs]
+            repository.put(CATEGORY_COLLECTION, doc['id'], doc)
+    if category_id:
+        docs[category_id]['images'] = docs[category_id]['images'] + refs
+        repository.put(CATEGORY_COLLECTION, category_id, docs[category_id])
+    old_names = sorted({docs[cid]['name'] for cid in (before.get(r) for r in refs) if cid})
+    _audit(
+        'image.category.set',
+        target='、'.join(refs[:5]) + (f' …等 {len(refs)} 个' if len(refs) > 5 else ''),
+        count=len(refs),
+        old=old_names or None,
+        new=docs[category_id]['name'] if category_id else None,
+    )
+    return JSONResponse(
+        {
+            'ok': True,
+            'data': {
+                'refs': refs,
+                'category': (
+                    {'id': category_id, 'name': docs[category_id]['name']} if category_id else None
+                ),
+            },
+        }
+    )
 
 
 # ═══════════════════════════════════════════════

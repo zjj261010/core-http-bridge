@@ -111,6 +111,7 @@ window.Platform = (() => {
   }
   function fields(value) {
     if (value === null || value === undefined) return el('span',{},'—');
+    if (value instanceof Node) return value;   // 现成的控件直接当这一格的内容（镜像详情的「类别」行）
     if (typeof value !== 'object') return el('span',{},String(value));
     if (Array.isArray(value)) return value.length?el('div',{class:'field-list'},value.map((item,index)=>el('div',{},el('span',{class:'muted'},String(index+1)+'. '),fields(item)))):el('span',{},'无');
     return table(['项目','内容'],Object.entries(value).map(([name,item])=>[name,fields(item)]),'fields');
@@ -159,10 +160,12 @@ window.Platform = (() => {
   function describeText(text){try{return describe(JSON.parse(text));}catch{return String(text);}}
   /* ── 批量删除通用件（2026-12-08，用户定稿：每处批量删除都必须过确认弹窗）──
      config: {keyOf(item), labelOf(item), deletable(item)->''|不可删原因, deleteOne(item)->Promise,
-              done() 刷新回调, hint 确认弹窗附加提示}
+              done() 刷新回调, hint 确认弹窗附加提示,
+              extra? {label(n)->string, run(items, rerender)} 非破坏性附加动作（2026-12-10 镜像类别）}
      返回 {cell(item,rerender) 行选择框, headCell(items,rerender) 全选框, bar(rerender) 批量浮条,
            clear() 清空选中, isEmpty()}。
-     执行语义：逐项调用 deleteOne（复用单删守卫与审计），部分成功——失败项汇总弹窗逐条列原因。 */
+     执行语义：逐项调用 deleteOne（复用单删守卫与审计），部分成功——失败项汇总弹窗逐条列原因。
+     extra 只是浮条上多一个按钮：拿到的是与删除同一份选中快照（含被筛选隐藏的已勾选项）。 */
   function batchDeleter(config) {
     const picked = new Map();                    // key -> item 快照（含删除所需字段，列表刷新后仍可执行）
     let running = false;
@@ -172,7 +175,7 @@ window.Platform = (() => {
       const blocked = reason(item);
       return el('input', {type:'checkbox',
         'aria-label':'选中 ' + config.labelOf(item), disabled:!!blocked,
-        title:blocked || '勾选加入批量删除', checked:picked.has(config.keyOf(item)),
+        title:blocked || (config.extra ? '勾选加入批量操作' : '勾选加入批量删除'), checked:picked.has(config.keyOf(item)),
         onchange:event => {if (running) {event.target.checked = picked.has(config.keyOf(item)); return;}
           if (event.target.checked) picked.set(config.keyOf(item), item); else picked.delete(config.keyOf(item));
           rerenderTick(rerender);}});
@@ -191,8 +194,12 @@ window.Platform = (() => {
       const n = picked.size;
       const del = button('删除选中' + (n ? '（' + n + '）' : ''), () => run(rerender), true);
       if (!n || running) del.disabled = true;
-      return el('div', {class:'batch-bar', role:'status'}, del,
-        el('span', {class:'muted'}, running ? '正在删除…' : n ? '已选 ' + n + ' 项' : '勾选要删除的行后批量删除'));
+      const extra = config.extra
+        ? button(config.extra.label(n), () => config.extra.run([...picked.values()], rerender)) : null;
+      if (extra && (!n || running)) extra.disabled = true;
+      return el('div', {class:'batch-bar', role:'status'}, del, extra,
+        el('span', {class:'muted'}, running ? '正在删除…' : n ? '已选 ' + n + ' 项'
+          : config.extra ? '勾选要处理的行，再选择批量操作' : '勾选要删除的行后批量删除'));
     }
     async function run(rerender) {
       if (running || !picked.size) return;

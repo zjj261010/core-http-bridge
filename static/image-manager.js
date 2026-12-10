@@ -47,10 +47,33 @@
     })) : null;
   }
   let imageQuery='';
+  // ── 镜像类别（2026-12-10）：词表存平台侧，按 ref 单选；下拉末尾两个入口项只开弹窗不发请求 ──
+  let categories=[],categoryFilter='',categorySelect=null;
+  const NONE='__none__',MANAGE='__manage__',NEW='__new__';
+  const categoryName=id=>(categories.find(c=>c.id===id)||{}).name||'';
+  // 数量一律按当前镜像列表本地算：导入任务轮询那条刷新路径只换 images，用服务端计数会漂
+  function categoryCounts(){
+    const out={};for(const c of categories)out[c.id]=0;let none=0;
+    for(const im of images){const id=im.category?.id;if(id&&Object.hasOwn(out,id))out[id]++;else none++;}
+    out.none=none;return out;
+  }
+  function filterOptions(counts){
+    return [['','全部类别'],...categories.map(c=>[c.id,c.name+'（'+counts[c.id]+'）']),
+      [NONE,'未分类（'+counts.none+'）'],[NEW,'新增类别…'],[MANAGE,'管理类别…']];
+  }
+  function syncCategoryFilter(){          // 选项有变化才重绘，保住焦点与展开态
+    if(!categorySelect)return;
+    const options=filterOptions(categoryCounts()),signature=JSON.stringify(options);
+    if(categorySelect.dataset.signature===signature)return;
+    categorySelect.dataset.signature=signature;
+    categorySelect.replaceChildren(...options.map(([value,label])=>el('option',{value},label)));
+    categorySelect.value=categoryFilter||'';
+  }
   // 批量删除（2026-12-08）：镜像 / 导入任务记录——逐项走单删接口，占用中的镜像失败并保留
   const imageBatch=P.batchDeleter({keyOf:im=>im.ref,labelOf:im=>im.ref,
     deleteOne:im=>api('/targets/image/delete','POST',{ref:im.ref}),done:load,
-    hint:'已被容器或部署使用的镜像会被拒绝并保留，其余照常删除。'});
+    hint:'已被容器或部署使用的镜像会被拒绝并保留，其余照常删除。',
+    extra:{label:n=>'设置类别'+(n?'（'+n+'）':''),run:items=>batchCategoryDialog(items.map(im=>im.ref))}});
   const jobBatch=P.batchDeleter({keyOf:job=>job.job_id,labelOf:job=>(job.created_at||'')+' · '+String(job.job_id||'').slice(0,12),
     deletable:job=>['succeeded','failed','partial','interrupted'].includes(job.status)?'':'任务进行中，完成后才能删除',
     deleteOne:job=>api('/jobs/'+job.job_id,'DELETE'),done:loadJobs,
@@ -58,26 +81,106 @@
   function renderInventory(){
     const area=document.getElementById('imageInventory');if(!area)return;
     const q=(imageQuery||'').trim().toLowerCase();
-    const list=q?images.filter(im=>im.ref.toLowerCase().includes(q)):images;
+    const list=images.filter(im=>(!q||im.ref.toLowerCase().includes(q))
+      &&(!categoryFilter||(categoryFilter===NONE?!im.category:im.category?.id===categoryFilter)));
+    const note=[];
+    if(q||categoryFilter)note.push('匹配 '+list.length+' / '+images.length+' 个镜像');
+    if(categoryFilter)note.push('类别：'+(categoryFilter===NONE?'未分类':categoryName(categoryFilter)));
     P.replace(area,imageBatch.bar(renderInventory),imageTable(list),
-      el('p',{class:'muted'},q?('匹配 '+list.length+' / '+images.length+' 个镜像'):''));
+      note.length?el('p',{class:'muted'},note.join(' · ')):null);
+    syncCategoryFilter();
   }
   async function load(){
     const data=await api('/targets');images=data.images;manifests=data.manifests;
+    categories=Array.isArray(data.categories)?data.categories:[];
+    if(categoryFilter&&categoryFilter!==NONE&&!categories.some(c=>c.id===categoryFilter))categoryFilter='';
     const search=input(imageQuery,()=>{imageQuery=search.value;renderInventory();});
+    categorySelect=select(filterOptions(categoryCounts()),categoryFilter||'',value=>{
+      if(value===NEW||value===MANAGE){       // 入口项只开弹窗，筛选保持不变
+        categorySelect.value=categoryFilter||'';
+        if(value===NEW)categoryCreateDialog(null);else categoryManageDialog();return;}
+      categoryFilter=value;renderInventory();});
+    categorySelect.dataset.signature=JSON.stringify(filterOptions(categoryCounts()));
     app.replaceChildren(el('header',{class:'page-heading'},el('div',{},el('h1',{},'镜像管理'),el('p',{class:'muted'},'声明镜像提供的完整服务，在模板与节点中选择实际启用项。')),button('导入',importImage,true)),
-      el('div',{class:'form-grid'},field('搜索镜像（名称 / 标签）',search)),
+      el('div',{class:'form-grid'},field('搜索镜像（名称 / 标签）',search),field('类别',categorySelect)),
       el('div',{id:'imageInventory'}),el('section',{id:'jobs',class:'surface'}));
     renderInventory();
     await loadJobs();
   }
   function imageTable(items){
-    return table([imageBatch.headCell(items,renderInventory),'镜像 / 标签','本地大小','导入时间','操作'],items.map(image=>[
+    return table([imageBatch.headCell(items,renderInventory),'镜像 / 标签','类别','本地大小','导入时间','操作'],items.map(image=>[
       imageBatch.cell(image,renderInventory),
-      image.ref,P.bytes(image.size_bytes),image.import_time||'未记录',
+      image.ref,categoryCell(image),P.bytes(image.size_bytes),image.import_time||'未记录',
       el('div',{class:'actions'},button('详情',()=>openImage(image.ref),true),button('导出',()=>exportImage(image.ref)),
         button('删除镜像',()=>removeImage(image.ref)))
     ]));
+  }
+  function categoryCell(image){
+    // 表格里只显示（2026-12-10 用户定稿：类别不在这里改，修改入口在详情抽屉）
+    return image.category?.id?categoryName(image.category.id)||'—':el('span',{class:'muted'},'未分类');
+  }
+  async function refreshCategories(){
+    const data=await api('/targets/categories');
+    categories=Array.isArray(data?.categories)?data.categories:[];
+    if(categoryFilter&&categoryFilter!==NONE&&!categories.some(c=>c.id===categoryFilter))categoryFilter='';
+  }
+  function batchCategoryDialog(refs){
+    const message=noticeArea(),pick=select([['','请选择类别'],[NONE,'未分类'],...categories.map(c=>[c.id,c.name])],'',()=>{});
+    const modal=P.modal('设置类别',el('div',{},
+      el('p',{},'将把以下 '+refs.length+' 个镜像设为所选类别（含被当前筛选隐藏的已勾选项）。只改平台侧归类：不改镜像内容、不触发服务生效、不影响模板与部署。'),
+      el('p',{class:'mono batch-preview'},refs.slice(0,5).join('、')+(refs.length>5?' …等 '+refs.length+' 项':'')),
+      field('类别',pick),message));
+    modal.footer.append(button('取消',modal.close),button('确认设置',guarded(message,async()=>{
+      if(!pick.value)throw Error('请选择类别');
+      const result=await api('/targets/image/category','POST',{refs,category_id:pick.value===NONE?'':pick.value});
+      for(const im of images)if(refs.includes(im.ref))im.category=result.category??null;
+      imageBatch.clear();modal.finish();renderInventory();
+      P.notice('已为 '+refs.length+' 个镜像设置类别：'+(result.category?result.category.name:'未分类'));
+    }),true));
+  }
+  function categoryCreateDialog(assignRef,done){
+    const message=noticeArea(),name=input('',()=>{});
+    const modal=P.modal('新增类别',el('div',{},
+      el('p',{class:'muted'},'类别词表存放在平台，不写入镜像包；已有离线镜像包无需重新打包。'),
+      field('类别名称',name),message));
+    modal.footer.append(button('取消',modal.close),button('创建',guarded(message,async()=>{
+      if(!name.value.trim())throw Error('请填写类别名称');
+      const created=await api('/targets/categories','POST',{name:name.value});
+      await refreshCategories();
+      if(assignRef){   // 从单元格进入：创建后顺手把该镜像归入
+        const result=await api('/targets/image/category','POST',{refs:[assignRef],category_id:created.id});
+        for(const im of images)if(im.ref===assignRef)im.category=result.category??null;
+      }
+      modal.finish();renderInventory();if(done)done();
+      P.notice('类别已创建：'+created.name+(assignRef?'，并已归入 '+assignRef:''));
+    }),true));
+  }
+  function categoryManageDialog(done){   // done：词表变了之后回调（详情抽屉用它刷新自己的类别下拉）
+    const body=el('div'),modal=P.modal('管理类别',body,[],()=>{});
+    let message=noticeArea();            // 每次重绘换新——上一次的失败提示不残留到下一次操作之后
+    const renderRows=()=>{message=noticeArea();return P.replace(body,message,
+      el('p',{class:'muted'},'改名只改显示名，镜像归属不变；删除要求该类别下没有镜像。'),
+      table(['类别','镜像数','操作'],categories.map(c=>[c.name,String(categoryCounts()[c.id]),
+        el('div',{class:'actions'},button('改名',()=>renameRow(c)),button('删除',()=>removeCategory(c)))])));};
+    const vocabularyChanged=()=>{renderRows();if(done)done();};   // 词表变了：本表与调用方都要刷新
+    function renameRow(c){
+      const area=noticeArea(),name=input(c.name,()=>{});
+      const box=P.modal('改名 · '+c.name,el('div',{},field('类别名称',name),area));
+      box.footer.append(button('取消',box.close),button('保存',guarded(area,async()=>{
+        await api('/targets/categories/'+encodeURIComponent(c.id),'POST',{name:name.value});
+        await refreshCategories();box.finish();vocabularyChanged();renderInventory();
+      }),true));
+    }
+    async function removeCategory(c){
+      if(!confirm('删除类别「'+c.name+'」？该类别下没有镜像时才能删除。'))return;
+      try{
+        await api('/targets/categories/'+encodeURIComponent(c.id),'DELETE');
+        if(categoryFilter===c.id)categoryFilter='';
+        await refreshCategories();vocabularyChanged();renderInventory();P.notice('类别已删除：'+c.name);
+      }catch(error){P.localMessage(message,error.message,true);}   // 仍有镜像时 409，原因就地显示
+    }
+    renderRows();
+    modal.footer.append(button('新增类别…',()=>categoryCreateDialog(null,vocabularyChanged)),button('关闭',modal.close));
   }
   async function removeImage(ref){if(!confirm('删除本地镜像 '+ref+'？已被容器或部署使用的镜像会被拒绝。'))return;await api('/targets/image/delete','POST',{ref});await load();}
   async function loadJobs(){
@@ -108,7 +211,11 @@
     const importing=jobs.some(job=>['queued','running'].includes(job.status));
     if(area.dataset.importing==='true' && !importing){
       const data=await api('/targets');
-      if(area.isConnected){images=data.images;renderInventory();}
+      if(area.isConnected){
+        images=data.images;
+        categories=Array.isArray(data.categories)?data.categories:categories;
+        renderInventory();
+      }
     }
     area.dataset.importing=String(importing);
     if(importing||exports.some(job=>['queued','running'].includes(job.state)))jobTimer=setTimeout(()=>loadJobs().catch(error=>P.notice(error.message,true)),2000);
@@ -123,7 +230,34 @@
     const changed=()=>{dirty=true;};
     let draft=null;
     const draftDirty=()=>draft && JSON.stringify(draft.value)!==draft.initial;
-    modal.guard(()=>dirty || !!draftDirty());
+    /* 类别（2026-12-10 用户定稿：表格里只显示，修改在详情里；类别是「基本信息」表的一行，不另起模块）。
+     * 独立的轻量保存——不走底部「确定」的服务生效流程，也不进 work/baseline 的草稿对比；
+     * 选了没保存就关闭，要像其他未保存改动一样先确认 */
+    let categoryDirty=false,categoryPick=null,categorySave=null;
+    const categoryArea=el('div',{class:'actions'}),categoryNote=el('span',{class:'muted'});
+    const categoryNoteSay=(text,error=false)=>{categoryNote.className=error?'notice error':'muted';categoryNote.textContent=text;};
+    const savedCategory=()=>images.find(im=>im.ref===ref)?.category?.id||'';
+    function renderCategory(){
+      const current=savedCategory();
+      categoryDirty=false;
+      categoryNoteSay('');
+      categoryPick=select([['','未分类'],...categories.map(c=>[c.id,c.name]),[NEW,'新增类别…'],[MANAGE,'管理类别…']],current,value=>{
+        if(value===NEW||value===MANAGE){categoryPick.value=current;   // 入口项只开弹窗，不留在下拉上
+          if(value===NEW)categoryCreateDialog(ref,renderCategory);else categoryManageDialog(renderCategory);return;}
+        categoryDirty=value!==current;categorySave.disabled=!categoryDirty;categoryNoteSay('未保存');});
+      categoryPick.setAttribute('aria-label','类别');
+      categorySave=button('保存类别',async()=>{
+        try{
+          const result=await api('/targets/image/category','POST',{refs:[ref],category_id:categoryPick.value});
+          const mine=images.find(im=>im.ref===ref);if(mine)mine.category=result.category??null;
+          renderInventory();renderCategory();
+          categoryNoteSay('已保存：'+(result.category?result.category.name:'未分类'));
+        }catch(error){categoryNoteSay(error.message,true);}   // 失败时归属未变
+      });
+      categorySave.disabled=!categoryDirty;
+      P.replace(categoryArea,categoryPick,categorySave,categoryNote);
+    }
+    modal.guard(()=>dirty || !!draftDirty() || categoryDirty);
     const close=modal.close;
     /* exploit_id（2026-12-03 拆分）：模式级属性，入口只在启动模式弹窗（exploits 上下文经参数传入 modesDialog）。
      * 显示取自清单读取（含运行时 CVE 注入），键=mode_id；
@@ -159,7 +293,8 @@
     }
     function render(){
       draft=null;
-      const metadata=P.fields({镜像:ref,镜像标识:work.image_id,平台:work.info.platform,本地大小:P.bytes(work.info.size),工作目录:work.info.workdir,启动入口:work.info.entrypoint,启动命令:work.info.command,标签:work.info.tags,配置状态:stateName(work.state),处理阶段:work.failed_stage||work.stage||'—'});
+      renderCategory();
+      const metadata=P.fields({镜像:ref,类别:categoryArea,镜像标识:work.image_id,平台:work.info.platform,本地大小:P.bytes(work.info.size),工作目录:work.info.workdir,启动入口:work.info.entrypoint,启动命令:work.info.command,标签:work.info.tags,配置状态:stateName(work.state),处理阶段:work.failed_stage||work.stage||'—'});
       const serviceActions=el('div',{class:'actions'},
         button('导入清单',()=>chooseCatalog(work,acceptPreview)),button('导出当前配置与脚本',()=>P.downloadConfig(work)),
         button('新增服务',()=>editService(null),true));
