@@ -15,6 +15,8 @@ docker 18.04 → 1.37，待部署实测确认）。
 import asyncio
 import json
 import logging
+import os
+import signal
 
 logger = logging.getLogger('core.docker_exec')
 
@@ -144,3 +146,29 @@ async def attach_exec(exec_id: str) -> tuple[asyncio.StreamReader, asyncio.Strea
         writer.close()
         raise RuntimeError(f'docker attach_exec 失败: {status}')
     return reader, writer
+
+
+async def release_exec(exec_id: str) -> None:
+    """终端断开收尾：终止 exec 进程。
+
+    Docker 没有 exec kill 端点，且客户端断开不会终止 exec 进程（2026-12-10 实测：正常
+    关闭、RST 断开、旧 `docker exec -it` CLI 被 kill，三种方式容器内 bash 均残留）。不收尾
+    则每开一次终端泄漏一个 bash，其前台 top/nmap 等也一直跑。这里对 exec 进程（宿主 pid）
+    发 SIGHUP——等价关掉终端窗口：交互 bash 自行 HUP 各作业后退出，nohup 启动的作业按
+    Unix 语义保留。GET 与 kill 之间进程退出且 pid 被复用的窗口为毫秒级，不作额外防护。
+    """
+
+    try:
+        await negotiate()  # 幂等（create_exec 时已协商）；前缀须与创建时一致
+        status, data = await _request('GET', f'/exec/{exec_id}/json')
+        if status != '200':
+            return  # exec 记录不在（daemon 重启等）：进程已不在，无需收尾
+        info = json.loads(data)
+        pid = int(info.get('Pid') or 0)
+        if info.get('Running') and pid > 0:
+            os.kill(pid, signal.SIGHUP)
+            logger.info('docker exec %s 已收尾 (SIGHUP pid=%d)', exec_id[:12], pid)
+    except ProcessLookupError:
+        pass  # 查询与发信号之间进程已退出
+    except Exception as e:
+        logger.warning('docker exec 收尾失败(%s): %s', exec_id[:12], e)

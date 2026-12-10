@@ -1579,12 +1579,13 @@ async def standalone_terminal_ws(websocket: WebSocket, name: str):
                 await reader_task
             except (asyncio.CancelledError, Exception):
                 pass
-            # 关闭 stdin 流 → 容器内 bash 收 EOF 退出, docker 回收 exec
+            # 关闭流不会终止 exec 进程（2026-12-10 实测 bash 会残留）→ 显式 SIGHUP 收尾
             dwriter.close()
             try:
                 await dwriter.wait_closed()
             except Exception:
                 pass
+            await docker_exec.release_exec(exec_id)
     except Exception as e:
         logger.exception('standalone_terminal_ws error')
         try:

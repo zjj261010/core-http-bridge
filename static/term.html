@@ -138,7 +138,7 @@ window.addEventListener('load', function() {
   if (!ws || ws.readyState !== WebSocket.OPEN) { toggleConn(); }
 });
 
-// 关闭/刷新页面自动断开(ws.close → 后端 WS 断开 → killpg 整组回收 vcmd+shell)
+// 关闭/刷新页面自动断开(后端回收会话: netns 节点 killpg 整组; docker 节点 exec SIGHUP 收尾)
 window.addEventListener('pagehide', function() {
   try { if (ws) { ws.close(); } } catch (e) {}
 });

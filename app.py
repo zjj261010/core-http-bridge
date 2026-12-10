@@ -2327,12 +2327,13 @@ async def _run_docker_terminal_session(
             _flush_cmd()  # 断开时把最后一条命令(含其输出)落库
         except Exception:
             pass
-        # 关闭 stdin 流 → 容器内 bash 收 EOF 退出, docker 回收 exec
+        # 关闭流不会终止 exec 进程（2026-12-10 实测 bash 会残留）→ 显式 SIGHUP 收尾
         dwriter.close()
         try:
             await dwriter.wait_closed()
         except Exception:
             pass
+        await docker_exec.release_exec(exec_id)
 
 
 @app.websocket('/api/sessions/{session_id}/nodes/{node_id}/terminal/ws')

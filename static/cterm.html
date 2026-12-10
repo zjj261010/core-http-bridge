@@ -123,7 +123,7 @@ window.addEventListener('load', function() {
   if (!ws || ws.readyState !== WebSocket.OPEN) { toggleConn(); }
 });
 
-// 关闭/刷新页面自动断开(ws.close → 后端 WS 断开 → killpg 整组回收)
+// 关闭/刷新页面自动断开(ws.close → 后端 WS 断开 → exec SIGHUP 收尾, 容器内 bash 不残留)
 window.addEventListener('pagehide', function() {
   try { if (ws) { ws.close(); } } catch (e) {}
 });

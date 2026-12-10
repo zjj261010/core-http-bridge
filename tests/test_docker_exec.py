@@ -230,3 +230,46 @@ def test_attach_exec_writes_negotiated_prefix(monkeypatch):
 
     asyncio.run(scenario())
     assert sent and sent[0].startswith(b'POST /v1.37/exec/eid/start')
+
+
+def test_release_exec_sighups_running_process(monkeypatch):
+    """断开收尾（2026-12-10）：exec 仍在运行 → 查宿主 pid 并发 SIGHUP。
+    背景：Docker 无 exec kill 端点，客户端断开不终止 exec——不收尾则每开一次终端
+    泄漏一个 bash（实测三种断开方式均残留；SIGHUP 后残留全部消失）。"""
+    calls, sent = [], []
+    de._request = install_fake_request(calls, '200', b'{"Running":true,"Pid":424242}')
+    monkeypatch.setattr(de.os, 'kill', lambda pid, sig: sent.append((pid, sig)))
+    asyncio.run(de.release_exec('e' * 32))
+    # negotiate 幂等先行（calls[0]=/version），再查 exec 状态
+    assert calls == [
+        ('GET', '/version'),
+        ('GET', '/exec/' + 'e' * 32 + '/json'),
+    ]
+    assert sent == [(424242, de.signal.SIGHUP)]
+
+
+def test_release_exec_skips_when_not_running(monkeypatch):
+    calls, sent = [], []
+    de._request = install_fake_request(calls, '200', b'{"Running":false,"Pid":424242,"ExitCode":0}')
+    monkeypatch.setattr(de.os, 'kill', lambda pid, sig: sent.append((pid, sig)))
+    asyncio.run(de.release_exec('e' * 32))  # 用户已 exit：不再发信号
+    assert sent == []
+    # 缺 Pid / Pid 非法 → 不发
+    de._request = install_fake_request(calls, '200', b'{"Running":true,"Pid":0}')
+    asyncio.run(de.release_exec('e' * 32))
+    assert sent == []
+
+
+def test_release_exec_swallows_daemon_errors(monkeypatch):
+    """收尾在 finally 里，任何失败都不能盖住主流程：404 / 坏 JSON / 连接错误一律吞。"""
+    sent = []
+    monkeypatch.setattr(de.os, 'kill', lambda pid, sig: sent.append((pid, sig)))
+    for status, resp, exc in (
+        ('404', b'{"message":"No such exec"}', None),  # daemon 重启后 exec 记录不在
+        ('200', b'not-json', None),
+        ('200', b'', OSError('sock unreachable')),
+    ):
+        calls = []
+        de._request = install_fake_request(calls, status, resp, exc)
+        asyncio.run(de.release_exec('e' * 32))  # 不抛
+    assert sent == []
