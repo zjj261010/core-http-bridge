@@ -98,6 +98,8 @@ class Parameters(BaseModel):
     cidr: str | None = None  # DiscoverRemoteSystems
     method: str | None = None  # PrivilegeEscalate: 向量显式指定
     service: str | None = None  # DegradeServices/Impact
+    # DegradeServices/Impact 探活端口（可选）：缺省取通道默认端口（action_executor.RELAY_PROBE_PORTS）
+    port: int | None = Field(default=None, ge=1, le=65535)
     duration: str | None = None  # Sleep
     lhost: str | None = None
     lport: int | None = None

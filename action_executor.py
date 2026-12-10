@@ -73,6 +73,18 @@ PRIVESC_VECTORS = {
 # sqli 等 SQL 通道无 shell，不得声称为目标执行通道。
 RELAY_CHANNELS = {'csle-shellshock': 'ua-echo', 'csle-es1427': 'groovy-exec'}
 
+# 后利用探活端口（旁表，独立于 RELAY_CHANNELS）：生产上下文不携带服务端口（_bind 对引擎
+# 分支固定 port=None），Degrade/Impact 探活 URL 的端口取自这里，显式 params.port 优先。
+# 缺表项且未显式给出 → 探活做不了，如实 FAIL。不得凭"连不上"判成功：2026-12-10 阴性对照
+# 实测，空端口落到靶标的 80（ES 在 9200，不通）后，杀一个不存在的进程 Impact 也报 SUCCESS。
+RELAY_PROBE_PORTS = {'csle-shellshock': 80, 'csle-es1427': 9200}
+PROBE_CMD = 'curl -s -o /dev/null -w "%%{http_code}" -m 5 %s'
+# curl 连接层失败退出码：被拒(7) / 超时(28) / 空响应(52) / 接收失败(56)。经 node_command
+# 取结果时 curl 非零退出只回 stderr（-s 静默为空串），stdout 里的 000 会被丢弃——服务
+# 真停时引擎看到的正是 (7, '')，必须按退出码认出"不可达"，不能当成"探活无效"（2026-12-10
+# 生产链路实测）。
+UNREACHABLE_RC = frozenset({7, 28, 52, 56})
+
 # 工件标记：模板/脚本中 echo __DRILL_ARTIFACT__:<path> 的行会被登记（§六-4）
 ARTIFACT_MARK = '__DRILL_ARTIFACT__:'
 
@@ -102,6 +114,45 @@ def render(template: str, values: dict) -> str:
     rendered = re.sub(r'\{([a-z_][a-z0-9_]*)\}', _sub, template)
     missing = sorted(set(re.findall(r'\{([a-z_][a-z0-9_]*)\}', template)) - set(values))
     return rendered, missing
+
+
+def probe_port(values: dict, channel: dict) -> int | None:
+    """探活端口解析：显式 params.port（经 values 透传）优先，其次通道默认端口。
+    空值/非法值/越界值一律视为未知（返回 None），不猜端口。"""
+    raw = values.get('port')
+    if raw is not None and str(raw).strip() != '':
+        try:
+            port = int(str(raw).strip())
+        except ValueError:
+            return None
+        return port if 0 < port < 65536 else None
+    default = RELAY_PROBE_PORTS.get((channel or {}).get('exploit_id') or '')
+    return int(default) if default else None
+
+
+def probe_url(values: dict, channel: dict) -> str | None:
+    """探活地址（端口已解析为具体数字）；目标或端口未知返回 None——探活做不了。"""
+    target = str(values.get('target_ip') or '').strip()
+    port = probe_port(values, channel)
+    if not target or not port:
+        return None
+    return f'http://{target}:{port}'
+
+
+def http_code(output: str) -> str:
+    """探活输出 → 三位 HTTP 状态码（curl -w %{http_code}，连不上为 000）；取不到返回 ''。"""
+    code = (output or '').strip()[-3:]
+    return code if re.fullmatch(r'\d{3}', code) else ''
+
+
+def probe_status(rc: int, output: str) -> str:
+    """探活结果 → 三位状态码；'000' = 网络层不可达；'' = 探活本身无效（不得判成功）。
+    输出里有状态码以其为准；没有则只认 curl 连接层失败退出码（见 UNREACHABLE_RC），
+    其余非零退出（地址解析不了 / URL 非法）说明探活没做成，返回 ''。"""
+    code = http_code(output)
+    if code:
+        return code
+    return '000' if rc in UNREACHABLE_RC else ''
 
 
 def digest(output: str, limit: int = DIGEST_LIMIT) -> str:
@@ -355,25 +406,67 @@ def execute_step(
         return finish(FAIL, brc, bout, '未发现诱饵/错配特征（环境欺骗维度为空）')
 
     if hook == 'impact_probe':
-        # Impact（§五-8）：经中继 kill+清状态，再从攻击机原始通道探活确认服务已停
-        probe_cmd, _ = render('http://{target_ip}:{port}', values)
+        # Impact（§五-8）：经中继 kill+清状态，再从攻击机原始通道探活确认服务已停。
+        # 只有"连不上"（000）才算停；探活端口未知则不执行、如实 FAIL——无法确认的 kill
+        # 留下"服务已死但记 FAIL"的错位，不做比乱做诚实。
+        url = probe_url(values, context.get('target_channel') or {})
+        if not url:
+            return finish(
+                FAIL, -1, '', '探活端口未知（params.port 未给出且该通道无默认端口），未执行'
+            )
         main_cmd, _ = render(entry['command_template'], values)
         mrc, mout = run_command(main_cmd)  # 中继执行（目标机）
-        arc, after = orig_run('curl -s -o /dev/null -w "%{http_code}" -m 5 ' + probe_cmd)
-        stopped = arc != 0 or after.strip() not in ('200', '301', '302')
-        out = 'after=%s rc=%s\n%s' % (after.strip(), arc, mout)
+        arc, after = orig_run(PROBE_CMD % url)
+        # 生产链路里服务停时这里是 (7, '')：stdout 的 000 被 daemon 丢弃，只剩退出码
+        out = 'probe=%s after=%s rc=%s\n%s' % (url, after.strip(), arc, mout)
+        code = probe_status(arc, after)
+        if not code:
+            return finish(FAIL, mrc, out, '探活无效（未取到 HTTP 状态码，且非连接层失败）')
+        stopped = code == '000'
         return finish(
             SUCCESS if stopped else FAIL, mrc, out, '' if stopped else '探活仍通，服务未停止'
         )
 
     if hook == 'degrade_probe':
-        probe_cmd, _ = render('http://{target_ip}:{port}', values)
-        before_rc, before = orig_run(f'curl -s -o /dev/null -w "%{{http_code}}" -m 5 {probe_cmd}')
+        # 前后探活对比：基线必须是 200 才谈得上"可用性下降"；基线不通/探活无效时不执行
+        # 动作、如实 FAIL（旧逻辑的 `after_rc != 0` 分支让空端口探活恒判降质成功）。
+        url = probe_url(values, context.get('target_channel') or {})
+        if not url:
+            return finish(
+                FAIL, -1, '', '探活端口未知（params.port 未给出且该通道无默认端口），未执行'
+            )
+        before_rc, before = orig_run(PROBE_CMD % url)
+        code_before = probe_status(before_rc, before)
+        head = f'probe={url}\nbefore={before.strip()} rc={before_rc}'
+        if not code_before:
+            return finish(
+                FAIL,
+                before_rc,
+                head,
+                '探活无效（基线未取到 HTTP 状态码，且非连接层失败）',
+            )
+        if code_before == '000':
+            return finish(
+                FAIL,
+                before_rc,
+                head,
+                '探活基线不可达（服务本就不通或端口不符），未执行',
+            )
+        if code_before != '200':
+            return finish(
+                FAIL,
+                before_rc,
+                head,
+                f'探活基线为 HTTP {code_before}（非 200），无法按可用性对比判定，未执行',
+            )
         main_cmd, missing = render(entry['command_template'], values)
         mrc, mout = run_command(main_cmd)
-        after_rc, after = orig_run(f'curl -s -o /dev/null -w "%{{http_code}}" -m 5 {probe_cmd}')
-        degraded = (before.strip() == '200' and after.strip() != '200') or after_rc != 0
-        out = f'before={before.strip()} after={after.strip()}\n{mout}'
+        after_rc, after = orig_run(PROBE_CMD % url)
+        out = f'probe={url}\nbefore={before.strip()} after={after.strip()} rc={after_rc}\n{mout}'
+        code_after = probe_status(after_rc, after)
+        if not code_after:
+            return finish(FAIL, mrc, out, '探活无效（动作后未取到 HTTP 状态码，且非连接层失败）')
+        degraded = code_after != '200'
         return finish(
             SUCCESS if degraded else FAIL,
             mrc,

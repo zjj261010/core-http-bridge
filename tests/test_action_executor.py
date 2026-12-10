@@ -1,6 +1,9 @@
 """action_executor 纯函数单测（docs/动作执行引擎设计开发文档.md §八-1）"""
 
+import base64
+import re
 import sys
+import types
 
 sys.path.insert(0, '/opt/core-http-bridge')
 import action_executor as ae
@@ -571,9 +574,6 @@ def re_search_base64_in_groovy(command):
     return re.search(r'echo ([A-Za-z0-9+/=]+) \| base64 -d', command)
 
 
-import base64  # noqa: E402  （groovy 用例集中使用）
-
-
 def test_es1427_exploit_registers_channel_then_impact_relays():
     """全链路（纯函数层）：ExploitRemoteService(csle-es1427) SUCCESS → target_channel 自动登记
     （登记端零改动）→ Impact 经 groovy 中继在目标执行 → SUCCESS。"""
@@ -608,3 +608,218 @@ def test_es1427_exploit_registers_channel_then_impact_relays():
         steps2, lambda s: entries2[s.action_name], ctx2, FakeRunner({}, default=(0, 'FLAG{abc'))
     )
     assert r2[0].actual == ae.SUCCESS and 'target_channel' not in ctx2
+
+
+def test_probe_port_resolution():
+    """探活端口解析（2026-12-10）：显式 params.port 优先 → 通道默认端口 → 未知（不猜端口）。
+    RELAY_CHANNELS 映射本体不动，默认端口放旁表 RELAY_PROBE_PORTS。"""
+    es = {'exploit_id': 'csle-es1427'}
+    assert ae.probe_port({}, es) == 9200
+    assert ae.probe_port({'port': None}, es) == 9200  # Parameters.port 缺省 None → 回落默认
+    assert ae.probe_port({'port': 443}, es) == 443
+    assert ae.probe_port({'port': '8080'}, es) == 8080
+    assert ae.probe_port({'port': 0}, es) is None
+    assert ae.probe_port({'port': 70000}, es) is None
+    assert ae.probe_port({'port': 'abc'}, es) is None
+    assert ae.probe_port({}, {'exploit_id': 'csle-shellshock'}) == 80
+    assert ae.probe_port({}, {'exploit_id': 'x-future'}) is None  # 无默认端口：不猜
+    assert ae.probe_url({'target_ip': '10.0.0.1'}, es) == 'http://10.0.0.1:9200'
+    assert ae.probe_url({'target_ip': ''}, es) is None  # 目标未知同样探不了
+    assert ae.RELAY_CHANNELS == {'csle-shellshock': 'ua-echo', 'csle-es1427': 'groovy-exec'}
+
+
+def test_http_code_parsing():
+    assert ae.http_code('200') == '200'
+    assert ae.http_code(' 000\n') == '000'
+    assert ae.http_code('') == '' and ae.http_code(None) == ''  # 探活无效
+    assert ae.http_code('curl: (7) Failed') == ''  # 非三位状态码不当作结果
+
+
+def test_probe_status_real_path_shape():
+    """生产链路形态（2026-12-10 实测）：curl 非零退出时 node_command 只回 stderr
+    （-s 静默 → 空串），stdout 的 000 被 daemon 丢弃——服务真停时引擎看到的是 (7, '')。"""
+    assert ae.probe_status(0, '200') == '200'
+    assert ae.probe_status(7, '000') == '000'
+    assert ae.probe_status(7, '') == '000'  # 服务真停
+    assert ae.probe_status(28, '') == '000'  # 超时（如被 DROP）
+    assert ae.probe_status(6, '') == ''  # 地址解析不了：探活无效
+    assert ae.probe_status(0, '') == ''  # 没取到码且非连接层失败：探活无效
+    assert ae.probe_status(0, 'curl: gone') == ''
+
+
+def test_impact_vacuous_success_closed():
+    """阴性对照（2026-12-10 实测口径）：生产上下文不带 port，旧逻辑空端口落到靶标 80
+    （ES 在 9200，不通）→ `after_rc != 0` 即判 SUCCESS——杀一个不存在的进程也"成功"。
+    现按通道默认端口探 9200：服务仍通 → 如实 FAIL；真停（连不上 000）→ SUCCESS。"""
+    entry = {'command_template': 'kill {service}', 'judge_hook': 'impact_probe'}
+    ctx = {'target_channel': {'exploit_id': 'csle-es1427', 'target_ip': '10.0.9.30'}}
+    # ① 什么都没杀掉（服务仍应答 200）→ 必须 FAIL，且探活地址带 9200（不再是空端口）
+    runner = FakeRunner({}, default=(0, '200'))
+    r = ae.execute_step(
+        FakeStep(2, 'Impact', target_ip='10.0.9.30', params={'service': '__no_such__'}),
+        entry,
+        ctx,
+        runner,
+    )
+    assert r.actual == ae.FAIL and '探活仍通' in r.reason
+    assert any(c.endswith('-m 5 http://10.0.9.30:9200') for c in runner.calls)
+    # ② 真停 → 探活连不上 → SUCCESS
+    r2 = ae.execute_step(
+        FakeStep(2, 'Impact', target_ip='10.0.9.30', params={'service': 'elasticsearch'}),
+        entry,
+        ctx,
+        FakeSeq([(0, 'killed'), (7, '000')]),
+    )
+    assert r2.actual == ae.SUCCESS and 'probe=http://10.0.9.30:9200' in r2.stdout_digest
+    # ②' 生产链路形态：服务停时 node_command 只回 (7, '')（stdout 的 000 被丢弃）→ SUCCESS
+    r2b = ae.execute_step(
+        FakeStep(2, 'Impact', target_ip='10.0.9.30'),
+        entry,
+        ctx,
+        FakeSeq([(0, 'killed'), (7, '')]),
+    )
+    assert r2b.actual == ae.SUCCESS and 'after= rc=7' in r2b.stdout_digest
+    # ③ 仍返回 HTTP（非 000）一律算未停止——502/403 不再被误判为"已停"
+    r3 = ae.execute_step(
+        FakeStep(2, 'Impact', target_ip='10.0.9.30'),
+        entry,
+        ctx,
+        FakeSeq([(0, 'killed'), (0, '503')]),
+    )
+    assert r3.actual == ae.FAIL and '探活仍通' in r3.reason
+    # ④ shellshock 通道默认 80（既有演练行为不变）+ 显式 params.port 覆盖
+    ctx80 = {'target_channel': {'exploit_id': 'csle-shellshock', 'target_ip': '10.0.7.21'}}
+    r4 = ae.execute_step(
+        FakeStep(2, 'Impact', target_ip='10.0.7.21'),
+        entry,
+        ctx80,
+        FakeSeq([(0, 'killed'), (0, '200')]),
+    )
+    assert 'probe=http://10.0.7.21:80 ' in r4.stdout_digest
+    r5 = ae.execute_step(
+        FakeStep(2, 'Impact', target_ip='10.0.9.30', params={'port': 8080}),
+        entry,
+        ctx,
+        FakeSeq([(0, 'killed'), (7, '000')]),
+    )
+    assert 'probe=http://10.0.9.30:8080 ' in r5.stdout_digest
+    # ⑤ 端口未知（通道无默认且未显式给出）→ 不执行、如实 FAIL
+    saved = dict(ae.RELAY_PROBE_PORTS)
+    ae.RELAY_PROBE_PORTS.pop('csle-es1427')
+    try:
+        ran = []
+        r6 = ae.execute_step(
+            FakeStep(2, 'Impact', target_ip='10.0.9.30'),
+            entry,
+            ctx,
+            lambda c, timeout=None: (ran.append(c), (0, '000'))[1],
+        )
+        assert r6.actual == ae.FAIL and '探活端口未知' in r6.reason and not ran
+    finally:
+        ae.RELAY_PROBE_PORTS.clear()
+        ae.RELAY_PROBE_PORTS.update(saved)
+    # ⑥ 探活输出无效 → FAIL，不凭空判成功
+    r7 = ae.execute_step(
+        FakeStep(2, 'Impact', target_ip='10.0.9.30'), entry, ctx, FakeSeq([(0, 'killed'), (0, '')])
+    )
+    assert r7.actual == ae.FAIL and '探活无效' in r7.reason
+
+
+class FakeSeq:
+    """按调用顺序回放受控响应的执行器桩（探活/动作交错时序敏感的用例用）。"""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []
+
+    def __call__(self, command, timeout=None):
+        self.calls.append(command)
+        return self.replies.pop(0)
+
+
+def test_degrade_probe_honest_baseline():
+    """Degrade 探活（2026-12-10）：端口随通道带入；基线不可达/非 200/探活无效时不执行、
+    如实 FAIL（旧逻辑 `after_rc != 0` 让空端口探活恒判降质成功）；基线 200 → 动作后
+    非 200（含 000）才算降质。"""
+    entry = {'command_template': 'kill_loop {service}', 'judge_hook': 'degrade_probe'}
+    ctx = {'target_channel': {'exploit_id': 'csle-es1427', 'target_ip': '10.0.9.30'}}
+    step = FakeStep(
+        5, 'DegradeServices', target_ip='10.0.9.30', params={'service': 'elasticsearch'}
+    )
+    # ① 基线不可达（旧逻辑空真 SUCCESS）→ 如实 FAIL，动作不执行
+    ran = []
+    r = ae.execute_step(step, entry, ctx, lambda c, timeout=None: (ran.append(c), (7, '000'))[1])
+    assert r.actual == ae.FAIL and '探活基线不可达' in r.reason
+    assert all('kill_loop' not in c for c in ran)
+    # ② 基线非 200 → 无法按可用性对比判定，未执行
+    seq = FakeSeq([(0, '403')])
+    r2 = ae.execute_step(step, entry, ctx, seq)
+    assert r2.actual == ae.FAIL and 'HTTP 403' in r2.reason and len(seq.calls) == 1
+    # ③ 基线 200、动作后仍 200 → 未降质
+    r3 = ae.execute_step(step, entry, ctx, FakeSeq([(0, '200'), (0, 'killed'), (0, '200')]))
+    assert r3.actual == ae.FAIL and '探活对比未显示服务可用性下降' in r3.reason
+    # ③' 基线即生产形态的不可达 (7, '') → 同样如实 FAIL、未执行
+    seq_b = FakeSeq([(7, '')])
+    r3b = ae.execute_step(step, entry, ctx, seq_b)
+    assert r3b.actual == ae.FAIL and '探活基线不可达' in r3b.reason and len(seq_b.calls) == 1
+    # ④ 基线 200、动作后连不上 → 降质成立，探活地址带 9200
+    r4 = ae.execute_step(step, entry, ctx, FakeSeq([(0, '200'), (0, 'killed'), (7, '000')]))
+    assert r4.actual == ae.SUCCESS
+    assert 'probe=http://10.0.9.30:9200' in r4.stdout_digest
+    # ④' 动作后的生产形态 (7, '')（stdout 的 000 被丢弃）→ 同样判降质成立
+    r4b = ae.execute_step(step, entry, ctx, FakeSeq([(0, '200'), (0, 'killed'), (7, '')]))
+    assert r4b.actual == ae.SUCCESS and 'after= rc=7' in r4b.stdout_digest
+
+
+def test_production_shape_chain_uses_channel_port():
+    """生产形态链路（2026-12-10）：上下文同 _bind（无 placeholders、无 port），条目与
+    参数取真实字典与 pydantic 模型。Exploit(csle-es1427) 建通道 → DegradeServices 的
+    探活必须打到 9200（修复前为空端口）。"""
+    import validation_sequences as vs
+
+    def step(seq, name, **params):
+        node = lambda ip: types.SimpleNamespace(ip=ip, subnet='', hostname='h')  # noqa: E731
+        return types.SimpleNamespace(
+            seq=seq,
+            action_name=name,
+            params=vs.Parameters(**params),
+            source_node=node('10.0.6.10'),
+            target_node=node('10.0.6.30'),
+        )
+
+    calls = []
+    replies = [(0, '200'), (7, '')]  # 基线通 → 动作后连不上（生产形态：只回退出码）
+
+    def runner(cmd, timeout=None):
+        calls.append(cmd)
+        if 'http_code' in cmd:
+            return replies.pop(0)
+        return (0, 'uid=0(root) gid=0(root)')  # Exploit 判据；中继 kill 的输出不参与判定
+
+    results = ae.execute_sequence(
+        [
+            step(1, 'ExploitRemoteService', exploit_id='csle-es1427'),
+            step(2, 'DegradeServices', service='elasticsearch'),
+        ],
+        vs._engine_resolver(validation_actions.catalog(), None),
+        {},
+        runner,
+    )
+    assert [r.actual for r in results] == [ae.SUCCESS, ae.SUCCESS]
+    probes = [c for c in calls if 'http_code' in c]
+    assert probes and all(c.endswith('-m 5 http://10.0.6.30:9200') for c in probes)
+    assert any('POST http://10.0.6.30:9200/_search' in c for c in calls)  # kill 经 Groovy 中继送达
+
+
+def test_es1427_doc_template_renders_and_decodes():
+    """文档对照层模板（2380c1b）：base64 可解码、可编译、占位符齐全。运行时用
+    CSLE_MACHINE 的 heredoc 版（route_exploit 合并时覆盖），两层都要立得住。"""
+    entry = validation_actions.CSLE_EXPLOIT_ENTRIES['ExploitCsleEs1427']
+    assert entry['success_judge'] == 'uid=' and entry['exploit_id'] == 'csle-es1427'
+    rendered, missing = ae.render(entry['command_template'], {'target_ip': '10.0.9.30'})
+    assert not missing, missing
+    m = re.search(r'echo ([A-Za-z0-9+/=]+) \| base64 -d', rendered)
+    assert m, rendered[:120]
+    code = base64.b64decode(m.group(1)).decode()
+    compile(code, 'es1427_payload', 'exec')
+    assert 'getRuntime' in code and '9200' in code
