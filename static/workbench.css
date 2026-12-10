@@ -83,6 +83,8 @@ td.empty::before { content: '◇'; display: block; margin-bottom: 9px; color: #9
 .tag.dk, .tag.st { background: #ecfeff; border: 1px solid #a5f3fc; color: #0e7490; }
 .tag.ns { background: #f5f3ff; border: 1px solid #ddd6fe; color: #6d28d9; }
 .tag.ot, .mode-tag.s, .badge-gray { background: #f1f5f9; border: 1px solid #e2e8f0; color: #64748b; }
+.precheck-item { margin-bottom: 3px; }
+.precheck-item .tag { margin-right: 4px; }
 .modal-bg, .modal-overlay, .overlay { background: rgb(18 20 31 / .42); backdrop-filter: blur(2px); }
 .modal, .modal-box { background: #fff; color: var(--fg); border: 1px solid var(--border); border-radius: 14px; box-shadow: 0 24px 80px rgb(18 20 31 / .2); max-width: calc(100vw - 32px); }
 .modal-box { padding: 26px; }

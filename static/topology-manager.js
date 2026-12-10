@@ -263,7 +263,7 @@
       if ((run || context?.deployment_id) && definition.nodes?.some(node => node.validation_source)) actions.append(
         button('序列验证记录', () => showValidation(run?.deployment_id || context.deployment_id)));
       if (session?.state === 1) actions.append(button(run?.status === 'stopped' ? '再次运行' : '启动会话', resume, true));
-      if (session?.state === 4) actions.append(button('检查联通', async () => {
+      if (session?.state === 4) actions.append(button('环境预检', precheckDialog), button('检查联通', async () => {
         const result = await sessionAction('connectivity');
         const labels = {reachable:'可达',unreachable:'不可达',unsupported:'当前环境不支持'};
         P.modal('联通检查结果', el('div', {}, el('p', {class:'notice'}, result.all_reachable ? '全部探测可达' : '部分探测未通过，请查看下方结果'),
@@ -1121,6 +1121,44 @@
     }, true);
     command.addEventListener('keydown', event => {if(event.key === 'Enter'){event.preventDefault();execute.click();}});
     modal.footer.append(execute); command.focus();
+  }
+  // ── 环境就绪度预检（A1）：POST /precheck。检查项全部来自声明（服务 validate + 清单端口），
+  //    平台不窥探镜像内容，也不回答漏洞是否可利用。入口原在 index.html 画布工具条，11-18 画布
+  //    迁入本页时遗漏，12-10 恢复到本动作栏（后端接口与审计一直都在）。
+  async function precheckDialog() {
+    const session = contextSession();
+    if (!session) throw Error('会话已结束或被替换，请刷新状态。');
+    P.notice('正在预检：容器存活 / 声明服务校验 / 清单端口，刚启动的服务会等待其就绪…');
+    const result = await api('/precheck?session_id=' + session.id, 'POST', {});
+    P.notice(result.verdict === 'READY' ? '环境预检完成：环境与声明一致。' : '环境预检完成：存在未就绪项，请查看结果。', result.verdict !== 'READY');
+    P.modal('环境就绪度预检 · 会话 ' + session.id, precheckReport(result));
+  }
+  function precheckReport(result) {
+    const ready = result.verdict === 'READY';
+    const serviceLabels = {ok:'通过', missing:'未通过', 'no-validate':'无校验命令', unknown:'未注册', error:'执行出错'};
+    const serviceTone = value => value === 'ok' ? 'ok' : value === 'no-validate' ? 'warn' : 'fail';
+    const portTone = value => value === 'open' ? 'ok' : 'fail';
+    const rows = (result.nodes || []).map(node => {
+      const services = node.services?.length ? node.services.map(service => el('div', {class:'precheck-item'},
+        el('span', {class:'tag ' + serviceTone(service.result), title:'result=' + service.result}, serviceLabels[service.result] || service.result),
+        ' ' + service.name,
+        service.validate?.length ? el('span', {class:'mono muted'}, ' ' + service.validate.join(' && ')) : null)) : el('span', {class:'muted'}, '无服务声明');
+      const ports = node.ports?.length ? node.ports.map(port => el('span', {class:'tag ' + portTone(port.result), title:port.port + ' ' + port.result},
+        port.port + (port.result === 'open' ? ' 开放' : ' 未开放'))) : el('span', {class:'muted'}, '—');
+      return [
+        el('div', {}, node.name, el('span', {class:'muted'}, ' #' + node.node_id)),
+        node.runtime === 'docker' ? 'Docker 节点' : '原生节点',
+        node.runtime === 'docker' ? (node.container || '未运行') : '—',
+        services, el('div', {class:'precheck-item'}, ports),
+        el('div', {class:'muted'}, (node.notes || []).join('；') || '—'),
+      ];
+    });
+    return el('div', {},
+      el('p', {class:'notice ' + (ready ? 'ok' : 'error'), role:'status'},
+        ready ? 'READY：各节点的存活、声明服务与清单端口均与声明一致。'
+              : 'NOT_READY：存在未就绪项（未通过的校验、未开放的端口或未运行的容器）。'),
+      table(['节点', '类型', '容器', '声明服务（校验命令）', '清单端口', '备注'], rows),
+      el('p', {class:'muted'}, '预检只核对"环境与声明是否一致"，不代表拓扑联通，也不判断漏洞是否可利用；联通性请执行「检查联通」。'));
   }
   async function resume() {
     const expected = {...context};
