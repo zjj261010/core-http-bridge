@@ -167,7 +167,14 @@ async def lifespan(_app: FastAPI):
         __import__('network_activity').recover()
         # 真机接管幂等重建：veth/iptables/隧道单元在宿主上易失，bridge 重启后按部署记录重放（命令可重入）
         try:
-            restored = __import__('realhost').restore()
+            # 节点侧配置（网关邻居项/回程路由）按各部署自己的会话号建通道补推，结果写回部署记录
+            restored = __import__('realhost').restore(
+                channel_for=lambda sid: (
+                    lambda node_id, command: bridge.node_command(
+                        sid, node_id, command, wait=True, shell=True
+                    )
+                )
+            )
             if restored:
                 logger.info('realhost takeover restored: %s', restored)
         except Exception:
@@ -869,8 +876,13 @@ def start_session(session_id: int, body: StartSessionRequest):
                 return bridge.node_command(session_id, node_id, command, wait=True, shell=True)
 
             try:
+                # 下发对象按启动后的实时链路定位：启动前快照里的接口名只是 CORE 的临时名
                 response['real_hosts'] = realhost.takeover(
-                    definition, definition['real_hosts'], session_id, node_command=node_command
+                    definition,
+                    definition['real_hosts'],
+                    session_id,
+                    node_command=node_command,
+                    live=realhost.live_links(session_id),
                 )
             except Exception as error:
                 logger.exception('realhost takeover failed for session %s', session_id)

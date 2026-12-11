@@ -336,15 +336,23 @@ def test_tunnel_script_shape():
 
 
 class RunStub:
-    def __init__(self, fail=None, missing_iface=None, unit_active=False):
+    def __init__(self, fail=None, missing_iface=None, unit_active=False, macs=None):
         self.calls, self.fail, self.missing = [], fail or set(), set(missing_iface or [])
         self.unit_active = unit_active  # True=模拟单元已在跑（幂等重建场景）
+        self.macs = dict(
+            macs or {}
+        )  # 设备名→MAC：命中 `ip -o link show dev <设备>` 时回一行真实形态的输出
 
     def __call__(self, cmd, timeout=rh.RUN_TIMEOUT):
         self.calls.append(cmd)
         if cmd[:2] == ['systemctl', 'is-active']:
             # 默认非 0 = 单元不存在（首次部署的真实语义）；unit_active=True 模拟幂等重建
             return (0, 'active') if self.unit_active else (3, 'inactive')
+        if cmd[:4] == ['ip', '-o', 'link', 'show'] and cmd[5] in self.macs:
+            return (
+                0,
+                f'1717: {cmd[5]}@peer: <UP,LOWER_UP> mtu 1500 \\    link/ether {self.macs[cmd[5]]} brd ff:ff:ff:ff:ff:ff',
+            )
         if cmd[:2] == ['sh', '-c'] and any(f'ip link show {m} ' in cmd[2] for m in self.missing):
             return 1, ''
         for fragment in self.fail:  # 按命令前缀片段匹配（如 'ip addr replace'）
@@ -464,6 +472,24 @@ def test_teardown_ignores_missing_objects(monkeypatch):
     p = rh.plan(definition(), host(), 7, 0)
     out = rh.teardown([p.to_dict()], 7)
     assert out[0]['ok'] is True and stub.calls == rh.teardown_cmds(p)
+
+
+@pytest.fixture(autouse=True)
+def tunnel_scripts_in_tmp(tmp_path, monkeypatch):
+    """隧道脚本重定向到用例临时目录——takeover/restore 用例不再往宿主 /tmp 落 drill-rh-*.sh。
+
+    生产路径的脚本路径由 plan() 定在 /tmp（systemd 单元入口）；单测没有 teardown 兜底，
+    不重定向就会在 /tmp 留下残留文件（2026-12-11 实测发现）。
+    """
+    real_plan = rh.plan
+
+    def plan(*args, **kwargs):
+        p = real_plan(*args, **kwargs)
+        if p.script:
+            p.script = str(tmp_path / p.script.rsplit('/', 1)[-1])
+        return p
+
+    monkeypatch.setattr(rh, 'plan', plan)
 
 
 # ───────────── HTTP 端点 ─────────────
@@ -642,6 +668,364 @@ def test_takeover_without_channel_skips_routes():
         assert states[0]['ok'] is True and states[0]['return_routes'] == []
     finally:
         monkey.undo()
+
+
+# ───────────── 网关邻居项（2026-12-11 ARP 多应答实测踩坑补）─────────────
+
+GW_MAC = 'ea:aa:6c:84:fe:cc'
+NEIGHBOR = f'ip neigh replace 10.0.11.1 lladdr {GW_MAC} dev eth0 nud permanent'
+LINK_SHOW = (  # `ip -o link show dev <veth>` 的真实输出形态（截关键字段）
+    '1717: rh7-rh1h@rh7-rh1b: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP '
+    'group default qlen 1000\\    link/ether ea:aa:6c:84:fe:cc brd ff:ff:ff:ff:ff:ff promiscuity 0'
+)
+
+
+def test_node_iface_name_follows_core_rule():
+    """节点内接口名与 CORE adopt_iface 一致：显式起名用其名，否则 eth<接口id>（缺省 0）"""
+    assert rh.node_iface_name({'name': 'eth0'}) == 'eth0'
+    assert rh.node_iface_name({'id': 1}) == 'eth1'
+    assert rh.node_iface_name({}) == 'eth0'
+
+
+def test_node_iface_name_treats_core_temp_name_as_unnamed():
+    """启动前快照里的接口名是 CORE 自动起的临时名（veth<节点>.<接口>.<会话短号>）——按"没起名"处理。
+
+    2026-12-11 集成实测踩坑：首版直接用了快照里的名字，下发成 `dev veth2.0.1`，而节点里
+    根本没有这个设备（启动时已改名 eth0）——邻居项全部 rc=1，单测夹具的接口没名字所以没拦住。
+    """
+    assert rh.node_iface_name({'id': 0, 'name': 'veth2.0.1'}) == 'eth0'
+    assert rh.node_iface_name({'id': 3, 'name': 'veth12.3.88'}) == 'eth3'
+    assert rh.node_iface_name({'id': 0, 'name': 'lan0'}) == 'lan0', '用户显式起名不误伤'
+
+
+def test_live_links_reads_names_after_session_start(monkeypatch):
+    """live_links 回读启动后的链路（字典形态同想定 links）；回读失败返回 None，退回定义里的名字"""
+    from types import SimpleNamespace
+
+    import app
+
+    class FakeBridge:
+        def __init__(self, error=None):
+            self.error = error
+
+        def get_session(self, sid):
+            if self.error:
+                raise self.error
+            return SimpleNamespace(links=[SimpleNamespace(marker=sid)])
+
+    monkeypatch.setattr(app, 'bridge', FakeBridge())
+    monkeypatch.setattr(
+        app, '_link_to_dict', lambda link: {'node1_id': 1, 'node2_id': 2, 'marker': link.marker}
+    )
+    assert rh.live_links(7) == [{'node1_id': 1, 'node2_id': 2, 'marker': 7}]
+    monkeypatch.setattr(app, 'bridge', FakeBridge(error=RuntimeError('session not found')))
+    assert rh.live_links(7) is None, '回读失败不得向上抛（否则中断启动）'
+
+
+def test_takeover_locates_iface_by_live_links(monkeypatch):
+    """下发对象以启动后的实时链路为准：定义里只有临时名，实时链路里才是节点内的最终名"""
+    import os
+    from unittest.mock import MagicMock
+
+    monkeypatch.setattr(os.path, 'isfile', lambda p: True)
+    monkeypatch.setattr(rh, '_run', RunStub(macs={'rh7-rh1h': GW_MAC}))
+    temp = definition(
+        links=[
+            {
+                'node1_id': 1,
+                'node2_id': 2,
+                'iface1': {'name': 'veth1.0.7'},
+                'iface2': {'id': 0, 'name': 'veth2.0.7', 'ip4': '10.0.11.20', 'ip4_mask': 24},
+            }
+        ]
+    )
+    hosts = rh.validate_hosts(temp | {'real_hosts': [host()]})
+    channel = MagicMock(return_value=(0, ''))
+    rh.takeover(temp, hosts, 7, node_command=channel)
+    assert channel.call_args_list[0].args[1] == NEIGHBOR, (
+        '回读不到时按 eth<接口id> 兜底，不得用临时名'
+    )
+
+    live = [
+        {
+            'node1_id': 1,
+            'node2_id': 2,
+            'iface1': {'id': 0, 'name': ''},
+            'iface2': {'id': 0, 'name': 'lan0', 'ip4': '10.0.11.20', 'ip4_mask': 24},
+        }
+    ]
+    channel.reset_mock()
+    rh.takeover(temp, hosts, 7, node_command=channel, live=live)
+    assert channel.call_args_list[0].args[1] == NEIGHBOR.replace('dev eth0', 'dev lan0'), (
+        '实时链路里的最终名优先'
+    )
+
+
+def test_attach_peers_picks_far_end_iface():
+    """接入交换机各链路取"对端节点 + 对端接口"；链路的两个方向都要认，不接在该交换机的不取"""
+    assert rh._attach_peers(definition(), 1) == [(2, LINK['iface2'])]
+    reversed_link = definition(
+        links=[{'node1_id': 2, 'node2_id': 1, 'iface1': {'id': 3}, 'iface2': {}}]
+    )
+    assert rh._attach_peers(reversed_link, 1) == [(2, {'id': 3})]
+
+
+def test_gateway_neighbor_cmd_text():
+    """永久邻居项命令：网关地址去掩码、绑节点侧接口、nud permanent；MAC 未知不下发"""
+    p = rh.plan(definition(), host(), 7, 0)
+    p.forward_mac = GW_MAC
+    assert rh.gateway_neighbor_cmds(p, {'id': 0}) == [NEIGHBOR]
+    assert rh.gateway_neighbor_cmds(p, {'name': 'lan0'}) == [
+        f'ip neigh replace 10.0.11.1 lladdr {GW_MAC} dev lan0 nud permanent'
+    ]
+    p.forward_mac = None
+    assert rh.gateway_neighbor_cmds(p, {'id': 0}) == [], (
+        'MAC 未知不下发，不得生成缺 lladdr 的坏命令'
+    )
+    routed = rh.plan(definition(), host(mode='routed'), 7, 0)
+    routed.forward_mac = GW_MAC
+    assert rh.gateway_neighbor_cmds(routed, {'id': 0}) == [NEIGHBOR], (
+        'routed 模式的网关同样会被多应答'
+    )
+
+
+def test_iface_mac_parses_link_show(monkeypatch):
+    """MAC 读自 `ip -o link show dev <veth>`；设备不在/命令失败/命令异常一律返回 None，不向上抛"""
+    import re
+
+    assert (
+        re.search(r'link/ether\s+([0-9a-f]{2}(?::[0-9a-f]{2}){5})', LINK_SHOW).group(1) == GW_MAC
+    ), '桩输出形态须与真实命令一致'
+    monkeypatch.setattr(rh, '_run', lambda cmd, timeout=rh.RUN_TIMEOUT: (0, LINK_SHOW))
+    assert rh._iface_mac('rh7-rh1h') == GW_MAC
+    monkeypatch.setattr(
+        rh, '_run', lambda cmd, timeout=rh.RUN_TIMEOUT: (0, 'Device "x" does not exist')
+    )
+    assert rh._iface_mac('x') is None
+    monkeypatch.setattr(rh, '_run', lambda cmd, timeout=rh.RUN_TIMEOUT: (1, 'boom'))
+    assert rh._iface_mac('x') is None
+
+    def boom(cmd, timeout=rh.RUN_TIMEOUT):
+        raise rh.subprocess.TimeoutExpired(cmd, timeout)
+
+    monkeypatch.setattr(rh, '_run', boom)
+    assert rh._iface_mac('x') is None, '宿主命令异常不得冲掉整批接管状态'
+
+
+def test_takeover_pushes_gateway_neighbor_before_routes(monkeypatch):
+    """接管：读网关 veth 的 MAC → 先下永久邻居项、再下回程路由（2026-12-11 ARP 多应答踩坑补）"""
+    import os
+    from unittest.mock import MagicMock
+
+    monkeypatch.setattr(os.path, 'isfile', lambda p: True)
+    monkeypatch.setattr(rh, '_run', RunStub(macs={'rh7-rh1h': GW_MAC}))
+    channel = MagicMock(return_value=(0, ''))
+    states = rh.takeover(
+        definition(),
+        rh.validate_hosts(definition(real_hosts=[host()])),
+        7,
+        node_command=channel,
+    )
+    assert states[0]['ok'] is True and states[0]['forward_mac'] == GW_MAC
+    assert [(c.args[0], c.args[1]) for c in channel.call_args_list] == [
+        (2, NEIGHBOR),
+        (2, 'ip route replace 10.250.0.0/30 via 10.0.11.1'),
+        (2, 'ip route replace 106.14.183.121/32 via 10.0.11.1'),
+    ], '先邻居项后路由，全部发给接入网段的对端节点'
+    assert states[0]['node_neighbors'] == [
+        {'node_id': 2, 'command': NEIGHBOR, 'rc': 0, 'output': ''}
+    ]
+
+
+def test_takeover_without_mac_skips_neighbor(monkeypatch):
+    """读不到网关 MAC：不下发邻居项、不判接管失败，回程路由照下"""
+    import os
+    from unittest.mock import MagicMock
+
+    monkeypatch.setattr(os.path, 'isfile', lambda p: True)
+    monkeypatch.setattr(rh, '_run', RunStub())
+    channel = MagicMock(return_value=(0, ''))
+    states = rh.takeover(
+        definition(),
+        rh.validate_hosts(definition(real_hosts=[host()])),
+        7,
+        node_command=channel,
+    )
+    assert states[0]['ok'] is True and states[0]['forward_mac'] is None
+    assert states[0]['node_neighbors'] == [] and len(states[0]['return_routes']) == 2
+    assert channel.call_count == 2
+
+
+def test_takeover_records_node_push_failures_without_raising(monkeypatch):
+    """节点侧下发失败只记录、不判接管失败、不向上抛——一条异常不得把整批接管状态冲成单条 exception"""
+    import os
+    from unittest.mock import MagicMock
+
+    monkeypatch.setattr(os.path, 'isfile', lambda p: True)
+    monkeypatch.setattr(rh, '_run', RunStub(macs={'rh7-rh1h': GW_MAC}))
+    channel = MagicMock(side_effect=[RuntimeError('session not found'), (127, ''), (0, '')])
+    states = rh.takeover(
+        definition(),
+        rh.validate_hosts(definition(real_hosts=[host()])),
+        7,
+        node_command=channel,
+    )
+    assert states[0]['ok'] is True, '节点侧失败不是接管失败'
+    assert 'veth_host' in states[0], '宿主侧状态不得因节点侧异常丢失'
+    neighbors, routes = states[0]['node_neighbors'], states[0]['return_routes']
+    assert neighbors[0]['rc'] == -1 and 'session not found' in neighbors[0]['output']
+    assert [r['rc'] for r in routes] == [127, 0], '一条失败不影响后续命令继续下发'
+
+
+def test_takeover_neighbor_per_iface_on_multilink(monkeypatch):
+    """同一节点对交换机两条链路：每个节点侧接口各下一条邻居项（dev 不同）"""
+    import os
+    from unittest.mock import MagicMock
+
+    monkeypatch.setattr(os.path, 'isfile', lambda p: True)
+    monkeypatch.setattr(rh, '_run', RunStub(macs={'rh7-rh1h': GW_MAC}))
+    two = definition(
+        links=[
+            {
+                'node1_id': 1,
+                'node2_id': 2,
+                'iface1': {},
+                'iface2': {'id': 0, 'ip4': '10.0.11.20', 'ip4_mask': 24},
+            },
+            {
+                'node1_id': 2,
+                'node2_id': 1,
+                'iface1': {'id': 1, 'ip4': '10.0.11.21', 'ip4_mask': 24},
+                'iface2': {},
+            },
+        ]
+    )
+    channel = MagicMock(return_value=(0, ''))
+    states = rh.takeover(
+        two, rh.validate_hosts(two | {'real_hosts': [host()]}), 7, node_command=channel
+    )
+    assert [c.args[1] for c in channel.call_args_list if 'neigh' in c.args[1]] == [
+        NEIGHBOR,
+        f'ip neigh replace 10.0.11.1 lladdr {GW_MAC} dev eth1 nud permanent',
+    ]
+    assert len(states[0]['return_routes']) == 4, '回程路由同样逐链路下发'
+
+
+def _legacy_state():
+    """早于本修复的持久化状态：有计划与回程路由结果，没有 forward_mac / node_neighbors"""
+    state = rh.plan(definition(), host(), 7, 0).to_dict()
+    state.pop('forward_mac')
+    return state | {'ok': True, 'step': None, 'error': None, 'return_routes': []}
+
+
+def _deployment_record(deployment_id, status, state):
+    import repository as repo
+
+    record = {
+        'deployment_id': deployment_id,
+        'drill_id': 'd-' + deployment_id,
+        'core_sid': 7,
+        'status': status,
+        'realhost_state': [state],
+        'source': definition(real_hosts=[host()]),
+        'execution_definition': definition(real_hosts=[host()]),
+    }
+    repo.put('deployments', deployment_id, record)
+    return record
+
+
+def test_state_without_forward_mac_still_builds_plan():
+    """旧状态没有 forward_mac 键：重建计划取缺省 None，不生成坏命令"""
+    p = rh._state_to_plan(_legacy_state())
+    assert p.forward_mac is None and rh.gateway_neighbor_cmds(p, {'id': 0}) == []
+
+
+def test_restore_pushes_node_config_for_running_deployments(monkeypatch):
+    """bridge 重启补推：running 部署重放网关邻居项 + 回程路由并写回记录（旧部署重启即修复）；
+    stopped 的会话节点已销毁，只重建宿主侧"""
+    import os
+    from unittest.mock import MagicMock
+
+    import platform_db
+    import repository as repo
+
+    platform_db.init()
+    monkeypatch.setattr(os.path, 'isfile', lambda p: True)
+    monkeypatch.setattr(rh, '_run', RunStub(macs={'rh7-rh1h': GW_MAC}, unit_active=True))
+    _deployment_record('deploy-run', 'running', _legacy_state())
+    _deployment_record('deploy-stop', 'stopped', _legacy_state())
+    channel = MagicMock(return_value=(0, ''))
+    restored = rh.restore(channel_for=lambda sid: channel)
+
+    assert sorted((r['deployment_id'], r['ok']) for r in restored) == [
+        ('deploy-run', True),
+        ('deploy-stop', True),
+    ]
+    assert [c.args[0] for c in channel.call_args_list] == [2, 2, 2], (
+        '只有 running 的部署下发（节点 2 共 3 条）'
+    )
+    saved = repo.read('deployments', 'deploy-run')['realhost_state'][0]
+    assert saved['forward_mac'] == GW_MAC
+    assert [r['rc'] for r in saved['node_neighbors']] == [0] and len(saved['return_routes']) == 2
+    stopped = repo.read('deployments', 'deploy-stop')['realhost_state'][0]
+    assert 'forward_mac' not in stopped and 'node_neighbors' not in stopped
+
+
+def test_restore_without_channel_keeps_legacy_behavior(monkeypatch):
+    """不传通道：只重建宿主侧，不下发、不写回（与补推之前的行为一致）"""
+    import os
+
+    import platform_db
+    import repository as repo
+
+    platform_db.init()
+    monkeypatch.setattr(os.path, 'isfile', lambda p: True)
+    monkeypatch.setattr(rh, '_run', RunStub(unit_active=True))
+    _deployment_record('deploy-x', 'running', _legacy_state())
+    before = repo.read('deployments', 'deploy-x')
+    assert [r['ok'] for r in rh.restore()] == [True]
+    assert repo.read('deployments', 'deploy-x') == before, '未下发则部署记录逐字节不变'
+
+
+def test_restore_tolerates_missing_session(monkeypatch):
+    """记录是 running 但会话其实没了（daemon 也重启过）：通道抛异常不中断启动，如实记 rc=-1"""
+    import os
+    from unittest.mock import MagicMock
+
+    import platform_db
+    import repository as repo
+
+    platform_db.init()
+    monkeypatch.setattr(os.path, 'isfile', lambda p: True)
+    monkeypatch.setattr(rh, '_run', RunStub(macs={'rh7-rh1h': GW_MAC}, unit_active=True))
+    _deployment_record('deploy-x', 'running', _legacy_state())
+    channel = MagicMock(side_effect=RuntimeError('session not found'))
+    restored = rh.restore(channel_for=lambda sid: channel)
+    assert restored[0]['ok'] is True and restored[0]['node_config'] == {'total': 3, 'failed': 3}
+    saved = repo.read('deployments', 'deploy-x')['realhost_state'][0]
+    assert saved['forward_mac'] == GW_MAC
+    assert [r['rc'] for r in saved['node_neighbors']] == [-1]
+
+
+def test_restore_locates_iface_by_live_links(monkeypatch):
+    """重启补推同样以实时链路定位接口——部署记录的定义里留着临时名也不会下发错设备"""
+    import os
+    from unittest.mock import MagicMock
+
+    import platform_db
+    import repository as repo
+
+    platform_db.init()
+    monkeypatch.setattr(os.path, 'isfile', lambda p: True)
+    monkeypatch.setattr(rh, '_run', RunStub(macs={'rh7-rh1h': GW_MAC}, unit_active=True))
+    record = _deployment_record('deploy-x', 'running', _legacy_state())
+    record['execution_definition']['links'][0]['iface2']['name'] = 'veth2.0.7'
+    repo.put('deployments', 'deploy-x', record)
+    live = [{'node1_id': 1, 'node2_id': 2, 'iface1': {}, 'iface2': {'id': 0, 'name': 'lan0'}}]
+    monkeypatch.setattr(rh, 'live_links', lambda sid: live)
+    channel = MagicMock(return_value=(0, ''))
+    rh.restore(channel_for=lambda sid: channel)
+    assert channel.call_args_list[0].args[1] == NEIGHBOR.replace('dev eth0', 'dev lan0')
 
 
 # ───────────── 密码引导装公钥（2026-12-08，密码不落盘）─────────────

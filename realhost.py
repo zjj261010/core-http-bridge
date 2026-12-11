@@ -39,6 +39,9 @@ PING_COUNT, PING_WAIT = 2, 1  # 可达性探测参数
 # 需要是"可达地址"的字段：合法 IPv4/IPv6，禁止空白与 shell 元字符（命令行以列表传参，此处只做语义校验）
 _ADDRESS = re.compile(r'^[0-9A-Fa-f:.]{2,45}$')
 _ID = re.compile(r'^[A-Za-z0-9_.-]{1,64}$')
+_TEMP_IFACE = re.compile(
+    r'^veth\d+\.\d+\.\d+$'
+)  # CORE 自动起的接口临时名 veth<节点>.<接口>.<会话短号>
 
 
 class RealhostError(ValueError):
@@ -230,6 +233,7 @@ class Plan:
     veth_bridge: str  # 挂进网桥的 veth
     forward_subnet: str | None = None  # 转发网段 CIDR
     forward_ip: str | None = None  # 宿主在转发网段的地址（带掩码）
+    forward_mac: str | None = None  # 宿主网关 veth 的 MAC：节点侧固定网关邻居项用（ARP 多应答防治）
     tun: str | None = None  # tunnel：本端 tun 名
     tunnel_net: str | None = None  # tunnel：/30 CIDR
     tunnel_local: str | None = None  # tunnel：宿主端地址/30
@@ -550,11 +554,113 @@ def return_route_cmds(p: Plan) -> list[str]:
     return [f'ip route replace {route} via {gateway}' for route in p.node_routes]
 
 
-def takeover(definition: dict, hosts: list[dict], core_sid: int, node_command=None) -> list[dict]:
+def node_iface_name(iface: dict) -> str:
+    """节点内的接口名，与 CORE adopt_iface 的规则一致：显式起名用其名，否则 eth<接口id>。
+
+    ⚠ 2026-12-11 集成实测踩坑：会话**启动前**的链路快照里，接口名一律是 CORE 自动起的临时名
+    （veth<节点>.<接口>.<会话短号>），看不出用户有没有显式起名；节点内的最终名要到启动、
+    adopt_iface 之后才定。所以下发对象要以启动后回读的链路为准（live_links），这里只作兜底：
+    临时名按"没起名"处理。
+    """
+    name = iface.get('name') or ''
+    if not name or _TEMP_IFACE.match(name):
+        return f'eth{iface.get("id", 0)}'
+    return name
+
+
+def live_links(core_sid: int) -> list | None:
+    """回读会话启动后的链路（字典形态同想定 links）——此时接口名已是节点内的最终名。
+
+    供接管与重启补推确定"往节点的哪个接口下发"；回读失败返回 None，调用方退回定义里的名字。
+    """
+    try:
+        import app
+
+        return [app._link_to_dict(link) for link in app.bridge.get_session(core_sid).links or []]
+    except Exception:
+        return None
+
+
+def _attach_peers(definition: dict, attach_node) -> list[tuple]:
+    """接入交换机各链路的对端 (node_id, 该节点侧接口)——网关邻居项与回程路由的下发对象。"""
+    peers = []
+    for link in definition.get('links') or []:
+        if attach_node not in (link.get('node1_id'), link.get('node2_id')):
+            continue
+        if link.get('node1_id') == attach_node:
+            peers.append((link.get('node2_id'), link.get('iface2') or {}))
+        else:
+            peers.append((link.get('node1_id'), link.get('iface1') or {}))
+    return peers
+
+
+def gateway_neighbor_cmds(p: Plan, iface: dict) -> list[str]:
+    """节点内固定网关 MAC 的命令（永久邻居项，经节点命令通道下发）。
+
+    ⚠ 2026-12-11 集成实测踩坑：节点广播解析网关地址时宿主对 ARP **多应答**（arp_ignore=0，
+    每个设备都应答）——该节点链路上的网桥 p.<n>.<sid>、会话网桥、网关 veth 本尊各回一份，
+    先到的往往是那层网桥的 → 节点把发往网关的帧交给网桥设备 → 上送宿主进转发链 →
+    被转发默认策略静默丢弃。原生与 docker 节点都中招（对照实验 26 轮 25 轮记错）。
+    永久邻居项让节点不再解析；forward_mac 未知时不下发（按"无法固定"如实留空）。
+    """
+    if not p.forward_mac:
+        return []
+    gateway = p.forward_ip.split('/')[0]
+    return [
+        f'ip neigh replace {gateway} lladdr {p.forward_mac} '
+        f'dev {node_iface_name(iface)} nud permanent'
+    ]
+
+
+def _iface_mac(name: str) -> str | None:
+    """宿主接口的 MAC（ip -o link show 解析）；读不到或命令异常返回 None，调用方按"无法下发"处理。"""
+    try:
+        rc, out = _run(['ip', '-o', 'link', 'show', 'dev', name])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    found = (
+        re.search(r'link/ether\s+([0-9a-f]{2}(?::[0-9a-f]{2}){5})', out or '') if rc == 0 else None
+    )
+    return found.group(1) if found else None
+
+
+def _node_exec(node_command, node_id, command) -> tuple[int, str]:
+    """经节点命令通道下发一条命令：命令失败回非零码是常态；通道自身抛异常（会话/节点不存在）
+    也转成记录——一条异常不得把整批接管状态冲成单条 exception。"""
+    try:
+        return node_command(node_id, command)
+    except Exception as error:
+        return -1, f'{type(error).__name__}: {error}'[:200]
+
+
+def push_node_config(definition: dict, p: Plan, node_command, live: list | None = None) -> dict:
+    """向接入网段各节点下发节点侧配置：先网关邻居项、后回程路由（路由一生效，第一包就走对网关）。
+
+    live: 会话启动后回读的链路（live_links），有值时以它定位对端接口（名字最终）；否则用定义。
+    逐条如实记录 {node_id, command, rc, output}，不抛异常、不判接管失败——镜像没有 ip、
+    容器缺 CAP_NET_ADMIN 等按 rc 非零落在记录里，由前端面板提示。
+    """
+    neighbors, routes = [], []
+    source = {'links': live} if live else definition
+    for node_id, iface in _attach_peers(source, p.attach_node):
+        pending = [(neighbors, c) for c in gateway_neighbor_cmds(p, iface)]
+        pending += [(routes, c) for c in return_route_cmds(p)]
+        for sink, command in pending:
+            rc, out = _node_exec(node_command, node_id, command)
+            sink.append(
+                {'node_id': node_id, 'command': command, 'rc': rc, 'output': (out or '')[:200]}
+            )
+    return {'node_neighbors': neighbors, 'return_routes': routes}
+
+
+def takeover(
+    definition: dict, hosts: list[dict], core_sid: int, node_command=None, live: list | None = None
+) -> list[dict]:
     """部署钩子入口：对声明逐台接管。返回持久化用的状态列表（含计划，供重启重建与回收）。
 
     node_command: 可选的节点命令通道 (node_id, command) -> (rc, output)；提供时向 attach 网段内
-    各节点下发回程路由。未提供（如 bridge 重启的 restore 路径）则跳过——节点路由随会话存续。
+    各节点下发网关邻居项与回程路由（push_node_config）。未提供则跳过——节点侧配置随会话存续。
+    live: 会话启动后回读的链路（live_links）——节点内接口名以此为准，见 node_iface_name。
     """
     import platform_db
 
@@ -574,27 +680,12 @@ def takeover(definition: dict, hosts: list[dict], core_sid: int, node_command=No
             )
             continue
         result = ensure(p)
-        routes = []
+        pushed = {'node_neighbors': [], 'return_routes': []}
         if result['ok'] and node_command is not None:
-            for link in definition.get('links') or []:
-                if p.attach_node not in (link.get('node1_id'), link.get('node2_id')):
-                    continue
-                other = (
-                    link.get('node2_id')
-                    if link.get('node1_id') == p.attach_node
-                    else link.get('node1_id')
-                )
-                for command in return_route_cmds(p):
-                    rc, out = node_command(other, command)
-                    routes.append(
-                        {
-                            'node_id': other,
-                            'command': command,
-                            'rc': rc,
-                            'output': (out or '')[:200],
-                        }
-                    )
-        states.append({**p.to_dict(), **result, 'return_routes': routes})
+            # 网关 veth 刚由 ensure 建好：读它的 MAC，与回程路由一并下发到接入网段各节点
+            p.forward_mac = _iface_mac(p.veth_host)
+            pushed = push_node_config(definition, p, node_command, live)
+        states.append({**p.to_dict(), **result, **pushed})
         _audit('realhost.takeover', p, ok=result['ok'], step=result['step'], error=result['error'])
     if states:
         platform_db.write_audit(
@@ -645,8 +736,14 @@ def teardown(states: list[dict], core_sid: int | None = None) -> list[dict]:
     return results
 
 
-def restore() -> list[dict]:
-    """bridge 启动时对活跃部署幂等重建接管（命令可重入，重复执行无副作用）。"""
+def restore(channel_for=None) -> list[dict]:
+    """bridge 启动时对活跃部署幂等重建接管（命令可重入，重复执行无副作用）。
+
+    channel_for: 可选，(core_sid) -> 节点命令通道。提供时对 running 的部署把节点侧配置
+    （网关邻居项 + 回程路由）重放一遍并写回部署记录——早于修复的部署重启即被修复；网关 veth
+    若被重建换了 MAC，节点里的永久邻居项也随之更正。stopped 的会话节点已销毁，只重建宿主侧。
+    下发对象按启动后的实时链路定位（live_links），回读不到时退回部署记录里的定义。
+    """
     import platform_db
     import repository as repo
 
@@ -656,13 +753,33 @@ def restore() -> list[dict]:
             continue
         if platform_db.drill_status(record.get('drill_id')) not in (None, 'active'):
             continue
+        changed = False
         for state in record['realhost_state']:
             if 'veth_host' not in state:
                 continue
-            result = ensure(_state_to_plan(state))
-            restored.append(
-                {'deployment_id': record['deployment_id'], 'name': state.get('name'), **result}
-            )
+            p = _state_to_plan(state)
+            result = ensure(p)
+            entry = {'deployment_id': record['deployment_id'], 'name': state.get('name'), **result}
+            if result['ok'] and channel_for and record.get('status') == 'running':
+                p.forward_mac = _iface_mac(p.veth_host)
+                definition = record.get('execution_definition') or record.get('source') or {}
+                pushed = push_node_config(
+                    definition,
+                    p,
+                    channel_for(record.get('core_sid')),
+                    live_links(record.get('core_sid')),
+                )
+                state.update(forward_mac=p.forward_mac, **pushed)
+                entry['node_config'] = {
+                    'total': len(pushed['node_neighbors']) + len(pushed['return_routes']),
+                    'failed': sum(
+                        1 for r in pushed['node_neighbors'] + pushed['return_routes'] if r['rc']
+                    ),
+                }
+                changed = True
+            restored.append(entry)
+        if changed:
+            repo.put('deployments', record['deployment_id'], record)
     return restored
 
 

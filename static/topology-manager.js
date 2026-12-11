@@ -840,9 +840,20 @@
         api('/deployments/' + encodeURIComponent(context.deployment_id) + '/realhosts').then(result => {
           const item = (Array.isArray(result) ? result : result.data || []).find(entry => entry.name === source.name);
           if (!item || !live.isConnected) return;
-          live.textContent = item.reachable ? '已接管，真机可达（' + (item.tunnel_remote || item.address) + '）'
-                                            : '已接管，但当前不可达（隧道可能断线，会自动重连）';
-          live.className = item.reachable ? 'notice' : 'notice error';
+          // 节点侧配置（网关邻居项/回程路由）的下发结果只在状态端点里：失败要让人看见；早于修复的部署如实提示
+          const neighbors = item.node_neighbors || [];
+          const failures = neighbors.concat(item.return_routes || []).filter(entry => entry.rc !== 0).length;
+          let text = item.reachable ? '已接管，真机可达（' + (item.tunnel_remote || item.address) + '）'
+                                    : '已接管，但当前不可达（隧道可能断线，会自动重连）';
+          let error = !item.reachable;
+          if (item.reachable && failures) {
+            text += '；' + failures + ' 条节点侧配置（网关记录/回程路由）下发失败，节点经网关访问真机可能不通';
+            error = true;
+          } else if (item.reachable && (item.return_routes || []).length && !neighbors.length) {
+            text += '；网关记录未固定（该部署早于此修复，重新部署后生效）';
+          }
+          live.textContent = text;
+          live.className = error ? 'notice error' : 'notice';
         }).catch(() => {});
       }
     }

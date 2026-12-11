@@ -170,6 +170,46 @@ check('真机属性面板：表单字段齐全 + 接管状态', async () => {});
   passed++; console.log('✓ 真机属性面板：表单字段齐全 + 实时可达状态（状态端点）');
 }
 
+// ── ③b 节点侧配置（网关邻居项/回程路由）下发结果的面板提示（2026-12-11 ARP 多应答修复）──
+{
+  const STATUS = '/deployments/deploy-x/realhosts';
+  const liveStatus = () => findAll(document.getElementById('app'), node => node._attrs?.role === 'status')
+    .filter(node => /已接管/.test(node.textContent)).at(-1);
+  const renderRealHostPanel = async () => {
+    T.setDefinition(DEFINITION, null, 'live', {sid:3, identity:'id-3', deployment_id:'deploy-x', topology_id:null});
+    await settle();
+    const button = findAll(document.getElementById('app'), node => String(node.className).includes('real-host') && node.tag === 'button')[0];
+    button.dispatch('click');
+    await settle();
+  };
+  const base = {name:'真机-kali', ok:true, reachable:true, tunnel_remote:'10.250.0.2'};
+  const route = {node_id:2, rc:0, command:'ip route replace 10.250.0.0/30 via 10.0.11.1', output:''};
+  const neighbor = {node_id:2, rc:0, command:'ip neigh replace 10.0.11.1 lladdr aa:bb:cc:dd:ee:ff dev eth0 nud permanent', output:''};
+
+  ROUTES[STATUS] = [{...base, node_neighbors:[{...neighbor, rc:127, output:'ip: command not found'}], return_routes:[route]}];
+  await renderRealHostPanel();
+  let live = liveStatus();
+  assert(live.textContent.includes('1 条节点侧配置（网关记录/回程路由）下发失败'), '下发失败未提示：' + live.textContent);
+  assert(live.className === 'notice error', '下发失败应为红色提示');
+
+  ROUTES[STATUS] = [{...base, reachable:false, node_neighbors:[{...neighbor, rc:127}], return_routes:[route]}];
+  await renderRealHostPanel();
+  live = liveStatus();
+  assert(live.textContent === '已接管，但当前不可达（隧道可能断线，会自动重连）', '不可达应优先于下发失败：' + live.textContent);
+
+  ROUTES[STATUS] = [{...base, return_routes:[route]}];   // 早于修复的部署：下发了回程路由、没有邻居项记录
+  await renderRealHostPanel();
+  live = liveStatus();
+  assert(live.textContent === '已接管，真机可达（10.250.0.2）；网关记录未固定（该部署早于此修复，重新部署后生效）', '旧部署提示不对：' + live.textContent);
+  assert(live.className === 'notice', '旧部署提示不是错误态');
+
+  ROUTES[STATUS] = [{...base, node_neighbors:[neighbor], return_routes:[route]}];
+  await renderRealHostPanel();
+  live = liveStatus();
+  assert(live.textContent === '已接管，真机可达（10.250.0.2）' && live.className === 'notice', '全部成功时文案应逐字不变：' + live.textContent);
+  passed++; console.log('✓ 真机属性面板：节点侧配置下发结果提示（失败 / 不可达优先 / 旧部署 / 正常）');
+}
+
 // ── ④ 添加真机 ──
 check('添加真机：real_hosts 追加 + 可渲染', () => {
   T.setDefinition(DEFINITION, null, 'edit');   // addRealHost 仅可编辑视图生效（live 下按钮也不出现）
