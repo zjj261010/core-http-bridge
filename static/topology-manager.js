@@ -806,7 +806,7 @@
 
     // ── 模式相关区：说明文字 + 凭据行。切换模式只更新这一块，不整页 render（避免面板重建/滚动跳顶/焦点丢失）──
     const MODE_HELP = {
-      tunnel: '隧道模式：经 SSH 隧道接入（走 22 端口，跨公网可用）。需先生成密钥凭据（本面板下方「管理真机凭据」），并把公钥装到真机的 root ~/.ssh/authorized_keys。部署时平台自动起隧道并配好真机侧路由。仿真节点访问真机：地址在真机网卡上时用真实地址直达；云主机 EIP 型公网地址不在网卡上，节点侧走隧道对端地址（见接管状态 tunnel_remote）。',
+      tunnel: '隧道模式：经 SSH 隧道接入（走 22 端口，跨公网可用）。需先生成密钥凭据（本面板下方「真机接入设置」），并把公钥装到真机的 root ~/.ssh/authorized_keys。部署时平台自动起隧道并配好真机侧路由。仿真节点访问真机：地址在真机网卡上时用真实地址直达；云主机 EIP 型公网地址不在网卡上，节点侧走隧道对端地址（见接管状态 tunnel_remote）。',
       routed: '路由模式：内网直连转发，不建隧道（须真机与平台宿主 IP 互通）。无需凭据，但要在真机上加一条回程路由：ip route add <转发网段> via <平台宿主IP>。',
     };
     const modeHelp = el('p', {class:'muted real-host-mode-help'}, MODE_HELP[source.mode || 'tunnel']);
@@ -829,7 +829,7 @@
     area.append(el('fieldset', {class:'topology-properties', disabled:!editable()},
       propertyGroup('基本信息', name, address, attach, subnet),
       propertyGroup('接入方式', mode, modeHelp, credentialRow)),
-      editable() ? el('div', {class:'actions'}, remove, button('管理真机凭据', showCredentials)) : null, feedback);
+      editable() ? el('div', {class:'actions'}, remove, button('真机接入设置', showCredentials)) : null, feedback);
     if (node.takeover && Object.keys(node.takeover).length) {
       const state = node.takeover;
       const live = el('p', {class: state.ok ? 'notice' : 'notice error', role:'status'},
@@ -852,6 +852,8 @@
           } else if (item.reachable && (item.return_routes || []).length && !neighbors.length) {
             text += '；网关记录未固定（该部署早于此修复，重新部署后生效）';
           }
+          // 接管前预检的提醒（如隧道对端地址落在宿主直连网段内）：不拦，但要让人看见
+          if ((item.warnings || []).length) text += '；提醒：' + item.warnings.join('；');
           live.textContent = text;
           live.className = error ? 'notice error' : 'notice';
         }).catch(() => {});
@@ -868,6 +870,30 @@
   }
   async function showCredentials() {
     const body = el('div'), list = el('div'), feedback = el('div', {role:'status'});
+    // 段零：隧道地址池（2026-12-11）——当前值、在用部署、重叠报告；有隧道部署在运行时后端拒绝修改
+    const poolView = el('div'), poolEdit = el('div', {class:'form-grid'}), poolBar = el('div', {class:'actions'});
+    const poolInput = input('', () => {});
+    poolInput.placeholder = '如 10.251.0.0/16';
+    poolEdit.append(field('新的隧道地址池', poolInput), button('保存地址池', async () => {
+      try {
+        const data = await api('/realhosts/settings', 'PUT', {tunnel_pool: poolInput.value.trim()});
+        P.notice('隧道地址池已改为 ' + data.tunnel_pool);
+        poolEdit.hidden = true; poolBar.hidden = false; renderPool(data);
+      } catch (error) {P.localMessage(feedback, error.message, true);}
+    }, true));
+    poolEdit.hidden = true;
+    function renderPool(data) {
+      const findings = data.findings || [], inUse = data.in_use || [];
+      P.replace(poolView,
+        el('p', {class:'muted'}, '隧道模式的点对点地址从这个池里按 /30 分配，每台真机一个；缺省 ' + data.default + '。宿主与真机所在网络不要与它重叠。'),
+        el('p', {}, '当前地址池：', el('b', {}, data.tunnel_pool), data.tunnel_pool === data.default ? el('span', {class:'muted'}, '（缺省值）') : null),
+        inUse.length ? el('p', {class:'notice'}, '正在使用（' + inUse.length + ' 个隧道部署）：' + inUse.map(item => '会话 ' + item.core_sid + '（' + item.name + '，' + item.tunnel_net + '）').join('、') + '。停止这些部署后才能修改。') : null,
+        el('div', {role:'status'}, findings.length ? findings.map(finding => el('p', {class: finding.level === 'error' ? 'notice error' : 'notice'}, (finding.level === 'error' ? '需处理：' : '提醒：') + finding.message)) : el('p', {class:'muted'}, '重叠检查：未发现问题。')));
+    }
+    P.replace(poolBar, button('修改地址池', () => {
+      poolEdit.hidden = false; poolBar.hidden = true; poolInput.value = ''; poolInput.focus();
+    }));
+    api('/realhosts/settings').then(renderPool).catch(error => P.localMessage(feedback, '地址池信息加载失败：' + error.message, true));
     // 段一：只生成密钥对（公钥自己装）
     const name = input('', () => {});
     const address = input('', () => {});
@@ -877,7 +903,8 @@
     const bPassword = input('', () => {}, 'password');   // 构造即 password 类型，不让明文有渲染窗口
     bPassword.autocomplete = 'new-password';
     bName.placeholder = '如 rh-kali-01'; bAddress.placeholder = '真机 IP 或域名';
-    const popup = P.modal('真机接入凭据', el('div', {},
+    const popup = P.modal('真机接入设置', el('div', {},
+      propertyGroup('隧道地址池', poolView, poolBar, poolEdit),
       el('p', {class:'muted'}, '真机走 SSH 密钥接入（隧道无人值守，不能用密码常驻）。两种方式二选一：'),
       propertyGroup('方式 A · 有 root 密码，一键装公钥（推荐）',
         el('p', {class:'muted'}, '填真机地址与 SSH 密码，平台登录一次把公钥装进 authorized_keys。密码只在本次请求内使用，不保存、不进日志。'),

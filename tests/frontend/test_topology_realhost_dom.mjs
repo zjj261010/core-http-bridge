@@ -1,6 +1,7 @@
 /* mock-DOM 整页测试：topology-manager.js 真源码在 mock 环境执行——真机接入（real_hosts）渲染回归
    覆盖：① 整页首屏渲染无运行时错 ② 含 real_hosts 的想定渲染（外部节点/接管示意/角标）
         ③ 真机属性面板组装 ④ 添加真机 ⑤ allNodes() 不被真机污染（ID 分配/连线校验安全）
+        ⑥ 无真机的想定不受影响 ⑦ 凭据面板 ⑧ 真机接入设置弹窗（隧道地址池）
    抓的是 new Function 查不出的运行时错（整页重写后的页面必须过本测试再交付） */
 import {readFileSync} from 'fs';
 import assert from 'assert';
@@ -74,12 +75,18 @@ const ROUTES = {
   '/instances/available-services': [], '/validation/action-mappings': {items:[]},
   '/instances': [], '/image-services': {services:[]}, '/native-services': {},
   '/realhosts/credentials': CREDENTIALS,
+  '/realhosts/settings': {tunnel_pool:'10.250.0.0/16', default:'10.250.0.0/16', in_use:[], findings:[]},
   '/deployments/deploy-x/realhosts': [{name:'真机-kali', ok:true, reachable:true, tunnel_remote:'10.250.0.2'}],
 };
-const CALLS = [], POSTS = [];
+const CALLS = [], POSTS = [], PUTS = [];
+let FAIL_PUT = '';   // 置为错误文案时，下一个 PUT 按失败响应回（模拟后端 409 拒绝）
 globalThis.fetch = async (url, init={}) => {
   CALLS.push(url);
   if (init.method === 'POST') POSTS.push({url, body: init.body});
+  if (init.method === 'PUT') {
+    PUTS.push({url, body: init.body});
+    if (FAIL_PUT) {const message = FAIL_PUT; FAIL_PUT = ''; return {ok:false, json: async () => ({detail:message})};}
+  }
   const key = Object.keys(ROUTES).find(route => url.startsWith(route));
   return {ok:true, json: async () => (key ? {ok:true, data:ROUTES[key]} : {ok:true, data:{}})};
 };
@@ -203,11 +210,18 @@ check('真机属性面板：表单字段齐全 + 接管状态', async () => {});
   assert(live.textContent === '已接管，真机可达（10.250.0.2）；网关记录未固定（该部署早于此修复，重新部署后生效）', '旧部署提示不对：' + live.textContent);
   assert(live.className === 'notice', '旧部署提示不是错误态');
 
+  // 接管前预检的提醒（2026-12-11 第四轮）：可达就照常显示，提醒追加在后、不是错误态
+  const WARNING = '隧道对端地址 10.250.0.2 落在宿主直连网络 rhmx-host 内——隧道存活期间，宿主访问不到该网段里占用隧道地址的其它机器';
+  ROUTES[STATUS] = [{...base, node_neighbors:[neighbor], return_routes:[route], warnings:[WARNING]}];
+  await renderRealHostPanel();
+  live = liveStatus();
+  assert(live.textContent === '已接管，真机可达（10.250.0.2）；提醒：' + WARNING && live.className === 'notice', '预检提醒未追加：' + live.textContent);
+
   ROUTES[STATUS] = [{...base, node_neighbors:[neighbor], return_routes:[route]}];
   await renderRealHostPanel();
   live = liveStatus();
   assert(live.textContent === '已接管，真机可达（10.250.0.2）' && live.className === 'notice', '全部成功时文案应逐字不变：' + live.textContent);
-  passed++; console.log('✓ 真机属性面板：节点侧配置下发结果提示（失败 / 不可达优先 / 旧部署 / 正常）');
+  passed++; console.log('✓ 真机属性面板：节点侧配置下发结果提示（失败 / 不可达优先 / 旧部署 / 预检提醒 / 正常）');
 }
 
 // ── ④ 添加真机 ──
@@ -273,6 +287,54 @@ check('无真机的想定：零真机渲染、无接管示意', () => {
   assert(pwd._attrs.type === 'password', '密码框须构造即 password 类型（明文不得有渲染窗口）');
   assert(pwd.autocomplete === 'new-password', '密码框须关闭自动补全');
   passed++; console.log('✓ 凭据面板：两段式表单渲染齐全');
+}
+
+// ── ⑧ 真机接入设置弹窗：隧道地址池（当前值 / 在用部署 / 重叠报告 / 修改提交 / 后端拒绝）──
+{
+  ROUTES['/realhosts/settings'] = {tunnel_pool:'10.250.0.0/16', default:'10.250.0.0/16',
+    in_use:[{core_sid:3, name:'真机-kali', tunnel_net:'10.250.0.0/30'}],
+    findings:[{level:'warning', message:'地址池 10.250.0.0/16 与宿主的 eth1（10.250.3.1/24）重叠'},
+              {level:'error', message:'想定「撞池想定」在该地址池下无法部署：与隧道地址池重叠'}]};
+  const before = findAll(document.body, node => node.tag === 'dialog').length;
+  await T.showCredentials();
+  await settle();
+  const dialog = findAll(document.body, node => node.tag === 'dialog').at(-1);
+  assert(findAll(document.body, node => node.tag === 'dialog').length === before + 1, '设置弹窗未打开');
+  assert(dialog._attrs['aria-label'] === '真机接入设置', '弹窗标题应为「真机接入设置」：' + dialog._attrs['aria-label']);
+  const IN_USE = '正在使用（1 个隧道部署）：会话 3（真机-kali，10.250.0.0/30）。停止这些部署后才能修改。';
+  for (const text of ['当前地址池：', '10.250.0.0/16', '（缺省值）', IN_USE,
+                      '提醒：地址池 10.250.0.0/16 与宿主的 eth1（10.250.3.1/24）重叠',
+                      '需处理：想定「撞池想定」在该地址池下无法部署：与隧道地址池重叠'])
+    assert(POOL.includes(text), '地址池区缺文案：' + text + '；POOL 片段：' + JSON.stringify(POOL.filter(t => /地址池|正在使用|想定/.test(t))));
+  const byText = (root, text) => findAll(root, node => node.tag === 'button' && (node.children || []).some(child => child.textContent === text))[0];
+  const poolInput = () => findAll(dialog, node => node._attrs?.['aria-label'] === '新的隧道地址池')[0];
+  // 输入框被 field() 包在 <label> 里，不是 form-grid 的直接子节点——按子树包含找
+  const editBox = () => findAll(dialog, node => String(node.className).includes('form-grid') && findAll(node, inner => inner === poolInput()).length)[0];
+  assert(poolInput() && editBox()?.hidden === true, '修改行初始应隐藏');
+  byText(dialog, '修改地址池').click();
+  await settle();
+  assert(editBox().hidden === false, '点「修改地址池」后应露出输入行');
+
+  poolInput().value = '10.251.0.0/16';
+  ROUTES['/realhosts/settings'] = {tunnel_pool:'10.251.0.0/16', default:'10.250.0.0/16', in_use:[], findings:[]};
+  byText(dialog, '保存地址池').click();
+  await settle();
+  const put = PUTS.filter(call => call.url === '/realhosts/settings').at(-1);
+  assert(put && JSON.parse(put.body).tunnel_pool === '10.251.0.0/16', '未按新地址池提交修改');
+  assert(POOL.includes('隧道地址池已改为 10.251.0.0/16'), '保存成功提示缺失');
+  assert(findAll(dialog, node => String(node.textContent).startsWith('正在使用（')).length === 0, '保存后在用列表未按新数据刷新');
+  assert(POOL.includes('重叠检查：未发现问题。') && editBox().hidden === true, '保存后报告未刷新 / 修改行未收起');
+
+  // 后端拒绝（有隧道部署在运行）：原样提示，当前显示不丢
+  FAIL_PUT = '有隧道部署正在使用当前地址池，请先停止：会话 3（真机-kali）';
+  byText(dialog, '修改地址池').click();
+  await settle();
+  poolInput().value = '10.252.0.0/16';
+  byText(dialog, '保存地址池').click();
+  await settle();
+  const refused = findAll(dialog, node => node._attrs?.role === 'status' && String(node.textContent).includes('正在使用当前地址池'))[0];
+  assert(refused && refused.className === 'notice error', '后端拒绝未原样提示：' + (refused?.textContent || '无'));
+  passed++; console.log('✓ 真机接入设置弹窗：地址池区渲染 / 重叠报告 / 修改提交 / 后端拒绝提示');
 }
 
 console.log('\n全部通过（' + passed + ' 项）');

@@ -28,12 +28,15 @@ from fastapi import APIRouter, HTTPException
 
 MODES = ('tunnel', 'routed')
 CHAIN = 'DRILL_REALHOST'  # iptables 自定义链（与 Docker 规则区隔离）
-TUNNEL_BASE = '10.250.0.0/16'  # 隧道点对点网段池，每台真机一个 /30
+DEFAULT_TUNNEL_BASE = (
+    '10.250.0.0/16'  # 隧道点对点网段池的内置缺省（可在真机接入设置里改），每台真机一个 /30
+)
 TUN_NUMBER_OFFSET = 1  # tun 编号偏移：序号 0 → tun1（tun0 留给人工排障，勿占）
 FORWARD_HOST_SUFFIX = 1  # 宿主网关在转发网段内的起始偏移（.1 起，被占则顺延避让）
 ROUTE_TABLE_BASE = 10001  # 隧道策略路由表基号（按真机序号 +index；避开 local/main/default）
 RULE_PRIORITY = 20000  # ip rule 优先级：先于 main(32766)，晚于 local(0)
 RUN_TIMEOUT = 25  # 单条宿主命令限时（秒）
+PROBE_TIMEOUT = 15  # 真机侧只读探测限时（秒，含 ssh 建连）
 PING_COUNT, PING_WAIT = 2, 1  # 可达性探测参数
 
 # 需要是"可达地址"的字段：合法 IPv4/IPv6，禁止空白与 shell 元字符（命令行以列表传参，此处只做语义校验）
@@ -51,13 +54,16 @@ class RealhostError(ValueError):
 # ───────────────────────────── 纯函数层 ─────────────────────────────
 
 
-def validate_hosts(definition: dict) -> list[dict]:
-    """校验并归一化 real_hosts 段（想定保存时调用，不合法即抛 RealhostError）。
+def validate_hosts(definition: dict, pool: str | None = None) -> list[dict]:
+    """校验并归一化 real_hosts 段（想定保存与部署时调用，不合法即抛 RealhostError）。
 
     definition 需已含归一化节点（app.TopologyInput.model_dump 形态）；返回深拷贝后的声明列表。
+    pool：当前隧道地址池（CIDR）；不传按内置缺省——纯函数不读仓库，由调用方传 current_pool()。
     """
     import copy
 
+    pool_text = pool or DEFAULT_TUNNEL_BASE
+    pool_net = ipaddress.ip_network(pool_text)
     hosts = definition.get('real_hosts') or []
     if not isinstance(hosts, list):
         raise RealhostError('real_hosts 须为数组')
@@ -84,9 +90,28 @@ def validate_hosts(definition: dict) -> list[dict]:
         if not _ADDRESS.match(address):
             raise RealhostError(f'{name}：真机地址无效（{address!r}）')
         try:
-            ipaddress.ip_address(address)
+            addr = ipaddress.ip_address(address)
         except ValueError as exc:
             raise RealhostError(f'{name}：真机地址无效（{address!r}）') from exc
+        if addr.version != 4:
+            raise RealhostError(f'{name}：真机地址暂只支持 IPv4（{address}）')
+        if (
+            addr.is_loopback
+            or addr.is_unspecified
+            or addr.is_link_local
+            or addr.is_multicast
+            or addr.is_reserved
+        ):
+            raise RealhostError(
+                f'{name}：真机地址 {address} 不是可寻址的单播地址'
+                '（回环、全零、链路本地、组播、保留地址均不支持）'
+            )
+        if mode == 'tunnel' and addr in pool_net:
+            # R4：真机自身地址占了池内地址——真机上同一地址会同时出现在网卡与隧道两端
+            raise RealhostError(
+                f'{name}：真机地址 {address} 落在隧道地址池 {pool_text} 内——'
+                '隧道点对点地址从该池分配，请在真机接入设置里更换地址池，或更换真机地址'
+            )
         if attach not in nodes:
             raise RealhostError(f'{name}：attach_node 引用的节点不存在（{attach}）')
         node_type = str(nodes[attach].get('type', '')).lower()
@@ -128,12 +153,11 @@ def validate_hosts(definition: dict) -> list[dict]:
         except ValueError:
             continue
     if any(h['mode'] == 'tunnel' for h in out):
-        pool = ipaddress.ip_network(TUNNEL_BASE)
         for node_id, ip4, network in networks:  # R2：隧道池被仿真编址占用
-            if network.version == 4 and network.overlaps(pool):
+            if network.version == 4 and network.overlaps(pool_net):
                 raise RealhostError(
                     f'拓扑编址网段 {network}（节点 {name_of.get(str(node_id), node_id)}）'
-                    f'与隧道地址池 {TUNNEL_BASE} 重叠——隧道点对点地址从该池分配，请更换仿真编址'
+                    f'与隧道地址池 {pool_text} 重叠——隧道点对点地址从该池分配，请更换仿真编址'
                 )
     for h in out:
         addr = ipaddress.ip_address(h['address'])
@@ -161,13 +185,17 @@ def validate_hosts(definition: dict) -> list[dict]:
     return out
 
 
-def tunnel_address(index: int) -> tuple[str, str, str]:
-    """按序号切出隧道 /30 → (网段 CIDR, 宿主端地址, 真机端地址)。index 从 0 起（部署内真机序号）。"""
-    pool = ipaddress.ip_network(TUNNEL_BASE)
-    limit = pool.num_addresses // 4
+def tunnel_address(index: int, pool: str | None = None) -> tuple[str, str, str]:
+    """按序号切出隧道 /30 → (网段 CIDR, 宿主端地址, 真机端地址)。
+
+    index 从 0 起，是**全宿主范围**的隧道序号（见 used_indexes），不是部署内的下标；
+    pool 不传按内置缺省。
+    """
+    network = ipaddress.ip_network(pool or DEFAULT_TUNNEL_BASE)
+    limit = network.num_addresses // 4
     if not 0 <= index < limit:
         raise RealhostError(f'隧道序号越界: {index}（上限 {limit - 1}）')
-    base = int(pool.network_address) + index * 4  # 每 /30 占 4 个地址，按序号在 /16 池内步进
+    base = int(network.network_address) + index * 4  # 每 /30 占 4 个地址，按序号在池内步进
     host, remote = ipaddress.ip_address(base + 1), ipaddress.ip_address(base + 2)
     return f'{ipaddress.ip_address(base)}/30', f'{host}/30', f'{remote}'
 
@@ -198,14 +226,42 @@ def _link_ifaces(definition: dict) -> list[tuple]:
     return out
 
 
-def pick_forward_ip(network: ipaddress.IPv4Network, definition: dict, attach_node) -> str:
-    """宿主网关地址：从 FORWARD_HOST_SUFFIX 偏移起取网段内首个未被节点占用的地址。
+def validate_pool(value) -> str:
+    """校验隧道地址池：合法 IPv4 网段（须为网段地址）、前缀不大于 /30（每台真机占一个 /30）。返回规范化 CIDR。"""
+    text = str(value or '').strip()
+    if not text:
+        raise RealhostError('隧道地址池不能为空')
+    try:
+        network = ipaddress.ip_network(text, strict=True)
+    except ValueError as error:
+        raise RealhostError(
+            f'隧道地址池 {text!r} 不是合法的网段地址（形如 10.251.0.0/16，主机位须为 0）'
+        ) from error
+    if network.version != 4:
+        raise RealhostError('隧道地址池暂只支持 IPv4')
+    if network.prefixlen > 30:
+        raise RealhostError(f'隧道地址池 {network} 过小：每台真机要占一个 /30')
+    return str(network)
+
+
+def next_index(used) -> int:
+    """全宿主范围的最小未占用隧道序号。"""
+    index = 0
+    while index in used:
+        index += 1
+    return index
+
+
+def pick_forward_ip(network: ipaddress.IPv4Network, definition: dict, attach_node, taken=()) -> str:
+    """宿主网关地址：从 FORWARD_HOST_SUFFIX 偏移起取网段内首个未被占用的地址。
 
     ⚠ 不能固定取 .1——仿真编址习惯把网段 .1 给网关节点（fw=10.0.x.1），同一 L2 两个 .1
     会 ARP 抢答，把既有网关搞坏。自动避让后实际取值随计划落 status；回程路由经
     Plan.forward_ip 单一数据源自动跟随。网段编满（无空闲）报错。
+    taken：同一部署内别的真机已取走的网关地址——多台真机接同一台交换机时依次顺延
+    （2026-12-11 实测：两台都拿 .1，网关地址撞车）。
     """
-    used = set()
+    used = set(taken)
     for node_id, ip4, _mask in _link_ifaces(definition):
         try:
             used.add(ipaddress.ip_address(ip4))
@@ -251,8 +307,14 @@ class Plan:
         return {k: getattr(self, k) for k in self.__dataclass_fields__}
 
 
-def plan(definition: dict, host: dict, core_sid: int, index: int) -> Plan:
-    """由声明生成接管计划。index 为该部署内真机的序号（决定隧道 /30 与 tun 编号）。"""
+def plan(
+    definition: dict, host: dict, core_sid: int, index: int, pool: str | None = None, taken=()
+) -> Plan:
+    """由声明生成接管计划。
+
+    index：隧道序号（决定 /30、tun 编号与策略表号），全宿主范围内分配，见 used_indexes；
+    pool：当前隧道地址池，不传按内置缺省；taken：本部署内已被别的真机取走的网关地址。
+    """
     safe = re.sub(r'[^A-Za-z0-9]', '', host['id'])[:12] or 'rh'
     key = f'{core_sid}-{safe}'.lower()
     subnet = host.get('forward_subnet') or forward_subnet_for(definition, host['attach_node'])
@@ -266,7 +328,7 @@ def plan(definition: dict, host: dict, core_sid: int, index: int) -> Plan:
         raise RealhostError(f'{host["name"]}：转发网段暂只支持 IPv4')
     if network.num_addresses < 4:
         raise RealhostError(f'{host["name"]}：转发网段 {subnet} 过小')
-    forward_ip = pick_forward_ip(network, definition, host['attach_node'])
+    forward_ip = pick_forward_ip(network, definition, host['attach_node'], taken)
     p = Plan(
         key=key,
         name=host['name'],
@@ -281,7 +343,7 @@ def plan(definition: dict, host: dict, core_sid: int, index: int) -> Plan:
         forward_ip=forward_ip,
     )
     if host['mode'] == 'tunnel':
-        p.tunnel_net, p.tunnel_local, p.tunnel_remote = tunnel_address(index)
+        p.tunnel_net, p.tunnel_local, p.tunnel_remote = tunnel_address(index, pool)
         p.tun = f'tun{TUN_NUMBER_OFFSET + index}'
         p.credential, p.ssh_user = host['credential'], host.get('ssh_user', 'root')
         p.unit = f'drill-rh-{key}'
@@ -321,11 +383,20 @@ def _ensure_rule(chain: str, *rule: str, insert: int | None = None) -> list[str]
 
 
 def _rule_spec(p: Plan) -> str:
-    """策略路由规则参数：只吸"来自仿真网段"的包查独立表进隧道。
+    """策略路由规则参数：只吸"从本部署网关 veth 进来、源属仿真网段"的包查独立表进隧道。
 
     ⚠ 不能写主路由表（`ip route replace <真机地址> dev tun`）——那会把宿主自身的相关流量
     （包括建隧道用的 ssh，源=公网 IP）也吸进隧道，隧道断后 ssh 永远走不通，死循环。
+    iif 把规则钉在本部署的网关 veth 上（纵深防护）：只按源网段匹配时，接入网段相同的两个
+    部署会抢同一条规则；接入网段撞车另由 check_deploy_conflicts 在建会话前拒绝。
     """
+    return (
+        f'from {p.forward_subnet} iif {p.veth_host} table {p.route_table} priority {RULE_PRIORITY}'
+    )
+
+
+def _legacy_rule_spec(p: Plan) -> str:
+    """加 iif 之前的规则形态（2026-12-11 起）。回收与重放时一并删除，升级不留残留规则。"""
     return f'from {p.forward_subnet} table {p.route_table} priority {RULE_PRIORITY}'
 
 
@@ -356,8 +427,13 @@ def takeover_cmds(p: Plan) -> list[list[str]]:
             _ensure_rule(CHAIN, '-i', p.tun, '-o', p.veth_host, '-j', 'ACCEPT'),
             _ensure_rule(CHAIN, '-i', p.veth_host, '-o', p.tun, '-j', 'ACCEPT'),
             # 节点用真实地址访问真机（2026-12-08 实测缺口）：宿主主路由表会把该地址送公网口，
-            # 策略路由把来自仿真网段的包引进步路由表再进隧道；rule 先 del 再 add 保幂等
-            ['sh', '-c', f'ip rule del {_rule_spec(p)} 2>/dev/null; ip rule add {_rule_spec(p)}'],
+            # 策略路由把来自仿真网段的包引进策略表再进隧道；rule 先 del（含旧形态）再 add 保幂等
+            [
+                'sh',
+                '-c',
+                f'ip rule del {_legacy_rule_spec(p)} 2>/dev/null; ip rule del {_rule_spec(p)} '
+                f'2>/dev/null; ip rule add {_rule_spec(p)}',
+            ],
             [
                 'ip',
                 'route',
@@ -398,8 +474,9 @@ def teardown_cmds(p: Plan) -> list[list[str]]:
             [
                 'sh',
                 '-c',
-                f'ip rule del {_rule_spec(p)} 2>/dev/null; true',
-            ],  # 先停脚本再清，防其重建
+                f'ip rule del {_legacy_rule_spec(p)} 2>/dev/null; ip rule del {_rule_spec(p)} '
+                '2>/dev/null; true',
+            ],  # 先停脚本再清，防其重建；加 iif 之前的旧形态规则一并清掉
             ['ip', 'route', 'del', p.address, 'table', str(p.route_table)],
         ]  # 不存在则非零，容忍
     else:
@@ -409,10 +486,24 @@ def teardown_cmds(p: Plan) -> list[list[str]]:
         ]
     cmds += [
         ['ip', 'link', 'del', p.veth_host],  # veth 成对，删一端即两端消失
-        ['iptables', '-w', '-D', 'FORWARD', '-j', CHAIN],  # 链空则摘 jump；非空(另有真机在用)时保留
-        ['iptables', '-w', '-X', CHAIN],
+        _release_chain(),
     ]
     return cmds
+
+
+def _release_chain() -> list[str]:
+    """共用链的收尾：链空才摘 FORWARD 入口并删链；链内还有别的规则（另有真机在用）时原样保留。
+
+    ⚠ 2026-12-11 实测踩坑：此前无条件 `-D FORWARD -j CHAIN`——回收任一会话都会摘掉共用
+    入口，别的会话的规则还在链里却再也匹配不到，真机接入静默失效（状态仍显示可达）。
+    链不存在时 `-S` 无输出，照样走摘除分支（两条命令都容忍对象不存在）。
+    """
+    check = f'iptables -w -S {CHAIN} 2>/dev/null | grep -qv "^-N {CHAIN}" '
+    return [
+        'sh',
+        '-c',
+        f'{check}|| {{ iptables -w -D FORWARD -j {CHAIN}; iptables -w -X {CHAIN}; }}; true',
+    ]
 
 
 def tunnel_script(p: Plan, key_path: str) -> str:
@@ -424,7 +515,9 @@ def tunnel_script(p: Plan, key_path: str) -> str:
     heal = (
         f'ip addr replace {p.tunnel_local} dev {p.tun} 2>/dev/null; '
         f'ip link set {p.tun} up 2>/dev/null; '
-        f'ip route replace {p.address} via {p.tunnel_remote} dev {p.tun} table {p.route_table} 2>/dev/null'
+        f'ip route replace {p.address} via {p.tunnel_remote} dev {p.tun} table {p.route_table} 2>/dev/null; '
+        # 共用入口被摘时补回（升级前版本的回收会无条件摘），位置仍在 Docker 规则之前
+        f'iptables -w -C FORWARD -j {CHAIN} 2>/dev/null || iptables -w -I FORWARD 1 -j {CHAIN}'
     )
     remote = (
         f'ip link set {p.tun} up && ip addr replace {p.tunnel_remote}/30 peer {p.tunnel_local.split("/")[0]} '
@@ -432,6 +525,7 @@ def tunnel_script(p: Plan, key_path: str) -> str:
     )
     return f"""#!/bin/bash
 # 由 core-http-bridge 生成（真机 {p.name} / 部署 {p.key}）——请勿手改，接管回收时删除
+ip rule del {_legacy_rule_spec(p)} 2>/dev/null
 ip rule del {_rule_spec(p)} 2>/dev/null
 ip rule add {_rule_spec(p)}
 heal() {{ {heal}; }}
@@ -518,15 +612,31 @@ def _start_tunnel(p: Plan) -> dict | None:
     return None
 
 
+def tunnel_failure(p: Plan) -> dict:
+    """等隧道接口超时的失败——面板原样显示这段，要给得出结论的原因，不是裸 `exit 1`。
+
+    2026-12-11 实测：真机连不上、凭据不对、隧道编号被占，落到面板上全是「接管失败：exit 1」。
+    """
+    return {
+        'ok': False,
+        'step': 'tunnel',
+        'error': f'隧道未建立（等待 {p.tun} 超时）：真机 SSH 连不上、凭据不对，或隧道编号被占用。'
+        f'排查：journalctl -u {p.unit}',
+    }
+
+
 def ensure(p: Plan) -> dict:
     """幂等执行一次接管，返回 {ok, step, error}。不抛异常——失败如实回报。"""
     try:
+        wait = _wait_iface(p.tun) if p.mode == 'tunnel' else None
         if p.mode == 'tunnel':
             if failure := _start_tunnel(p):
                 return failure
         for cmd in takeover_cmds(p):
             rc, out = _run(cmd, timeout=RUN_TIMEOUT + 10 if cmd[0] == 'sh' else RUN_TIMEOUT)
             if rc and not takeover_optional(cmd):
+                if cmd == wait:
+                    return tunnel_failure(p)
                 return {'ok': False, 'step': ' '.join(cmd[:4]), 'error': out or f'exit {rc}'}
         return {'ok': True, 'step': None, 'error': None}
     except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -582,15 +692,23 @@ def live_links(core_sid: int) -> list | None:
 
 
 def _attach_peers(definition: dict, attach_node) -> list[tuple]:
-    """接入交换机各链路的对端 (node_id, 该节点侧接口)——网关邻居项与回程路由的下发对象。"""
+    """接入交换机各链路的对端 (node_id, 该节点侧接口)——网关邻居项与回程路由的下发对象。
+
+    对端是交换机/集线器（级联）时跳过：它们不是节点，没有可下发的协议栈（2026-12-11 实测：
+    级联时把那台交换机当成节点下发了一遍，无害但多余）。
+    """
+    kind_of = {n.get('id'): str(n.get('type', '')).lower() for n in definition.get('nodes') or []}
     peers = []
     for link in definition.get('links') or []:
         if attach_node not in (link.get('node1_id'), link.get('node2_id')):
             continue
         if link.get('node1_id') == attach_node:
-            peers.append((link.get('node2_id'), link.get('iface2') or {}))
+            node_id, iface = link.get('node2_id'), link.get('iface2') or {}
         else:
-            peers.append((link.get('node1_id'), link.get('iface1') or {}))
+            node_id, iface = link.get('node1_id'), link.get('iface1') or {}
+        if kind_of.get(node_id) in ('switch', 'hub', '4', '5'):
+            continue
+        peers.append((node_id, iface))
     return peers
 
 
@@ -637,11 +755,12 @@ def push_node_config(definition: dict, p: Plan, node_command, live: list | None 
     """向接入网段各节点下发节点侧配置：先网关邻居项、后回程路由（路由一生效，第一包就走对网关）。
 
     live: 会话启动后回读的链路（live_links），有值时以它定位对端接口（名字最终）；否则用定义。
+    节点类型两种情况都取定义里的 nodes——实时链路只有接口名，看不出对端是不是交换机。
     逐条如实记录 {node_id, command, rc, output}，不抛异常、不判接管失败——镜像没有 ip、
     容器缺 CAP_NET_ADMIN 等按 rc 非零落在记录里，由前端面板提示。
     """
     neighbors, routes = [], []
-    source = {'links': live} if live else definition
+    source = {'links': live, 'nodes': definition.get('nodes')} if live else definition
     for node_id, iface in _attach_peers(source, p.attach_node):
         pending = [(neighbors, c) for c in gateway_neighbor_cmds(p, iface)]
         pending += [(routes, c) for c in return_route_cmds(p)]
@@ -653,6 +772,276 @@ def push_node_config(definition: dict, p: Plan, node_command, live: list | None 
     return {'node_neighbors': neighbors, 'return_routes': routes}
 
 
+# ───────────────────────── 地址池设置与活跃部署 ─────────────────────────
+
+
+def current_pool() -> str:
+    """当前隧道地址池（CIDR）。没设置过就是内置缺省——老环境免迁移。"""
+    import repository as repo
+
+    saved = (repo.read('realhost_settings', 'tunnel') or {}).get('tunnel_pool')
+    return saved or DEFAULT_TUNNEL_BASE
+
+
+def active_deployments() -> list[dict]:
+    """仍占着宿主侧资源的真机部署：running，或 stopped 但还没回收（状态未标 released）。
+
+    已回收的不算——它们的 veth、隧道、规则都已清掉，不再占用接入网段与隧道序号。
+    """
+    import repository as repo
+
+    out = []
+    for record in repo.read('deployments').values():
+        if record.get('status') not in ('running', 'stopped'):
+            continue
+        states = [
+            s
+            for s in record.get('realhost_state') or []
+            if 'veth_host' in s and not s.get('released')
+        ]
+        if states:
+            out.append({**record, 'realhost_state': states})
+    return out
+
+
+def tunnel_users() -> list[dict]:
+    """正在用隧道地址池的部署（改池前要它们先停：在用的 /30 来自旧池）。"""
+    return [
+        {
+            'deployment_id': record.get('deployment_id'),
+            'core_sid': record.get('core_sid'),
+            'drill_id': record.get('drill_id'),
+            'name': state.get('name'),
+            'tun': state.get('tun'),
+            'tunnel_net': state.get('tunnel_net'),
+        }
+        for record in active_deployments()
+        for state in record['realhost_state']
+        if state.get('mode') == 'tunnel'
+    ]
+
+
+def used_indexes() -> set[int]:
+    """已占用的隧道序号 = 活跃部署里隧道状态带的 tun 编号 ∪ 宿主现有的 tunN 设备。
+
+    ⚠ 2026-12-11 实测踩坑：此前按"部署内下标"分配，任何两个会话同时带隧道真机都会在宿主上
+    抢同一个 tun1——第二个开不了隧道却报成功，还周期性清掉第一条的地址。
+    宿主侧实际存在的 tun 设备也计入：异常退出没回收的孤儿隧道、人工建的同样占着编号。
+    """
+    used = set()
+    for record in active_deployments():
+        for state in record['realhost_state']:
+            if state.get('mode') == 'tunnel' and state.get('tun'):
+                try:
+                    used.add(int(str(state['tun'])[3:]) - TUN_NUMBER_OFFSET)
+                except ValueError:
+                    continue
+    rc, out = _run(['ip', '-o', 'link', 'show'])
+    for number in re.findall(r'\btun(\d+):', out if rc == 0 and out else ''):
+        used.add(int(number) - TUN_NUMBER_OFFSET)
+    return used
+
+
+def subnet_holders(subnet: str, exclude_sid=None) -> list[str]:
+    """活跃真机部署里接入网段与 subnet 重叠的（exclude_sid 指定的会话不算）。
+
+    同一接入网段不能被两个部署同时用：宿主网关地址会在宿主上重复、宿主直连路由出现两条，
+    回包走错会话；策略路由规则也会互相抢。
+    """
+    network = ipaddress.ip_network(subnet)
+    holders = []
+    for record in active_deployments():
+        if exclude_sid is not None and record.get('core_sid') == exclude_sid:
+            continue
+        for state in record['realhost_state']:
+            other = state.get('forward_subnet')
+            try:
+                if other and ipaddress.ip_network(other).overlaps(network):
+                    holders.append(f'会话 {record.get("core_sid")}（{state.get("name")}，{other}）')
+            except ValueError:
+                continue
+    return holders
+
+
+def check_deploy_conflicts(definition: dict) -> None:
+    """建会话之前的检查：接入网段已被别的活跃真机部署占用即拒。没有 real_hosts 不查。"""
+    for host in definition.get('real_hosts') or []:
+        subnet = host.get('forward_subnet') or forward_subnet_for(
+            definition, host.get('attach_node')
+        )
+        if not subnet:
+            continue
+        if holders := subnet_holders(subnet):
+            raise RealhostError(
+                f'{host.get("name")}：接入网段 {subnet} 已被其它真机部署占用（{"、".join(holders)}）'
+                '——宿主网关地址在宿主上必须唯一，请更换接入网段，或先停止那些部署'
+            )
+
+
+_ADDR_LINE = re.compile(r'\binet (\d{1,3}(?:\.\d{1,3}){3}/\d+)')
+
+
+def _parse_addresses(text: str) -> list[tuple[str, str]]:
+    """`ip -o -4 addr show` 输出 → [(接口, CIDR)]；宿主与真机两侧同一格式。"""
+    out = []
+    for line in (text or '').splitlines():
+        found, device = _ADDR_LINE.search(line), re.match(r'\s*\d+:\s+(\S+)', line)
+        if found and device:
+            out.append((device.group(1), found.group(1)))
+    return out
+
+
+def pool_report(pool: str, baseline: str | None = None) -> list[dict]:
+    """地址池的重叠报告（设置面板随时可看；改池时按新池算）。
+
+    warning：与宿主的地址或直连网段重叠——接管前的预检会再按实际分配到的隧道地址判一次。
+    平台自己建的隧道接口（tunN）天然在池内，不算重叠（2026-12-11 运行态实测抓到的噪音）。
+    error：已存想定按该池校验不过，部署时会被拒。给了 baseline（改池前的池）时，只报因这次
+    改动才不过的想定，原本就不合规的不重复刷屏。
+    """
+    import repository as repo
+
+    network = ipaddress.ip_network(pool)
+    out = []
+    rc, text = _run(['ip', '-o', '-4', 'addr', 'show'])
+    for device, cidr in _parse_addresses(text if rc == 0 else ''):
+        if re.fullmatch(r'tun\d+', device):
+            continue
+        try:
+            if ipaddress.ip_network(cidr, strict=False).overlaps(network):
+                out.append(
+                    {
+                        'level': 'warning',
+                        'message': f'地址池 {pool} 与宿主的 {device}（{cidr}）重叠'
+                        '——隧道地址可能撞上宿主自己的地址或直连网络',
+                    }
+                )
+        except ValueError:
+            continue
+    for record in repo.read('topologies').values():
+        definition = record.get('definition')
+        if not isinstance(definition, dict) or not definition.get('real_hosts'):
+            continue
+        try:
+            validate_hosts(definition, pool)
+        except RealhostError as error:
+            if baseline and baseline != pool:
+                try:
+                    validate_hosts(definition, baseline)  # 改之前能过：才是这次改动引起的
+                except RealhostError:
+                    continue
+            out.append(
+                {
+                    'level': 'error',
+                    'message': f'想定「{record.get("name") or record.get("topology_id")}」'
+                    f'在该地址池下无法部署：{error}',
+                }
+            )
+    return out
+
+
+# ───────────────────────── 接管前预检 ─────────────────────────
+
+
+def host_route_conflict(target: str) -> dict:
+    """看宿主怎么选路到 target（接管前、隧道还没建时）→ {'level', 'detail'}。
+
+    error：解析成本机地址——宿主自己占着隧道对端地址，接管后节点连到的是宿主，真机双向不通
+    （2026-12-11 实测：状态全绿、ping 全通，22 端口横幅却是宿主的）。
+    warning：解析到直连网卡——target 落在宿主的直连网段里，隧道存活期间宿主访问不到该网段内
+    占用隧道地址的其它机器。经网关出去或不可达都算无冲突（level=None）。
+    """
+    rc, out = _run(['ip', 'route', 'get', target])
+    line = (out or '').splitlines()[0] if rc == 0 and out else ''
+    device = re.search(r'\bdev (\S+)', line or '')
+    if line.startswith('local '):
+        return {
+            'level': 'error',
+            'detail': f'宿主自身占用隧道对端地址 {target}（接口 {device.group(1) if device else "?"}）',
+        }
+    if device and ' via ' not in line:
+        return {
+            'level': 'warning',
+            'detail': f'隧道对端地址 {target} 落在宿主直连网络 {device.group(1)} 内'
+            '——隧道存活期间，宿主访问不到该网段里占用隧道地址的其它机器',
+        }
+    return {'level': None, 'detail': ''}
+
+
+def _ssh_probe(p: Plan) -> list[str]:
+    path = key_path(p.credential)
+    return [
+        'ssh',
+        '-i',
+        path,
+        '-o',
+        'BatchMode=yes',
+        '-o',
+        'StrictHostKeyChecking=no',
+        '-o',
+        'UserKnownHostsFile=/dev/null',
+        '-o',
+        'ConnectTimeout=10',
+        f'{p.ssh_user}@{p.address}',
+        'ip -o -4 addr show',
+    ]
+
+
+def probe_remote(p: Plan) -> str | None:
+    """起隧道前到真机上只读探测一次地址清单。探测不了返回 None——不据此判失败，交给后续隧道流程。"""
+    try:
+        rc, out = _run(_ssh_probe(p), timeout=PROBE_TIMEOUT)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return out if rc == 0 else None
+
+
+def remote_conflicts(addr_text: str, p: Plan) -> list[str]:
+    """真机地址清单里与隧道 /30 或接入网段重叠的「接口 网段」列表。
+
+    接管会在真机上执行 `ip route replace <接入网段> via 隧道本端`——真机自己的直连网段若与
+    接入网段重叠，会被这条路由顶掉；真机自身地址若与隧道 /30 重叠，同一地址出现在网卡与隧道两端。
+    """
+    guarded = [ipaddress.ip_network(cidr) for cidr in (p.tunnel_net, p.forward_subnet) if cidr]
+    return [
+        f'{device} {cidr}'
+        for device, cidr in _parse_addresses(addr_text)
+        if any(ipaddress.ip_network(cidr, strict=False).overlaps(net) for net in guarded)
+    ]
+
+
+def preflight(p: Plan, core_sid: int | None = None) -> tuple[str | None, list[str]]:
+    """接管前检查，只读探测、不改任何配置。返回 (失败原因 | None, 提醒列表)。
+
+    确定会坏的拒绝：宿主自己占用了隧道对端地址；真机自身网络与隧道地址或接入网段重叠；
+    接入网段已被别的活跃部署占用（stop→start 这条路不经过建会话前的检查，在这里兜住）。
+    可能影响别的机器的只提醒：隧道对端地址落在宿主直连网段内。
+    真机侧探测失败（连不上、没有 ip 命令）不判失败——那是后续隧道流程的事，那边有明确报错。
+    """
+    errors, warnings = [], []
+    if p.mode == 'tunnel':
+        conflict = host_route_conflict(p.tunnel_remote)
+        if conflict['level'] == 'error':
+            errors.append(
+                f'{conflict["detail"]}——接管后节点连到的是宿主而不是真机，'
+                '请在真机接入设置里修改隧道地址池'
+            )
+        elif conflict['level'] == 'warning':
+            warnings.append(conflict['detail'])
+        remote = probe_remote(p)
+        if remote is not None and (hits := remote_conflicts(remote, p)):
+            errors.append(
+                '真机自身的网络与隧道地址或接入网段重叠（' + '、'.join(hits) + '）'
+                '——接管会顶掉真机自己的直连路由，请更换接入网段或隧道地址池'
+            )
+    if p.forward_subnet and (holders := subnet_holders(p.forward_subnet, core_sid)):
+        errors.append(
+            f'接入网段 {p.forward_subnet} 已被其它真机部署占用（{"、".join(holders)}）'
+            '——宿主网关地址在宿主上必须唯一，请更换接入网段，或先停止那些部署'
+        )
+    return ('；'.join(errors) if errors else None), warnings
+
+
 def takeover(
     definition: dict, hosts: list[dict], core_sid: int, node_command=None, live: list | None = None
 ) -> list[dict]:
@@ -661,13 +1050,20 @@ def takeover(
     node_command: 可选的节点命令通道 (node_id, command) -> (rc, output)；提供时向 attach 网段内
     各节点下发网关邻居项与回程路由（push_node_config）。未提供则跳过——节点侧配置随会话存续。
     live: 会话启动后回读的链路（live_links）——节点内接口名以此为准，见 node_iface_name。
+
+    隧道序号在全宿主范围内分配（used_indexes）；每台真机动手前先做预检（preflight），预检不过
+    的只记失败、不碰宿主。地址池与已占序号用到时才读——声明阶段就不成立的真机不产生宿主命令。
     """
     import platform_db
 
+    pool, used, taken = current_pool(), None, set()
     states = []
-    for index, host in enumerate(hosts):
+    for host in hosts:
+        tunnel = host.get('mode') == 'tunnel'
         try:
-            p = plan(definition, host, core_sid, index)
+            # 先按序号 0 规划一遍：声明层面的问题（网段推不出、无空闲网关地址）在这里暴露，
+            # 不产生任何宿主命令。隧道序号要读宿主与活跃部署，放到声明成立之后再算
+            p = plan(definition, host, core_sid, 0, pool, taken)
         except RealhostError as error:
             states.append(
                 {
@@ -679,13 +1075,43 @@ def takeover(
                 }
             )
             continue
+        index = 0
+        if tunnel:
+            if used is None:
+                used = used_indexes()
+            index = next_index(used)
+            p = plan(definition, host, core_sid, index, pool, taken)
+        failed, warnings = preflight(p, core_sid)
+        if failed:
+            _audit('realhost.takeover', p, ok=False, step='preflight', error=failed)
+            # 不带 veth_host：回收与重启重建都以它为"动过宿主"的标志，预检没过的不得被重建
+            states.append(
+                {
+                    'id': host.get('id'),
+                    'name': host.get('name'),
+                    'mode': p.mode,
+                    'address': p.address,
+                    'forward_subnet': p.forward_subnet,
+                    'tun': p.tun,
+                    'tunnel_remote': p.tunnel_remote,
+                    'ok': False,
+                    'step': 'preflight',
+                    'error': failed,
+                }
+            )
+            continue
+        if tunnel:
+            used.add(index)
+        taken.add(ipaddress.ip_address(p.forward_ip.split('/')[0]))
         result = ensure(p)
         pushed = {'node_neighbors': [], 'return_routes': []}
         if result['ok'] and node_command is not None:
             # 网关 veth 刚由 ensure 建好：读它的 MAC，与回程路由一并下发到接入网段各节点
             p.forward_mac = _iface_mac(p.veth_host)
             pushed = push_node_config(definition, p, node_command, live)
-        states.append({**p.to_dict(), **result, **pushed})
+        states.append(
+            {**p.to_dict(), **result, **pushed, **({'warnings': warnings} if warnings else {})}
+        )
         _audit('realhost.takeover', p, ok=result['ok'], step=result['step'], error=result['error'])
     if states:
         platform_db.write_audit(
@@ -741,8 +1167,10 @@ def restore(channel_for=None) -> list[dict]:
 
     channel_for: 可选，(core_sid) -> 节点命令通道。提供时对 running 的部署把节点侧配置
     （网关邻居项 + 回程路由）重放一遍并写回部署记录——早于修复的部署重启即被修复；网关 veth
-    若被重建换了 MAC，节点里的永久邻居项也随之更正。stopped 的会话节点已销毁，只重建宿主侧。
+    若被重建换了 MAC，节点里的永久邻居项也随之更正。
     下发对象按启动后的实时链路定位（live_links），回读不到时退回部署记录里的定义。
+    已随会话回收的状态（released）一律跳过：宿主侧已清干净，重新 ensure 会把隧道单元拉起来、
+    留下悬空 veth，真机上还会重新出现指向已停会话网段的路由（2026-12-11 实测）。
     """
     import platform_db
     import repository as repo
@@ -755,7 +1183,7 @@ def restore(channel_for=None) -> list[dict]:
             continue
         changed = False
         for state in record['realhost_state']:
-            if 'veth_host' not in state:
+            if 'veth_host' not in state or state.get('released'):
                 continue
             p = _state_to_plan(state)
             result = ensure(p)
@@ -817,6 +1245,50 @@ def _load_registry() -> dict:
 
 def _public_key(name: str) -> str:
     return (key_dir() / f'{name}.pub').read_text(encoding='utf-8').strip()
+
+
+def _settings_view(pool: str, baseline: str | None = None) -> dict:
+    return {
+        'tunnel_pool': pool,
+        'default': DEFAULT_TUNNEL_BASE,
+        'in_use': tunnel_users(),
+        'findings': pool_report(pool, baseline),
+    }
+
+
+@router.get('/realhosts/settings')
+def get_settings():
+    """真机接入设置：隧道地址池 + 在用部署 + 重叠报告（面板随时可看）。"""
+    return {'ok': True, 'data': _settings_view(current_pool())}
+
+
+@router.put('/realhosts/settings')
+def put_settings(body: dict):
+    """修改隧道地址池 {"tunnel_pool": "10.251.0.0/16"}。
+
+    有隧道部署在运行时拒绝——在用的 /30 来自旧池，先停再改。已存想定按新池的冲突只报告不拦
+    （部署时会按新池重新校验并拒绝）。已存部署不受影响：隧道地址随部署记录落库。
+    """
+    import platform_db
+    import repository as repo
+
+    try:
+        pool = validate_pool((body or {}).get('tunnel_pool'))
+    except RealhostError as error:
+        raise HTTPException(400, str(error)) from error
+    old = current_pool()
+    if pool != old and (users := tunnel_users()):
+        raise HTTPException(
+            409,
+            '有隧道部署正在使用当前地址池，请先停止：'
+            + '、'.join(f'会话 {u["core_sid"]}（{u["name"]}）' for u in users),
+        )
+    if pool != old:
+        repo.put('realhost_settings', 'tunnel', {'tunnel_pool': pool, 'updated_at': repo.now()})
+        platform_db.write_audit(
+            'realhost.settings', name='tunnel_pool', detail={'old': old, 'new': pool}
+        )
+    return {'ok': True, 'data': {**_settings_view(pool, old), 'previous': old}}
 
 
 @router.get('/realhosts/credentials')

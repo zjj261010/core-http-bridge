@@ -7,6 +7,7 @@
 import sys
 
 sys.path.insert(0, '/opt/core-http-bridge')
+import ipaddress
 import json
 
 import pytest
@@ -245,11 +246,18 @@ def test_takeover_cmds_tunnel_is_self_contained_and_idempotent():
         for c in joined
         if c.startswith('iptables -w -C DRILL_REALHOST')
     )
-    # 策略路由：真机地址路由带 table 10001（进主路由表会吸走宿主自身 ssh 流量）；rule del;add 幂等
+    # 策略路由：真机地址路由带 table 10001（进主路由表会吸走宿主自身 ssh 流量）；rule del;add 幂等。
+    # 规则钉在本部署的网关 veth 上（iif）；加 iif 之前的旧形态先删，升级不留残留
     assert any(
         c == 'ip route replace 106.14.183.121 via 10.250.0.2 dev tun1 table 10001' for c in joined
     )
-    assert any('ip rule add from 10.0.11.0/24 table 10001 priority 20000' in c for c in joined)
+    rule = next(c for c in joined if 'ip rule add' in c)
+    assert rule.endswith('ip rule add from 10.0.11.0/24 iif rh7-rh1h table 10001 priority 20000')
+    assert (
+        rule.index('ip rule del from 10.0.11.0/24 table 10001')
+        < rule.index('ip rule del from 10.0.11.0/24 iif rh7-rh1h')
+        < rule.index('ip rule add')
+    )
     assert not any(c.startswith('ip route replace 106.') and 'table' not in c for c in joined), (
         '真机地址路由不得裸写主路由表'
     )
@@ -298,9 +306,16 @@ def test_teardown_cmds_tolerant_and_reverses_takeover():
     assert any(c.startswith('systemctl stop drill-rh-7-rh1') for c in joined)
     assert 'systemctl reset-failed drill-rh-7-rh1' in joined
     assert 'ip link del rh7-rh1h' in joined  # veth 成对，删一端即两端消失
-    assert 'iptables -w -D FORWARD -j DRILL_REALHOST' in joined
-    assert 'iptables -w -X DRILL_REALHOST' in joined
-    assert any('ip rule del from 10.0.11.0/24 table 10001' in c for c in joined)
+    release = joined[-1]  # 收尾：链空才摘入口并删链（判空分支见 test_release_chain_*）
+    assert release.endswith(
+        '|| { iptables -w -D FORWARD -j DRILL_REALHOST; iptables -w -X DRILL_REALHOST; }; true'
+    )
+    assert (
+        'iptables -w -S DRILL_REALHOST 2>/dev/null | grep -qv "^-N DRILL_REALHOST" ' in release
+    ), '不再无条件摘共用入口'
+    rule = next(c for c in joined if 'ip rule del' in c)
+    assert 'ip rule del from 10.0.11.0/24 table 10001' in rule, '旧形态规则（无 iif）一并清'
+    assert 'ip rule del from 10.0.11.0/24 iif rh7-rh1h table 10001' in rule
     assert 'ip route del 106.14.183.121 table 10001' in joined
     assert next(i for i, c in enumerate(joined) if 'ip rule del' in c) > next(
         i for i, c in enumerate(joined) if c == 'systemctl stop drill-rh-7-rh1'
@@ -322,7 +337,15 @@ def test_tunnel_script_shape():
     # 断线自愈含宿主本端：tun 重连后地址清零，heal 重放地址+表路由（table 10001 只吸仿真网段流量）
     assert 'heal() {' in s and 'ip addr replace 10.250.0.1/30 dev tun1' in s
     assert 'ip route replace 106.14.183.121 via 10.250.0.2 dev tun1 table 10001' in s
-    assert 'ip rule add from 10.0.11.0/24 table 10001 priority 20000' in s
+    assert (
+        'ip rule add from 10.0.11.0/24 iif rh7-rh1h table 10001 priority 20000' in s
+        and 'ip rule del from 10.0.11.0/24 table 10001 priority 20000 2>/dev/null' in s
+    ), '规则钉在网关 veth 上，加 iif 之前的旧形态先删'
+    # 共用入口被摘时 heal 补回（升级前版本的回收会无条件摘），位置仍在 Docker 规则之前
+    assert (
+        'iptables -w -C FORWARD -j DRILL_REALHOST 2>/dev/null '
+        '|| iptables -w -I FORWARD 1 -j DRILL_REALHOST' in s
+    )
     import re
 
     host_side = [m for m in re.findall(r'ip route replace 106\.14\.183\.121[^;\\\n]*', s)]
@@ -336,18 +359,41 @@ def test_tunnel_script_shape():
 
 
 class RunStub:
-    def __init__(self, fail=None, missing_iface=None, unit_active=False, macs=None):
+    def __init__(
+        self,
+        fail=None,
+        missing_iface=None,
+        unit_active=False,
+        macs=None,
+        links='',
+        addr4='',
+        route_get=None,
+        remote=None,
+    ):
         self.calls, self.fail, self.missing = [], fail or set(), set(missing_iface or [])
         self.unit_active = unit_active  # True=模拟单元已在跑（幂等重建场景）
         self.macs = dict(
             macs or {}
         )  # 设备名→MAC：命中 `ip -o link show dev <设备>` 时回一行真实形态的输出
+        self.links = links  # `ip -o link show` 的输出：宿主上已有的 tunN 设备
+        self.addr4 = addr4  # `ip -o -4 addr show` 的输出：宿主自身的地址
+        self.route_get = dict(route_get or {})  # 目标地址 → `ip route get` 首行；没给的按"不可达"回
+        self.remote = remote  # 真机侧探测（ssh）的输出；None 模拟探测失败
 
     def __call__(self, cmd, timeout=rh.RUN_TIMEOUT):
         self.calls.append(cmd)
         if cmd[:2] == ['systemctl', 'is-active']:
             # 默认非 0 = 单元不存在（首次部署的真实语义）；unit_active=True 模拟幂等重建
             return (0, 'active') if self.unit_active else (3, 'inactive')
+        if cmd == ['ip', '-o', 'link', 'show']:
+            return 0, self.links
+        if cmd == ['ip', '-o', '-4', 'addr', 'show']:
+            return 0, self.addr4
+        if cmd[:3] == ['ip', 'route', 'get']:
+            line = self.route_get.get(cmd[3], '')
+            return (0, line) if line else (2, 'RTNETLINK answers: Network is unreachable')
+        if cmd[0] == 'ssh':
+            return (0, self.remote) if self.remote is not None else (255, 'ssh: connect timed out')
         if cmd[:4] == ['ip', '-o', 'link', 'show'] and cmd[5] in self.macs:
             return (
                 0,
@@ -441,7 +487,9 @@ def test_ensure_tun_never_appears_is_failure(monkeypatch):
     stub = RunStub(missing_iface=['tun1'])
     monkeypatch.setattr(rh, '_run', stub)
     result = rh.ensure(rh.plan(definition(), host(), 7, 0))
-    assert result['ok'] is False and 'ip link show tun1' in result['step'] + result['error']
+    # 面板原样显示这段：要给得出结论的原因与排查命令，不是裸 `exit 1`
+    assert result['ok'] is False and result['step'] == 'tunnel'
+    assert '隧道未建立' in result['error'] and 'journalctl -u drill-rh-7-rh1' in result['error']
 
 
 def test_takeover_continues_after_one_host_fails(monkeypatch):
@@ -649,7 +697,7 @@ def test_state_to_plan_migrates_legacy_single_route():
     assert p.node_routes == ['10.250.0.0/30']
     assert (
         p.route_table == 10001
-        and rh._rule_spec(p) == 'from 10.0.11.0/24 table 10001 priority 20000'
+        and rh._rule_spec(p) == 'from 10.0.11.0/24 iif rh7-rh1h table 10001 priority 20000'
     )
     assert not any('table None' in ' '.join(c) for c in rh.teardown_cmds(p)), (
         '迁移后命令清单不得含 table None'
@@ -1026,6 +1074,465 @@ def test_restore_locates_iface_by_live_links(monkeypatch):
     channel = MagicMock(return_value=(0, ''))
     rh.restore(channel_for=lambda sid: channel)
     assert channel.call_args_list[0].args[1] == NEIGHBOR.replace('dev eth0', 'dev lan0')
+
+
+# ───────────── 地址池设置与重叠检查（2026-12-11 第四轮）─────────────
+
+OTHER_DEF = definition(
+    links=[
+        {
+            'node1_id': 1,
+            'node2_id': 2,
+            'iface1': {},
+            'iface2': {'ip4': '10.0.12.20', 'ip4_mask': 24},
+        }
+    ]
+)
+TWO_HOSTS = [host(), host(id='rh-2', name='第二台')]
+
+
+def _active(deployment_id, core_sid, state, status='running'):
+    """一条活跃的真机部署记录：占着接入网段，隧道模式还占着隧道序号"""
+    import repository as repo
+
+    record = {
+        'deployment_id': deployment_id,
+        'drill_id': 'd-' + deployment_id,
+        'core_sid': core_sid,
+        'status': status,
+        'realhost_state': [state],
+    }
+    repo.put('deployments', deployment_id, record)
+    return record
+
+
+def _ready(monkeypatch):
+    """让 takeover 在桩环境里走通：私钥"存在"、单元不在跑、宿主命令全部成功"""
+    import os
+
+    monkeypatch.setattr(os.path, 'isfile', lambda p: True)
+    stub = RunStub()
+    monkeypatch.setattr(rh, '_run', stub)
+    return stub
+
+
+@pytest.mark.parametrize(
+    'bad',
+    ['fd00::1', '127.0.0.1', '0.0.0.0', '169.254.1.1', '224.0.0.1', '240.0.0.1', '255.255.255.255'],
+)
+def test_validate_rejects_unroutable_realhost_address(bad):
+    with pytest.raises(rh.RealhostError, match='真机地址'):
+        rh.validate_hosts(definition(real_hosts=[host(address=bad)]))
+
+
+def test_validate_rejects_realhost_address_inside_pool():
+    """R4：真机自身地址占了池内地址——真机上同一地址会同时出现在网卡与隧道两端"""
+    with pytest.raises(rh.RealhostError, match='落在隧道地址池 10.250.0.0/16'):
+        rh.validate_hosts(definition(real_hosts=[host(address='10.250.3.9')]))
+    assert (
+        len(rh.validate_hosts(definition(real_hosts=[host(address='10.250.3.9', mode='routed')])))
+        == 1
+    )
+    assert (
+        len(rh.validate_hosts(definition(real_hosts=[host(address='10.250.3.9')]), '10.251.0.0/16'))
+        == 1
+    ), '换了池按新池判'
+
+
+def test_validate_pool_rules():
+    assert rh.validate_pool(' 10.251.0.0/16 ') == '10.251.0.0/16'
+    assert rh.validate_pool('10.0.0.0/8') == '10.0.0.0/8'
+    for bad, word in (
+        ('10.250.0.1/16', '网段地址'),
+        ('10.0.0.0/31', '过小'),
+        ('fd00::/16', 'IPv4'),
+        ('', '不能为空'),
+        ('abc', '网段地址'),
+        (None, '不能为空'),
+    ):
+        with pytest.raises(rh.RealhostError, match=word):
+            rh.validate_pool(bad)
+
+
+def test_plan_follows_pool_and_avoids_taken_gateway():
+    taken = {ipaddress.ip_address('10.0.11.1')}
+    first = rh.plan(definition(), host(), 7, 0, '10.251.0.0/16')
+    second = rh.plan(definition(), host(id='rh-2', name='B'), 7, 5, '10.251.0.0/16', taken)
+    assert (first.tunnel_net, first.tunnel_remote, first.tun) == (
+        '10.251.0.0/30',
+        '10.251.0.2',
+        'tun1',
+    )
+    assert (second.tunnel_net, second.tunnel_remote, second.tun, second.route_table) == (
+        '10.251.0.20/30',
+        '10.251.0.22',
+        'tun6',
+        10006,
+    )
+    assert (first.forward_ip, second.forward_ip) == ('10.0.11.1/24', '10.0.11.2/24')
+
+
+def test_tunnel_index_is_host_wide(monkeypatch):
+    """序号全宿主范围分配：别的活跃部署占了 tun1、宿主上另有孤儿 tun3 → 新部署取 tun2、tun4。
+    2026-12-11 实测踩坑：按部署内下标分配时，两个会话都在宿主上抢 tun1。"""
+    _active('deploy-other', 3, rh.plan(definition(), host(), 3, 0).to_dict())
+    stub = _ready(monkeypatch)
+    stub.links = '5: tun3: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1500 qdisc fq\n'
+    hosts = rh.validate_hosts(OTHER_DEF | {'real_hosts': TWO_HOSTS})
+    states = rh.takeover(OTHER_DEF, hosts, 7)
+    assert [s['ok'] for s in states] == [True, True]
+    assert [(s['tun'], s['tunnel_net'], s['route_table']) for s in states] == [
+        ('tun2', '10.250.0.4/30', 10002),
+        ('tun4', '10.250.0.12/30', 10004),
+    ]
+    assert [s['forward_ip'] for s in states] == ['10.0.12.1/24', '10.0.12.2/24'], (
+        '同一台交换机两台真机：网关地址依次顺延，不再都拿 .1'
+    )
+
+
+def test_released_or_routed_deployments_do_not_hold_index(monkeypatch):
+    """已回收的部署不再占序号；路由模式真机不消耗隧道序号；tun0 留给人工排障不挡 tun1"""
+    _active(
+        'deploy-old',
+        3,
+        rh.plan(definition(), host(), 3, 0).to_dict() | {'released': True},
+        status='stopped',
+    )
+    stub = _ready(monkeypatch)
+    stub.links = '5: tun0: <UP> mtu 1500\n'
+    hosts = rh.validate_hosts(
+        OTHER_DEF
+        | {
+            'real_hosts': [
+                host(id='rh-r', name='内网真机', mode='routed', address='198.18.0.2'),
+                host(),
+            ]
+        }
+    )
+    states = rh.takeover(OTHER_DEF, hosts, 7)
+    assert [s['mode'] for s in states] == ['routed', 'tunnel']
+    assert (states[1]['tun'], states[1]['tunnel_net']) == ('tun1', '10.250.0.0/30')
+
+
+def test_preflight_rejects_host_owning_tunnel_remote(monkeypatch):
+    """2026-12-11 实测：宿主自己占着隧道对端地址时状态全绿、节点连到的却是宿主——接管前就得拒"""
+    stub = _ready(monkeypatch)
+    stub.route_get['10.250.0.2'] = 'local 10.250.0.2 dev lo table local src 10.250.0.2 uid 0'
+    state = rh.takeover(definition(), rh.validate_hosts(definition(real_hosts=[host()])), 7)[0]
+    assert state['ok'] is False and state['step'] == 'preflight'
+    assert '宿主自身占用隧道对端地址 10.250.0.2' in state['error']
+    assert '修改隧道地址池' in state['error']
+    assert 'veth_host' not in state, '没动过宿主的失败状态不得带 veth_host（否则会被重建/回收）'
+    assert not any(
+        c[0] in ('systemd-run', 'iptables') or c[:2] == ['ip', 'link'] for c in stub.calls
+    ), '预检不过：不碰宿主'
+
+
+def test_preflight_warns_when_remote_address_is_on_host_lan(monkeypatch):
+    stub = _ready(monkeypatch)
+    stub.route_get['10.250.0.2'] = '10.250.0.2 dev rhmx-host src 10.250.0.9 uid 0'
+    state = rh.takeover(definition(), rh.validate_hosts(definition(real_hosts=[host()])), 7)[0]
+    assert state['ok'] is True and len(state['warnings']) == 1
+    assert '宿主直连网络 rhmx-host' in state['warnings'][0]
+
+
+def test_preflight_rejects_remote_network_overlap(monkeypatch):
+    """真机自己的网段与接入网段或隧道 /30 重叠：接管的路由会顶掉它的直连网段"""
+    stub = _ready(monkeypatch)
+    for line in (
+        '2: eth0    inet 10.0.11.9/24 scope global eth0',
+        '4: eth1    inet 10.250.0.9/24 scope global eth1',
+    ):
+        stub.remote = line + '\n'
+        state = rh.takeover(definition(), rh.validate_hosts(definition(real_hosts=[host()])), 7)[0]
+        assert state['step'] == 'preflight' and line.split('inet ')[1].split()[0] in state['error']
+        assert '顶掉真机自己的直连路由' in state['error']
+
+
+def test_preflight_ignores_unreachable_remote_probe(monkeypatch):
+    """真机侧探测失败不判失败：那是后续隧道流程的事（那边有明确报错）"""
+    stub = _ready(monkeypatch)
+    hosts = rh.validate_hosts(definition(real_hosts=[host()]))
+    stub.remote = None  # ssh 连不上
+    state = rh.takeover(definition(), hosts, 7)[0]
+    assert state['ok'] is True and 'warnings' not in state
+    stub.remote = ''  # 探测成功但真机没有 IPv4 地址
+    assert rh.takeover(definition(), hosts, 7)[0]['ok'] is True
+
+
+def test_subnet_holders_ignore_self_and_released():
+    mine = rh.plan(definition(), host(), 7, 0).to_dict()
+    _active('deploy-self', 7, mine)
+    assert rh.subnet_holders('10.0.11.0/24') == ['会话 7（真机-kali，10.0.11.0/24）']
+    assert rh.subnet_holders('10.0.11.0/24', exclude_sid=7) == []
+    assert rh.subnet_holders('10.0.99.0/24') == []
+    import repository as repo
+
+    record = repo.read('deployments', 'deploy-self')
+    record['realhost_state'][0]['released'] = True
+    repo.put('deployments', 'deploy-self', record)
+    assert rh.subnet_holders('10.0.11.0/24') == [], '已回收的部署不再占网段'
+
+
+def test_preflight_blocks_subnet_held_by_other_active_deployment(monkeypatch):
+    """stop→start 不经过建会话前的检查：接入网段被别的活跃部署占着，在预检里兜住"""
+    _active('deploy-other', 3, rh.plan(definition(), host(), 3, 0).to_dict())
+    stub = _ready(monkeypatch)
+    state = rh.takeover(definition(), rh.validate_hosts(definition(real_hosts=[host()])), 7)[0]
+    assert state['step'] == 'preflight' and '会话 3' in state['error']
+    assert '10.0.11.0/24' in state['error']
+    assert not any(c[0] in ('systemd-run', 'iptables') for c in stub.calls)
+
+
+def test_check_deploy_conflicts():
+    with_host = definition(real_hosts=[host()])
+    rh.check_deploy_conflicts(definition())  # 没有真机：不查
+    rh.check_deploy_conflicts(with_host)  # 没有别的活跃部署：放行
+    _active('deploy-other', 3, rh.plan(definition(), host(), 3, 0).to_dict())
+    with pytest.raises(rh.RealhostError, match='会话 3'):
+        rh.check_deploy_conflicts(with_host)
+    wider = with_host | {
+        'links': [
+            {
+                'node1_id': 1,
+                'node2_id': 2,
+                'iface1': {},
+                'iface2': {'ip4': '10.0.99.20', 'ip4_mask': 8},
+            }
+        ]
+    }
+    with pytest.raises(rh.RealhostError, match='已被其它真机部署占用'):
+        rh.check_deploy_conflicts(wider), '网段重叠（前缀不同）也算占着'
+    with pytest.raises(rh.RealhostError, match='会话 3'):
+        rh.check_deploy_conflicts(with_host | {'real_hosts': [host(forward_subnet='10.0.11.0/24')]})
+
+
+def test_deploy_rejects_subnet_held_by_other_deployment_before_session(monkeypatch):
+    """建会话之前就拒：接入网段撞上别的活跃真机部署 → 409，并说明是哪个会话占的"""
+    from unittest.mock import MagicMock
+
+    from fastapi import HTTPException
+
+    import topologies
+
+    monkeypatch.setattr('app.bridge', MagicMock())  # 万一没拦住，也不许打到真实 daemon
+    _active('deploy-other', 3, rh.plan(definition(), host(), 3, 0).to_dict())
+    deployable = {
+        'schema_version': 2,
+        'name': 't',
+        'nodes': [{'id': 1, 'type': 'switch', 'name': 's'}, {'id': 2, 'type': 'host', 'name': 'n'}],
+        'links': [{'node1_id': 1, 'node2_id': 2, 'iface2': {'ip4': '10.0.11.20', 'ip4_mask': 24}}],
+        'real_hosts': [host()],
+    }
+    with pytest.raises(HTTPException) as caught:
+        topologies.deploy_definition(deployable)
+    assert caught.value.status_code == 409 and '会话 3' in caught.value.detail
+
+
+def test_topology_validation_follows_configured_pool(client, monkeypatch):
+    """想定保存按当前地址池校验 R2：改池后，原来撞旧池的编址放行、撞新池的拒绝"""
+    monkeypatch.setattr(rh, '_run', RunStub())
+
+    def topology(ip4):
+        return {
+            'schema_version': 2,
+            'name': 't',
+            'nodes': [
+                {'id': 1, 'type': 'switch', 'name': 's'},
+                {'id': 2, 'type': 'host', 'name': 'n'},
+            ],
+            'links': [{'node1_id': 1, 'node2_id': 2, 'iface2': {'ip4': ip4, 'ip4_mask': 24}}],
+            'real_hosts': [host()],
+        }
+
+    under_old, under_new = topology('10.250.5.20'), topology('10.251.5.20')
+    blocked = client.post('/topologies/import-check', json={'definition': under_old})
+    assert blocked.status_code == 400 and '10.250.0.0/16' in blocked.json()['detail']
+    assert (
+        client.post('/topologies/import-check', json={'definition': under_new}).status_code == 200
+    )
+    assert (
+        client.put('/realhosts/settings', json={'tunnel_pool': '10.251.0.0/16'}).status_code == 200
+    )
+    assert (
+        client.post('/topologies/import-check', json={'definition': under_old}).status_code == 200
+    )
+    blocked = client.post('/topologies/import-check', json={'definition': under_new})
+    assert blocked.status_code == 400 and '10.251.0.0/16' in blocked.json()['detail']
+
+
+def test_settings_default_and_roundtrip(client, monkeypatch):
+    import sqlite3
+
+    import platform_db
+
+    monkeypatch.setattr(rh, '_run', RunStub())
+    view = client.get('/realhosts/settings').json()['data']
+    assert view['tunnel_pool'] == view['default'] == rh.DEFAULT_TUNNEL_BASE
+    assert view['in_use'] == [] and view['findings'] == []
+    saved = client.put('/realhosts/settings', json={'tunnel_pool': '10.251.0.0/16'})
+    assert saved.status_code == 200, saved.text
+    data = saved.json()['data']
+    assert data['tunnel_pool'] == '10.251.0.0/16' and data['previous'] == rh.DEFAULT_TUNNEL_BASE
+    assert rh.current_pool() == '10.251.0.0/16'
+    assert client.get('/realhosts/settings').json()['data']['tunnel_pool'] == '10.251.0.0/16'
+    with sqlite3.connect(platform_db.DB_PATH) as con:
+        rows = con.execute("select detail from audit where action='realhost.settings'").fetchall()
+    assert len(rows) == 1 and '10.250.0.0/16' in rows[0][0] and '10.251.0.0/16' in rows[0][0]
+
+
+def test_settings_rejects_invalid_pool(client, monkeypatch):
+    monkeypatch.setattr(rh, '_run', RunStub())
+    for bad in ('10.250.0.1/16', '10.0.0.0/31', 'fd00::/16', '', 'abc', None):
+        assert client.put('/realhosts/settings', json={'tunnel_pool': bad}).status_code == 400, bad
+    assert rh.current_pool() == rh.DEFAULT_TUNNEL_BASE, '拒绝后池不变'
+
+
+def test_settings_blocked_while_tunnel_deployment_active(client, monkeypatch):
+    monkeypatch.setattr(rh, '_run', RunStub())
+    _active('deploy-t', 7, rh.plan(definition(), host(), 7, 0).to_dict())
+    blocked = client.put('/realhosts/settings', json={'tunnel_pool': '10.251.0.0/16'})
+    assert blocked.status_code == 409
+    assert '会话 7' in blocked.json()['detail'] and '真机-kali' in blocked.json()['detail']
+    assert (
+        client.get('/realhosts/settings').json()['data']['in_use'][0]['tunnel_net']
+        == '10.250.0.0/30'
+    )
+    assert (
+        client.put('/realhosts/settings', json={'tunnel_pool': rh.DEFAULT_TUNNEL_BASE}).status_code
+        == 200
+    ), '改成当前值不算修改'
+    import repository as repo
+
+    repo.remove('deployments', 'deploy-t')
+    _active('deploy-r', 8, rh.plan(definition(), host(mode='routed'), 8, 0).to_dict())
+    assert (
+        client.put('/realhosts/settings', json={'tunnel_pool': '10.251.0.0/16'}).status_code == 200
+    ), '路由模式部署不用地址池，不拦'
+
+
+def test_settings_report_lists_host_overlap_and_affected_topologies(client, monkeypatch):
+    """面板报告：池与宿主地址重叠给提醒；按该池部署不了的已存想定列出来，改池时只报受影响的"""
+    import repository as repo
+
+    monkeypatch.setattr(
+        rh,
+        '_run',
+        RunStub(
+            addr4='2: eth0    inet 172.27.6.7/20 scope global eth0\n'
+            '3: rhmx-host    inet 10.250.3.1/24 scope global rhmx-host\n'
+            '4: tun1    inet 10.250.0.1/30 scope global tun1\n'  # 平台自己的隧道接口：不算重叠
+        ),
+    )
+
+    def saved(topology_id, ip4):
+        defn = definition(
+            real_hosts=[host()],
+            links=[
+                {'node1_id': 1, 'node2_id': 2, 'iface1': {}, 'iface2': {'ip4': ip4, 'ip4_mask': 24}}
+            ],
+        )
+        repo.put(
+            'topologies',
+            topology_id,
+            {
+                'topology_id': topology_id,
+                'name': '想定-' + topology_id,
+                'definition': defn,
+                'revision': 1,
+            },
+        )
+
+    saved('topo-old', '10.250.5.20')  # 撞缺省池
+    saved('topo-new', '10.251.5.20')  # 撞新池
+    findings = client.get('/realhosts/settings').json()['data']['findings']
+    assert [f['level'] for f in findings] == ['warning', 'error'], findings
+    assert not any('tun1' in f['message'] for f in findings), '平台自己的隧道接口不是重叠'
+    assert 'rhmx-host（10.250.3.1/24）' in findings[0]['message']
+    assert '想定-topo-old' in findings[1]['message'], '当前池下本来就部署不了的想定如实列出'
+    changed = client.put('/realhosts/settings', json={'tunnel_pool': '10.251.0.0/16'}).json()[
+        'data'
+    ]
+    assert [f['level'] for f in changed['findings']] == ['error']
+    assert '想定-topo-new' in changed['findings'][0]['message'], '只报因这次改动才过不了的想定'
+
+
+def _release_with(chain_output, exists=True):
+    """把收尾命令真跑一遍：iptables 换成假脚本（-S 按给定内容回），PATH 里只留假脚本和 grep——
+    就算判空逻辑写错，也绝无可能打到宿主上真的 iptables。返回假 iptables 收到的 -D/-X 调用。"""
+    import os
+    import shutil
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as work:
+        calls = Path(work) / 'calls'
+        fake = Path(work) / 'iptables'
+        fake.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1 $2 $3" = "-w -S ' + rh.CHAIN + '" ]; then\n'
+            '  printf "%b" "' + chain_output + '"\n'  # %b 把参数里的 \n 转义成真正的换行
+            '  exit ' + ('0' if exists else '1') + '\n'
+            'fi\n'
+            'echo "$*" >> "' + str(calls) + '"\n'
+        )
+        fake.chmod(0o755)
+        os.symlink(shutil.which('grep'), Path(work) / 'grep')
+        script = rh.teardown_cmds(rh.plan(definition(), host(), 7, 0))[-1][2]
+        done = subprocess.run(
+            ['/bin/sh', '-c', script], env={'PATH': work}, capture_output=True, text=True
+        )
+        assert done.returncode == 0, done.stderr or done.stdout
+        return calls.read_text().splitlines() if calls.exists() else []
+
+
+def test_release_chain_only_clears_when_chain_is_empty():
+    """共用链：还有别的会话的规则时入口与链都保留；空链、链不存在才摘除。
+    2026-12-11 实测踩坑：无条件摘入口让别的会话真机接入静默失效。"""
+    busy = '-N DRILL_REALHOST\\n-A DRILL_REALHOST -i tun2 -o rh9-rh2h -j ACCEPT\\n'
+    assert _release_with(busy) == []
+    both = ['-w -D FORWARD -j DRILL_REALHOST', '-w -X DRILL_REALHOST']
+    assert _release_with('-N DRILL_REALHOST\\n') == both
+    assert _release_with('', exists=False) == both, '链不存在也走摘除分支（容忍）'
+
+
+def test_restore_skips_released_states(monkeypatch):
+    """已随会话回收的部署不得被服务重启拉起（隧道单元、悬空 veth、真机残留路由都由此而来）"""
+    import platform_db
+
+    platform_db.init()
+    stub = RunStub(unit_active=True)
+    monkeypatch.setattr(rh, '_run', stub)
+    _deployment_record(
+        'deploy-stopped', 'stopped', _legacy_state() | {'ok': False, 'released': True}
+    )
+    assert rh.restore() == []
+    assert stub.calls == [], '一条宿主命令都不发'
+
+
+def test_attach_peers_skips_cascaded_switches():
+    """接入交换机与别的交换机级联时，那台交换机不是节点，不作为下发对象"""
+    cascaded = definition(
+        nodes=[
+            SWITCH,
+            TARGET,
+            {'id': 3, 'type': 'switch', 'name': 's2'},
+            {'id': 4, 'type': 'hub', 'name': 'h2'},
+            {'id': 5, 'type': 'host', 'name': 'n2'},
+        ],
+        links=[
+            LINK,
+            {'node1_id': 1, 'node2_id': 3, 'iface1': {'id': 1}, 'iface2': {'id': 0}},
+            {'node1_id': 1, 'node2_id': 4, 'iface1': {'id': 2}, 'iface2': {'id': 0}},
+            {'node1_id': 3, 'node2_id': 5, 'iface1': {'id': 1}, 'iface2': {'id': 2}},
+        ],
+    )
+    assert rh._attach_peers(cascaded, 1) == [(2, LINK['iface2'])]
+    live = {'links': cascaded['links'], 'nodes': cascaded['nodes']}
+    assert rh._attach_peers(live, 1) == [(2, LINK['iface2'])], (
+        '实时链路形态下节点类型取定义里的 nodes'
+    )
 
 
 # ───────────── 密码引导装公钥（2026-12-08，密码不落盘）─────────────

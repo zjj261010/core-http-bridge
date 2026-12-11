@@ -330,7 +330,7 @@ def validate(definition, pin=True, *, check_local=False):
         import realhost
 
         try:
-            normalized['real_hosts'] = realhost.validate_hosts(normalized)
+            normalized['real_hosts'] = realhost.validate_hosts(normalized, realhost.current_pool())
         except realhost.RealhostError as error:
             raise ValueError(str(error)) from error
     else:
@@ -585,7 +585,9 @@ def snapshot_session(sid):
         live = {s.get('name'): s for s in (run.get('realhost_state') or [])}
         for host in result['real_hosts']:
             state = live.get(host.get('name')) or {}
-            host['takeover'] = {k: state.get(k) for k in ('ok', 'step', 'error') if k in state}
+            host['takeover'] = {
+                k: state.get(k) for k in ('ok', 'step', 'error', 'warnings') if k in state
+            }
     return result
 
 
@@ -783,6 +785,14 @@ def deploy_definition(definition, topology_id=None, revision=None, start=False):
     from core_adapter import activate
 
     normalized = validate(definition)
+    if normalized.get('real_hosts'):
+        import realhost
+
+        try:
+            # 接入网段撞上别的活跃真机部署：建会话之前就拒（宿主网关地址与直连路由必须唯一）
+            realhost.check_deploy_conflicts(normalized)
+        except realhost.RealhostError as error:
+            raise HTTPException(409, str(error)) from error
     if normalized.get('format') == 'core-xml':
         import native_xml
 
