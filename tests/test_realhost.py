@@ -601,6 +601,144 @@ def test_credential_delete_blocked_by_active_deployment(client, tmp_path):
     assert '真机' in blocked.json()['detail'] if 'detail' in blocked.json() else True
 
 
+def test_credential_delete_allowed_after_stop_released_and_blocked_while_taking_over(client):
+    """停止并回收（released）后凭据可删；接管占位期（taking_over）凭据仍被锁住。"""
+    import repository as repo
+
+    client.post('/realhosts/credentials', json={'name': 'rh-stopped'})
+    repo.put(
+        'deployments',
+        'deploy-stopped',
+        {
+            'deployment_id': 'deploy-stopped',
+            'status': 'stopped',
+            'drill_id': 'd-2',
+            'realhost_state': [
+                {
+                    'name': '真机A',
+                    'credential': 'rh-stopped',
+                    'veth_host': 'rh1h',
+                    'ok': False,
+                    'released': True,
+                }
+            ],
+        },
+    )
+    assert client.delete('/realhosts/credentials/rh-stopped').status_code == 200
+
+    client.post('/realhosts/credentials', json={'name': 'rh-taking'})
+    placeholder = rh.takeover_placeholders(
+        {'nodes': [{'id': 1, 'type': 'switch'}], 'links': []},
+        [
+            {
+                'id': 'rh-1',
+                'name': '真机B',
+                'mode': 'tunnel',
+                'address': '106.14.183.121',
+                'attach_node': 1,
+                'credential': 'rh-taking',
+            }
+        ],
+    )[0]
+    assert placeholder['credential'] == 'rh-taking', '占位须带凭据名，接管期间才能锁住凭据'
+    repo.put(
+        'deployments',
+        'deploy-taking',
+        {
+            'deployment_id': 'deploy-taking',
+            'status': 'running',
+            'drill_id': 'd-3',
+            'realhost_state': [placeholder],
+        },
+    )
+    blocked = client.delete('/realhosts/credentials/rh-taking')
+    assert blocked.status_code == 409 and '真机B' in blocked.json()['detail']
+
+
+def test_forward_subnet_normalized_and_rejected_inside_tunnel_pool():
+    """forward_subnet 前后空格规范化写回（不再 500）；手填网段落在隧道地址池内被 R2 拒绝。"""
+    padded = definition(
+        real_hosts=[host(mode='routed', forward_subnet=' 10.0.11.0/24 ')],
+    )
+    out = rh.validate_hosts(padded)
+    assert out[0]['forward_subnet'] == '10.0.11.0/24'
+    rh.plan(padded, out[0], 7, 0)  # 规范化后可正常生成计划
+
+    blank = definition(real_hosts=[host(mode='routed', forward_subnet='   ')])
+    assert 'forward_subnet' not in rh.validate_hosts(blank)[0], '空白 forward_subnet 应视同留空'
+
+    pool_hit = definition(
+        links=[],
+        real_hosts=[
+            host(
+                mode='tunnel',
+                forward_subnet='10.250.0.0/24',  # 隧道池 10.250.0.0/16 内，链路又没配 IP
+            )
+        ],
+    )
+    with pytest.raises(rh.RealhostError, match='与隧道地址池'):
+        rh.validate_hosts(pool_hit)
+
+
+def test_snapshot_session_passes_taking_over_and_teardown_error(monkeypatch):
+    """RUNTIME 回读把占位标记 taking_over 与回收失败原因 teardown_error 一并带给前端。"""
+    import types
+
+    from core.api.grpc import wrappers
+
+    import app
+    import core_adapter
+    import platform_db
+    import repository as repo
+    import topologies
+
+    platform_db.init()
+    monkeypatch.setattr(core_adapter, 'identities', lambda b: {'21': 'id-snap-21'})
+    session = types.SimpleNamespace(
+        id=21,
+        nodes={
+            1: wrappers.Node(
+                id=1, name='s1', type=wrappers.NodeType.SWITCH, position=wrappers.Position(x=1, y=1)
+            )
+        },
+        links=[],
+        options={},
+    )
+    monkeypatch.setattr(app, 'bridge', types.SimpleNamespace(get_session=lambda sid: session))
+    drill = platform_db.issue_drill(21, identity='id-snap-21')
+    repo.put(
+        'deployments',
+        'deploy-snap',
+        {
+            'deployment_id': 'deploy-snap',
+            'core_sid': 21,
+            'drill_id': drill,
+            'status': 'running',
+            'realhost_state': [
+                {
+                    'name': '真机-kali',
+                    'taking_over': True,
+                    'ok': False,
+                    'released': False,
+                    'teardown_error': 'systemctl stop timeout',
+                }
+            ],
+            'source': {
+                'schema_version': 2,
+                'name': 'snap',
+                'nodes': [],
+                'links': [],
+                'options': {},
+                'real_hosts': [host(mode='routed')],
+            },
+        },
+    )
+    snapshot = topologies.snapshot_session(21)
+    takeover = snapshot['real_hosts'][0]['takeover']
+    assert takeover['taking_over'] is True
+    assert takeover['teardown_error'] == 'systemctl stop timeout'
+
+
 def test_deployment_realhosts_status(client):
     import repository as repo
 

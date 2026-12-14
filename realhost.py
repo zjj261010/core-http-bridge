@@ -154,17 +154,21 @@ def validate_hosts(definition: dict, pool: str | None = None) -> list[dict]:
         else:
             host.pop('credential', None)
             host.pop('ssh_user', None)
-        if host.get('forward_subnet'):
+        if host.get('forward_subnet') is not None:
             value = str(host['forward_subnet']).strip()
-            # 必须显式带掩码（裸地址会被 ip_network 当 /32 接受，属用户漏写掩码）；且须为网段边界
-            if '/' not in value:
-                raise RealhostError(f'{name}：forward_subnet 须带掩码（如 10.0.11.0/24）')
-            try:
-                ipaddress.ip_network(value, strict=True)
-            except ValueError as exc:
-                raise RealhostError(
-                    f'{name}：forward_subnet 不是合法网段（须为网络地址，如 10.0.11.0/24）'
-                ) from exc
+            if not value:
+                host.pop('forward_subnet', None)
+            else:
+                # 必须显式带掩码（裸地址会被 ip_network 当 /32 接受，属用户漏写掩码）；且须为网段边界
+                if '/' not in value:
+                    raise RealhostError(f'{name}：forward_subnet 须带掩码（如 10.0.11.0/24）')
+                try:
+                    value = str(ipaddress.ip_network(value, strict=True))
+                except ValueError as exc:
+                    raise RealhostError(
+                        f'{name}：forward_subnet 不是合法网段（须为网络地址，如 10.0.11.0/24）'
+                    ) from exc
+                host['forward_subnet'] = value
         out.append(host)
 
     # ── 编址重叠校验（撞车三面，保存时静态拦截）──
@@ -184,6 +188,13 @@ def validate_hosts(definition: dict, pool: str | None = None) -> list[dict]:
                 raise RealhostError(
                     f'拓扑编址网段 {network}（节点 {name_of.get(str(node_id), node_id)}）'
                     f'与隧道地址池 {pool_text} 重叠——隧道点对点地址从该池分配，请更换仿真编址'
+                )
+        for h in out:  # R2 补充：手填 forward_subnet 也不得与隧道地址池重叠（链路未配 IP 时的漏口）
+            explicit = h.get('forward_subnet')
+            if explicit and ipaddress.ip_network(explicit, strict=True).overlaps(pool_net):
+                raise RealhostError(
+                    f'{h["name"]}：forward_subnet（{explicit}）与隧道地址池 {pool_text} 重叠'
+                    '——隧道点对点地址从该池分配，请更换转发网段或隧道地址池'
                 )
     for h in out:
         addr = ipaddress.ip_address(h['address'])
@@ -1339,6 +1350,7 @@ def takeover_placeholders(definition: dict, hosts: list[dict]) -> list[dict]:
                 'name': host.get('name'),
                 'mode': host.get('mode', 'tunnel'),
                 'address': host.get('address'),
+                'credential': host.get('credential'),
                 'forward_subnet': subnet,
                 'taking_over': True,
                 'ok': False,
@@ -1835,30 +1847,31 @@ def bootstrap_credential(body: dict):
 
 @router.delete('/realhosts/credentials/{name}')
 def delete_credential(name: str):
-    """删除凭据（仅未被活跃部署引用时可删；私钥文件一并清除）。"""
-    import repository as repo
-
-    if name not in _load_registry():
-        raise HTTPException(404, '凭据不存在')
-    used = []
-    for record in repo.read('deployments').values():
-        if record.get('status') in ('running', 'stopped'):
-            used += [
-                s.get('name')
-                for s in record.get('realhost_state') or []
-                if s.get('credential') == name
-            ]
-    if used:
-        raise HTTPException(409, '凭据正被活跃部署使用：' + '、'.join(sorted(filter(None, used))))
-    repo.remove('realhost_credentials', name)
-    for path in (key_dir() / name, key_dir() / f'{name}.pub'):
-        try:
-            path.unlink()
-        except OSError:
-            pass
+    """删除凭据（仅未被活跃且未回收的部署引用时可删；私钥文件一并清除）。"""
     import platform_db
+    import repository as repo
+    import topologies
 
-    platform_db.write_audit('realhost.credential.delete', name=name)
+    with topologies.mutation_lock:
+        if name not in _load_registry():
+            raise HTTPException(404, '凭据不存在')
+        used = [
+            s.get('name')
+            for record in active_deployments()
+            for s in record.get('realhost_state') or []
+            if s.get('credential') == name
+        ]
+        if used:
+            raise HTTPException(
+                409, '凭据正被活跃部署使用：' + '、'.join(sorted(filter(None, used)))
+            )
+        repo.remove('realhost_credentials', name)
+        for path in (key_dir() / name, key_dir() / f'{name}.pub'):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        platform_db.write_audit('realhost.credential.delete', name=name)
     return {'ok': True}
 
 

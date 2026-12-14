@@ -102,7 +102,7 @@ import vm from 'vm';
 const managerSrc = readFileSync('/opt/core-http-bridge/static/topology-manager.js', 'utf-8');
 if (!managerSrc.trimEnd().endsWith('})();')) throw Error('topology-manager.js 尾部结构变化');
 const hooked = managerSrc.trimEnd().slice(0, -'})();'.length) +
-  'window.__test={setDefinition,allNodes,canvasNodes,realHosts,isRealHost,realHostSource,addRealHost,realHostInspector,nodeKind,canvas,render,showCredentials,save,accessNotes,accessText,accessing:TopologyAddressing,setReserved:entries=>{reservedEntries=entries;},definition:()=>definition};})();';
+  'window.__test={setDefinition,allNodes,canvasNodes,realHosts,isRealHost,realHostSource,addRealHost,removeNode,realHostInspector,nodeKind,canvas,render,showCredentials,save,accessNotes,accessText,accessing:TopologyAddressing,setReserved:entries=>{reservedEntries=entries;},definition:()=>definition};})();';
 const bundle = ['platform-ui.js', 'native-services.js', 'network-activity.js', 'topology-addressing.js']
   .map(file => readFileSync('/opt/core-http-bridge/static/' + file, 'utf-8')).join('\n;\n') + '\n;\n' + hooked;
 vm.runInThisContext(bundle, {filename: 'topologies.bundle.js'});
@@ -478,6 +478,99 @@ check('无真机的想定：零真机渲染、无接管示意', () => {
   assert.equal(T.definition().links.length, 0, '连线模式不应允许将真机连入 links：' + JSON.stringify(T.definition().links));
   assert(POOL.some(text => text.includes('不使用画布连线模式')), '拦截真机连线后未给出中文提示');
   passed++; console.log('✓ 连线模式拦截真机：真机无法被连入 definition.links');
+}
+
+// ── ⑮ 改选接入交换机后画布虚线重绘；删除接入交换机清理悬空 attach_node 并提示 ──
+{
+  const dashedCount = () => findAll(document.getElementById('app'), node => node.tag === 'line' && node._attrs?.['stroke-dasharray']).length;
+  T.setDefinition({schema_version:2, name:'t11',
+    nodes:[{id:1, name:'s1', type:'switch', x:200, y:200}],
+    links:[],
+    real_hosts:[{id:'rh-1', name:'真机A', attach_node:undefined, address:'10.99.0.1', mode:'routed', x:220, y:480}]}, null, 'edit');
+  await settle();
+  findAll(document.getElementById('app'), node => String(node.className).includes('real-host') && node.tag === 'button')[0].dispatch('click');
+  await settle();
+  assert.equal(dashedCount(), 0, '未选接入交换机时不应有接管示意虚线');
+  const attachSelect = findAll(document.getElementById('app'), node => node.tag === 'select' && node._attrs?.['aria-label'] === '接入交换机（接管目标）')[0];
+  attachSelect.value = '1';
+  attachSelect.dispatch('change');
+  await settle();
+  assert.equal(T.definition().real_hosts[0].attach_node, 1);
+  assert.equal(dashedCount(), 1, '选定接入交换机后画布应立即出现接管示意虚线');
+  // 右键/工具条删除接入交换机 → 真机的 attach_node 必须被清空而不是残留已删除的 ID
+  POOL.length = 0;
+  T.removeNode(1);
+  assert.equal(T.definition().nodes.length, 0);
+  assert.equal(T.definition().real_hosts[0].attach_node, undefined, '删除接入交换机后 attach_node 残留：' + T.definition().real_hosts[0].attach_node);
+  assert(POOL.some(text => text.includes('请为真机重新选择接入交换机：真机A')), '删除接入交换机后未提示重新选择');
+  passed++; console.log('✓ 改选接入交换机即重绘虚线；删除交换机清空 attach_node 并提示');
+}
+
+// ── ⑯ 接管状态文案：接管中（占位）/ 回收未完成 / routed 不可达 / 弹窗变更后凭据下拉刷新 ──
+{
+  const statusText = () => findAll(document.getElementById('app'), node => node._attrs?.role === 'status')
+    .map(node => String(node.textContent || findAll(node, c => c.tag === '#text').map(c => c.textContent).join('')))
+    .filter(text => /接管|回收/.test(text)).at(-1);
+  const badgeOf = () => findAll(document.getElementById('app'), node => String(node.className).includes('real-host-badge'))[0];
+  const openRealHostPanel = async (takeover) => {
+    T.setDefinition({schema_version:2, name:'t12',
+      nodes:[{id:1, name:'s1', type:'switch', x:200, y:200}], links:[],
+      real_hosts:[{id:'rh-1', name:'真机A', attach_node:1, address:'10.99.0.1', mode:'routed', x:220, y:480, takeover}]},
+      null, 'live', {sid:3, identity:'id-3', deployment_id:'deploy-x', topology_id:null});
+    await settle();
+    findAll(document.getElementById('app'), node => String(node.className).includes('real-host') && node.tag === 'button')[0].dispatch('click');
+    await settle();
+  };
+  // 接管占位：普通徽标「接管中」，不再是红标「接管失败」
+  await openRealHostPanel({taking_over:true, ok:false, released:false});
+  assert(byText(badgeOf(), '接管中').length > 0 && !String(badgeOf().className).includes('fail'), '占位期应显示接管中：' + badgeOf().className);
+  assert(statusText() === '正在接管真机，请稍候刷新…', '占位期面板文案不对：' + statusText());
+  // 回收失败：显示 teardown_error 原因
+  await openRealHostPanel({ok:false, released:false, teardown_error:'systemctl stop drill-rh-3-rh1: timeout'});
+  assert(byText(badgeOf(), '回收未完成').length > 0, '回收失败徽标不对');
+  assert(String(statusText()).includes('宿主资源回收未完成') && String(statusText()).includes('timeout'), '回收失败原因未显示：' + statusText());
+  // routed 不可达：文案不再写死隧道
+  ROUTES['/deployments/deploy-x/realhosts'] = [{name:'真机A', ok:true, reachable:false, mode:'routed', address:'10.99.0.1'}];
+  await openRealHostPanel({ok:true, step:null, error:null});
+  assert(statusText() === '已接管，但当前不可达（请检查宿主与真机互通及真机侧回程路由）', 'routed 不可达文案不对：' + statusText());
+  delete ROUTES['/deployments/deploy-x/realhosts'];
+  passed++; console.log('✓ 接管状态文案：接管中 / 回收未完成 / routed 不可达');
+}
+
+// ── ⑰ 设置弹窗占位期 tunnel_net=null 显示「分配中」且新建凭据同步刷新属性面板下拉 ──
+{
+  const btnText = node => findAll(node, item => item.tag === '#text').map(item => item.textContent).join('');
+  T.setDefinition({schema_version:2, name:'t13',
+    nodes:[{id:1, name:'s1', type:'switch', x:200, y:200}], links:[],
+    real_hosts:[{id:'rh-1', name:'真机A', attach_node:1, address:'106.14.183.121', mode:'tunnel', x:220, y:480}]}, null, 'edit');
+  await settle();
+  findAll(document.getElementById('app'), node => String(node.className).includes('real-host') && node.tag === 'button')[0].dispatch('click');
+  await settle();
+  const credSel = findAll(document.getElementById('app'), node => node.tag === 'select' && node._attrs?.['aria-label'] === '凭据（隧道模式，须已生成）')[0];
+  assert.equal(credSel.children.length, 2, '初始应有「请选择凭据」+ 1 条凭据');
+  // 打开设置弹窗：占位期 tunnel_net=null 不得显示 "null"；新增凭据后属性面板下拉刷新为 3 项
+  const origSettings = ROUTES['/realhosts/settings'];
+  ROUTES['/realhosts/settings'] = {tunnel_pool:'10.250.0.0/16', default:'10.250.0.0/16',
+    in_use:[{core_sid:2, name:'真机B', tunnel_net:null}], findings:[], reserved:[]};
+  ROUTES['/realhosts/credentials'] = [...CREDENTIALS];
+  const openBtn = findAll(document.getElementById('app'), node => node.tag === 'button' && btnText(node) === '真机接入设置')[0];
+  openBtn.click();
+  await settle();
+  const dialog = document.body.children.at(-1);
+  const dialogText = findAll(dialog, n => n.tag === '#text').map(n => n.textContent).join('');
+  assert(dialogText.includes('会话 2（真机B，分配中）') && !dialogText.includes('，null）'), '占位期 tunnel_net 文本不对：' + dialogText);
+  // 模拟点击方式 B 生成新凭据后后端返回多一条
+  ROUTES['/realhosts/credentials'] = [...CREDENTIALS, {name:'rh-new-01', address:'10.9.9.9', public_key:'ssh-ed25519 BBB', install_command:'echo ok'}];
+  const inputs = findAll(dialog, node => node.tag === 'input' && node._attrs?.['aria-label'] === '凭据名');
+  inputs[1].value = 'rh-new-01'; inputs[1].dispatch('input');
+  const genBtn = findAll(dialog, node => node.tag === 'button' && btnText(node) === '生成新凭据')[0];
+  genBtn.click();
+  await settle();
+  const optValues = credSel.children.map(opt => opt.value);
+  assert(optValues.includes('rh-new-01'), '属性面板凭据下拉未同步刷新：' + JSON.stringify(optValues));
+  ROUTES['/realhosts/settings'] = origSettings;
+  ROUTES['/realhosts/credentials'] = CREDENTIALS;
+  passed++; console.log('✓ 占位期显示「分配中」+ 设置弹窗增删凭据同步刷新属性面板下拉');
 }
 
 console.log('\n全部通过（' + passed + ' 项）');

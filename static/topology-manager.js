@@ -550,7 +550,12 @@
       probe => probe.node_id === id || probe.link.includes(id))) return;
     definition.nodes = definition.nodes.filter(n => n.id !== id); definition.wlans = definition.wlans.filter(n => n.id !== id);
     definition.links = definition.links.filter(l => l.node1_id !== id && l.node2_id !== id);
+    const detached = [];
+    for (const host of realHosts()) {
+      if (host.attach_node === id) {host.attach_node = undefined; detached.push(host.name || host.id);}
+    }
     selected = null; selectedLink = null; firstEndpoint = null; changed(); render();
+    if (detached.length) P.notice('已移除该交换机，请为真机重新选择接入交换机：' + detached.join('、'), true);
   }
   function editNetwork(kind, link) {
     const nodes = definition.nodes.map(node => {
@@ -755,7 +760,9 @@
       const state = node.takeover || {};
       if (!Object.keys(state).length) return el('span', {class:'real-host-badge', title:'外部真机（部署后接管）'}, '外部');
       if (state.ok) return el('span', {class:'real-host-badge ok', title:'已接管：双向可达'}, '已接管');
+      if (state.taking_over) return el('span', {class:'real-host-badge', title:'真机接管执行中，请稍候刷新'}, '接管中');
       if (state.released) return el('span', {class:'real-host-badge', title:'会话已停止，真机接入已回收'}, '未接管');
+      if (state.teardown_error) return el('span', {class:'real-host-badge fail', title:'宿主资源回收未完成：' + state.teardown_error}, '回收未完成');
       return el('span', {class:'real-host-badge fail', title:'接管失败：' + (state.error || state.step || '未知')}, '接管失败');
     }
     for (const node of nodes) {
@@ -825,7 +832,7 @@
         P.notice('已新建交换机「交换机 ' + id + '」并接入，请把它与靶标连成链路');
         return;
       }
-      source.attach_node = value ? Number(value) : undefined; changed(); renderAccess();
+      source.attach_node = value ? Number(value) : undefined; changed(); render();
     });
     const attach = field('接入交换机（接管目标）', attachSelect);
     const subnet = field('转发网段（留空自动推导）', input(source.forward_subnet || '', value => {
@@ -869,11 +876,15 @@
     const credentialSelect = select([], source.credential || '', value => {source.credential = value; changed();});
     const credential = field('凭据（隧道模式，须已生成）', credentialSelect);
     const credentialRow = el('div', {class:'real-host-mode-only'}, credential);
-    api('/realhosts/credentials').then(result => {
-      const options = [['', '请选择凭据'], ...(Array.isArray(result) ? result : result.data || []).map(item => [item.name, item.name + (item.address ? '（' + item.address + '）' : '')])];
-      credentialSelect.replaceChildren(...options.map(([value, label]) => el('option', {value}, label)));
-      credentialSelect.value = source.credential || '';
-    }).catch(error => P.localMessage(feedback, '凭据列表加载失败：' + error.message, true));
+    function refreshCredentials() {
+      api('/realhosts/credentials').then(result => {
+        if (!credentialSelect.isConnected) return;
+        const options = [['', '请选择凭据'], ...(Array.isArray(result) ? result : result.data || []).map(item => [item.name, item.name + (item.address ? '（' + item.address + '）' : '')])];
+        credentialSelect.replaceChildren(...options.map(([value, label]) => el('option', {value}, label)));
+        credentialSelect.value = source.credential || '';
+      }).catch(error => {if (feedback.isConnected) P.localMessage(feedback, '凭据列表加载失败：' + error.message, true);});
+    }
+    refreshCredentials();
 
     // ── 模式相关区：说明文字 + 凭据行。切换模式只更新这一块，不整页 render（避免面板重建/滚动跳顶/焦点丢失）──
     const MODE_HELP = {
@@ -900,11 +911,15 @@
     area.append(el('fieldset', {class:'topology-properties', disabled:!editable()},
       propertyGroup('基本信息', name, address, attach, subnet, access),
       propertyGroup('接入方式', mode, modeHelp, credentialRow)),
-      editable() ? el('div', {class:'actions'}, remove, button('真机接入设置', showCredentials)) : null, feedback);
+      editable() ? el('div', {class:'actions'}, remove, button('真机接入设置', () => showCredentials(refreshCredentials))) : null, feedback);
     if (node.takeover && Object.keys(node.takeover).length) {
       const state = node.takeover;
-      const live = el('p', {class: (state.ok || state.released) ? 'notice' : 'notice error', role:'status'},
-        state.ok ? '已接管' : state.released ? '已停止，真机接入已回收' : '接管失败：' + (state.error || state.step || '未知'));
+      const liveText = state.ok ? '已接管'
+        : state.taking_over ? '正在接管真机，请稍候刷新…'
+        : state.released ? '已停止，真机接入已回收'
+        : state.teardown_error ? '宿主资源回收未完成：' + state.teardown_error
+        : '接管失败：' + (state.error || state.step || '未知');
+      const live = el('p', {class: (state.ok || state.released || state.taking_over) ? 'notice' : 'notice error', role:'status'}, liveText);
       area.append(propertyGroup('接管状态', live));
       if (context?.deployment_id && state.ok) {
         // 实时可达性来自状态端点（后端 ping 真机/隧道对端），比部署时快照更可信
@@ -914,8 +929,11 @@
           // 节点侧配置（网关邻居项/回程路由）的下发结果只在状态端点里：失败要让人看见；早于修复的部署如实提示
           const neighbors = item.node_neighbors || [];
           const failures = neighbors.concat(item.return_routes || []).filter(entry => entry.rc !== 0).length;
+          const unreachableHint = (item.mode || source.mode) === 'routed'
+            ? '已接管，但当前不可达（请检查宿主与真机互通及真机侧回程路由）'
+            : '已接管，但当前不可达（隧道可能断线，会自动重连）';
           let text = item.reachable ? '已接管，真机可达（' + (item.tunnel_remote || item.address) + '）'
-                                    : '已接管，但当前不可达（隧道可能断线，会自动重连）';
+                                    : unreachableHint;
           let error = !item.reachable;
           if (item.reachable && failures) {
             text += '；' + failures + ' 条节点侧配置（网关记录/回程路由）下发失败，节点经网关访问真机可能不通';
@@ -950,7 +968,7 @@
       address: '', mode: 'tunnel', x: 220 + realHosts().length * 40, y: 520});
     selected = 'rh-' + id; selectedLink = null; changed(); render();
   }
-  async function showCredentials() {
+  async function showCredentials(onChanged = null) {
     const body = el('div'), list = el('div'), feedback = el('div', {role:'status'});
     // 段零：隧道地址池（2026-12-11）——当前值、在用部署、重叠报告；有隧道部署在运行时后端拒绝修改
     const poolView = el('div'), poolEdit = el('div', {class:'form-grid'}), poolBar = el('div', {class:'actions'});
@@ -970,7 +988,7 @@
       P.replace(poolView,
         el('p', {class:'muted'}, '隧道模式的点对点地址从这个池里按 /30 分配，每台真机一个；缺省 ' + data.default + '。宿主与真机所在网络不要与它重叠。'),
         el('p', {}, '当前地址池：', el('b', {}, data.tunnel_pool), data.tunnel_pool === data.default ? el('span', {class:'muted'}, '（缺省值）') : null),
-        inUse.length ? el('p', {class:'notice'}, '正在使用（' + inUse.length + ' 个隧道部署）：' + inUse.map(item => '会话 ' + item.core_sid + '（' + item.name + '，' + item.tunnel_net + '）').join('、') + '。停止这些部署后才能修改。') : null,
+        inUse.length ? el('p', {class:'notice'}, '正在使用（' + inUse.length + ' 个隧道部署）：' + inUse.map(item => '会话 ' + item.core_sid + '（' + item.name + '，' + (item.tunnel_net || '分配中') + '）').join('、') + '。停止这些部署后才能修改。') : null,
         el('div', {role:'status'}, findings.length ? findings.map(finding => el('p', {class: finding.level === 'error' ? 'notice error' : 'notice'}, (finding.level === 'error' ? '需处理：' : '提醒：') + finding.message)) : el('p', {class:'muted'}, '重叠检查：未发现问题。')));
     }
     P.replace(poolBar, button('修改地址池', () => {
@@ -998,7 +1016,7 @@
             const created = await api('/realhosts/credentials/bootstrap', 'POST', {name:bName.value.trim(), address:bAddress.value.trim(), user:bUser.value.trim() || 'root', password:bPassword.value});
             bPassword.value = '';
             P.localMessage(feedback, '已把公钥装到 ' + created.address + '（' + (created.created ? '新建凭据' : '复用已有凭据') + '「' + created.name + '」），可以直接在真机属性里选它。');
-            load();
+            load(); if (typeof onChanged === 'function') onChanged();
           } catch (error) {bPassword.value = ''; P.localMessage(feedback, error.message, true);}
         }, true))),
       propertyGroup('方式 B · 只生成密钥对',
@@ -1008,14 +1026,14 @@
           try {
             const created = await api('/realhosts/credentials', 'POST', {name:name.value.trim(), address:address.value.trim()});
             P.localMessage(feedback, '已生成凭据「' + created.name + '」，点「查看公钥」获取安装命令。');
-            name.value = ''; address.value = ''; load();
+            name.value = ''; address.value = ''; load(); if (typeof onChanged === 'function') onChanged();
           } catch (error) {P.localMessage(feedback, error.message, true);}
         }, true))),
       feedback, list));
     // 凭据批量删除（2026-12-08）：勾选 + 一次确认；被活跃部署引用的凭据删除失败并保留
     const credentialBatch = P.batchDeleter({keyOf:item => item.name, labelOf:item => item.name,
       deleteOne:item => api('/realhosts/credentials/' + encodeURIComponent(item.name), 'DELETE'),
-      done:load,
+      done:() => { load(); if (typeof onChanged === 'function') onChanged(); },
       hint:'被活跃部署引用的凭据会被拒绝并保留；删除后引用它的真机需重新选择凭据。'});
     async function load() {
       try {
@@ -1025,7 +1043,7 @@
           const rows = items.map(item => {
             const drop = button('删除', async () => {
               if (!confirm('删除凭据“' + item.name + '”？被活跃部署引用时会拒绝。')) return;
-              try { await api('/realhosts/credentials/' + encodeURIComponent(item.name), 'DELETE'); P.notice('已删除'); load(); }
+              try { await api('/realhosts/credentials/' + encodeURIComponent(item.name), 'DELETE'); P.notice('已删除'); load(); if (typeof onChanged === 'function') onChanged(); }
               catch (error) { P.notice(error.message, true); }
             });
             return [credentialBatch.cell(item, renderRows), item.name, item.address || '—',

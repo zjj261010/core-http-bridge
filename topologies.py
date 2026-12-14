@@ -673,7 +673,15 @@ def snapshot_session(sid):
             state = live.get(host.get('name')) or {}
             host['takeover'] = {
                 k: state.get(k)
-                for k in ('ok', 'step', 'error', 'warnings', 'released')
+                for k in (
+                    'ok',
+                    'step',
+                    'error',
+                    'warnings',
+                    'released',
+                    'taking_over',
+                    'teardown_error',
+                )
                 if k in state
             }
     return result
