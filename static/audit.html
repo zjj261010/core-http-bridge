@@ -106,8 +106,8 @@ async function loadAudit() {
       var detail = e.target || '';
       var det = e.detail || {};
       var outHtml = '';
-      if (det.output) {
-        outHtml = '<div class="mono" style="white-space:pre-wrap;background:var(--console);color:var(--console-fg);padding:6px;border-radius:4px;margin-top:4px;font-size:11.5px;max-height:140px;overflow:auto">$ ' + esc(det.input || '') + '\n' + esc(det.output) + '</div>';
+      if (det.input || det.output) {
+        outHtml = '<div class="mono" style="white-space:pre-wrap;background:var(--console);color:var(--console-fg);padding:6px;border-radius:4px;margin-top:4px;font-size:11.5px;max-height:140px;overflow:auto">$ ' + esc(det.input || '') + (det.output ? '\n' + esc(det.output) : '') + '</div>';
       }
       var extra = Object.keys(det).filter(function(k) { return !['ok','input','output'].includes(k); })
         .map(function(k) { return k + '：' + Platform.describe(det[k]); }).join(' ');

@@ -578,3 +578,59 @@ class TestAsyncStreamsAndPty:
         finally:
             os.close(r_fd)
             os.close(w_fd)
+
+    def test_terminal_audit_strips_shell_prompts_and_next_cmd_echo(self, monkeypatch):
+        """终端留痕剥离末尾 bash/kali-zsh 提示符、提示符后逐字输入的下一条命令与 vcmd 断连尾巴。"""
+        from types import SimpleNamespace
+
+        import app as app_mod
+        import platform_db
+
+        recorded = []
+        monkeypatch.setattr(
+            app_mod,
+            'bridge',
+            SimpleNamespace(get_node=lambda sid, nid: (SimpleNamespace(name='chb-demo-1'), [], [])),
+        )
+        monkeypatch.setattr(
+            platform_db, 'write_audit', lambda action, **kw: recorded.append((action, kw))
+        )
+
+        flush, on_line, feed = app_mod._terminal_audit_hooks(1, 1)
+
+        # 1) bash 提示符 + 用户逐字符敲下一条命令（不换行）
+        on_line('ll')
+        feed('total 4\r\ndrwxr-xr-x 2 root root 4096 Dec 14 var/\r\n')
+        feed('\x1b[01;32mroot@chb-demo-1\x1b[00m:\x1b[01;34m/\x1b[00m# ')
+        for ch in 'ls':
+            feed(ch)
+        on_line('ls')  # flush 上一条 ll
+        assert recorded[-1][1]['input'] == 'll'
+        assert recorded[-1][1]['output'] == 'total 4\ndrwxr-xr-x 2 root root 4096 Dec 14 var/'
+
+        # 2) kali zsh 双行提示符（含 ZLE 重绘）
+        feed('bin  etc  var\r\n')
+        feed('\x1b[34m┌──(root㉿chb-demo-1)-[/]\x1b[0m\r\n')
+        feed('└─# \r└─# ')
+        on_line('cd /opt')  # flush 上一条 ls
+        assert recorded[-1][1]['input'] == 'ls'
+        assert recorded[-1][1]['output'] == 'bin  etc  var'
+
+        # 3) 无输出命令（仅提示符）→ output 为空串而非残余提示符
+        feed('root@chb-demo-1:/opt# ')
+        on_line('printf hi')
+        assert recorded[-1][1]['input'] == 'cd /opt'
+        assert recorded[-1][1]['output'] == ''
+
+        # 4) 无末尾换行的真实输出不得误删
+        feed('hi')
+        on_line('echo DONE')
+        assert recorded[-1][1]['input'] == 'printf hi'
+        assert recorded[-1][1]['output'] == 'hi'
+
+        # 5) 整行发送时 PTY 回显命令本身 + 断开时 vcmd 诊断尾巴均剥除
+        feed('echo DONE\r\nDONE\r\nroot@n1:/tmp/pycore.1/n1.conf#\r\n')
+        feed('vcmd[123]: 09:51:29 vcmd_ioerrorcb: i/o error\r\n')
+        flush()
+        assert recorded[-1][1]['input'] == 'echo DONE'
+        assert recorded[-1][1]['output'] == 'DONE'

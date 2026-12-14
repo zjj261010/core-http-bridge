@@ -2236,28 +2236,68 @@ async def import_topology(request: Request):
 # ===================================================================
 
 
+_TERM_ANSI_RE = re.compile(
+    r'\x1b\[[0-9;?]*[ -/]*[@-~]'  # CSI（颜色/光标/清行/bracketed paste 等）
+    r'|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)'  # OSC（窗口标题等）
+    r'|\x1b[()#][0-9A-Za-z]'  # 字符集切换（如 top 输出的 \x1b(B）
+    r'|\x1b[=>]'
+)
+_TERM_PROMPT_PATTERNS = (
+    # bash/sh 常见提示符：root@host:/path#、user@host:~$（后可跟用户正在敲的下一条命令）
+    re.compile(r'^[\w.-]+@[\w.-]+:[^\n]*[#$](?:\s.*)?$'),
+    # CentOS/RHEL 形态：[root@host dir]#
+    re.compile(r'^\[[\w.-]+@[\w.-]+\s+[^\]]+\][#$](?:\s.*)?$'),
+    # Kali zsh 双行提示符上行：┌──(root㉿host)-[/path]
+    re.compile(r'^┌──\([^)]+\)-\[[^\]]*\]$'),
+    # Kali zsh 双行提示符下行：└─# 或 └─$（后可跟 ZLE 重绘或下一条输入）
+    re.compile(r'^└─[#$](?:[\s\x08].*)?$'),
+)
+_TERM_BARE_PROMPT_RE = re.compile(r'^[#$%]\s*$')
+_TERM_VCMD_TAIL_RE = re.compile(r'^vcmd\[\d+\]:\s')
+
+
+def _is_terminal_prompt(line: str, *, allow_bare: bool = False) -> bool:
+    if any(pat.match(line) for pat in _TERM_PROMPT_PATTERNS):
+        return True
+    return allow_bare and bool(_TERM_BARE_PROMPT_RE.match(line))
+
+
 def _terminal_audit_hooks(session_id: int, node_id: int):
     """终端命令留痕钩子（设计 §8.1）：输入行与其后的输出配对入库。
 
     返回 (flush_cmd, on_line, feed_output)；netns 与 docker 两条终端路径共用。
-    输出按行缓冲(剥 ANSI), 直到下一命令输入 / Ctrl+C / 断开时 flush 上一条。
+    输出按完整行缓冲（剥 ANSI，保留未换行尾缓冲），直到下一命令输入 / Ctrl+C / 断开时
+    剥离末尾的 shell 提示符（含其后开始敲的下一条命令回显）与 vcmd 断连诊断后落库。
     交互式程序(top/vim)的输出归并不保证可读——演练"命令→结果"形态为准。
     """
-    import re as _re
-
-    ansi_re = _re.compile(r'\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[=>]')
     node_name = ''
     try:
         node, _ifaces, _links = bridge.get_node(session_id, node_id)
         node_name = node.name
     except Exception:
         pass
-    pending: dict = {'input': None, 'output': []}
+    pending: dict = {'input': None, 'output': [], 'partial': ''}
+
+    def _clean_output(cmd: str) -> str:
+        lines = list(pending['output'])
+        tail = pending['partial'].rsplit('\r', 1)[-1].strip()
+        if (
+            tail
+            and not _is_terminal_prompt(tail, allow_bare=True)
+            and not _TERM_VCMD_TAIL_RE.match(tail)
+        ):
+            lines.append(tail[:2000])
+        while lines and (_is_terminal_prompt(lines[-1]) or _TERM_VCMD_TAIL_RE.match(lines[-1])):
+            lines.pop()
+        # 整行发送/粘贴场景下 PTY 回显的命令自身若落在首行则去掉，避免与 "$ <cmd>" 重复
+        if lines and lines[0] == cmd:
+            lines.pop(0)
+        return '\n'.join(lines)[:2000]
 
     def flush_cmd():
         if not pending['input']:
             return
-        out = '\n'.join(pending['output'])[:2000]
+        out = _clean_output(pending['input'])
         try:
             import platform_db
 
@@ -2273,6 +2313,7 @@ def _terminal_audit_hooks(session_id: int, node_id: int):
             logger.exception('terminal audit failed')
         pending['input'] = None
         pending['output'] = []
+        pending['partial'] = ''
 
     def on_line(line: str):
         line = line.replace('\x7f', '').strip()
@@ -2280,10 +2321,16 @@ def _terminal_audit_hooks(session_id: int, node_id: int):
         if line:
             pending['input'] = line
             pending['output'] = []
+            pending['partial'] = ''
 
     def feed_output(chunk: str):
-        for ln in ansi_re.sub('', chunk.replace('\r', '')).split('\n'):
-            ln = ln.strip()
+        if not pending['input']:
+            return
+        cleaned = _TERM_ANSI_RE.sub('', chunk).replace('\x07', '').replace('\r\n', '\n')
+        parts = (pending['partial'] + cleaned).split('\n')
+        pending['partial'] = parts[-1][-4000:]
+        for seg in parts[:-1]:
+            ln = seg.rsplit('\r', 1)[-1].strip()
             if ln:
                 if sum(map(len, pending['output'])) < 4000:
                     pending['output'].append(ln[:2000])
