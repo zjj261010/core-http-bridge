@@ -574,6 +574,10 @@
   }
   function chooseNode(id) {
     if (!connect || !editable()) {selected = id; selectedLink = null; render(); return;}
+    if (isRealHost(canvasNodes().find(item => item.id === id))) {
+      P.notice('外部真机通过右侧属性面板选择「接入交换机」连接，不使用画布连线模式。', true);
+      return;
+    }
     if (firstEndpoint === null) {firstEndpoint = id; selected = id; selectedLink = null; render(); return;}
     if (firstEndpoint === id) {P.notice('请选择另一个节点；按 Esc 可取消连线。', true); return;}
     if (definition.links.some(l => [l.node1_id,l.node2_id].includes(firstEndpoint) && [l.node1_id,l.node2_id].includes(id))) {
@@ -927,11 +931,22 @@
       }
     }
   }
+  function nextRealHostNumber() {
+    const existing = realHosts();
+    const usedIds = new Set(existing.map(host => String(host.id || '')));
+    let n = Math.max(0, ...existing.map(host => {
+      const m = /^rh-(\d+)$/.exec(String(host.id || ''));
+      return m ? Number(m[1]) : 0;
+    })) + 1;
+    while (usedIds.has('rh-' + n)) n++;
+    return n;
+  }
   function addRealHost() {
     if (!editable()) return;
     definition.real_hosts ??= [];
-    const id = 'rh-' + (realHosts().length + 1);
-    definition.real_hosts.push({id, name: '真机 ' + (realHosts().length + 1), attach_node: undefined,
+    const n = nextRealHostNumber();
+    const id = 'rh-' + n;
+    definition.real_hosts.push({id, name: '真机 ' + n, attach_node: undefined,
       address: '', mode: 'tunnel', x: 220 + realHosts().length * 40, y: 520});
     selected = 'rh-' + id; selectedLink = null; changed(); render();
   }

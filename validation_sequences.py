@@ -773,17 +773,39 @@ def _run_engine(bridge, task, context, steps, requests):
                 )
         _freeze(task, context, failure, interrupted=False)
         return
+    # 执行前先持久化观测起点（与 legacy _run 对齐，避免中途重启丢 observation_start/cursor/run_id）
+    with repo.transaction() as connection:
+        connection.execute(
+            'UPDATE validation_tasks SET context=? WHERE task_id=?',
+            (_json(context), task['task_id']),
+        )
     models_step = validation_sequences_models(requests)
     catalog = validation_actions.catalog()
     resolver = _engine_resolver(catalog, models_step)
     runner = _engine_runner(bridge, task, context)
     context.setdefault('artifacts', [])
+    step_rows = {row['seq']: row for row in steps}
+    step_bodies = {row['seq']: json.loads(row['body']) for row in steps}
     baseline = time.monotonic()
-    results = action_executor.execute_sequence(models_step, resolver, context, runner)
-    for row, result in zip(steps, results):
-        body = json.loads(row['body'])
+
+    def _on_step_start(step):
+        seq = getattr(step, 'seq', None) if not isinstance(step, dict) else step.get('seq')
+        row = step_rows.get(seq)
+        if row is None:
+            return
+        body = step_bodies[seq]
+        body['started'] = time.time()
+        with repo.transaction() as connection:
+            _save_step(connection, row, 'running', body)
+
+    def _on_step_done(result):
+        nonlocal failure
+        row = step_rows.get(result.seq)
+        if row is None:
+            return
+        body = step_bodies[result.seq]
         body.update(
-            started=result.wall_start,
+            started=result.wall_start or body.get('started'),
             ended=result.wall_end,
             engine=True,
             result={
@@ -799,6 +821,16 @@ def _run_engine(bridge, task, context, steps, requests):
             _save_step(connection, row, result.actual, body)
         if result.actual != ae_SUCCESS and failure is None:
             failure = result.reason or f'step {result.seq} {result.actual}'
+
+    action_executor.execute_sequence(
+        models_step,
+        resolver,
+        context,
+        runner,
+        on_step_start=_on_step_start,
+        on_step_done=_on_step_done,
+        should_stop=_stop.is_set,
+    )
     context['observation_end'] = time.time()
     context['duration_total'] = round(time.monotonic() - baseline, 3)
     with repo.transaction() as connection:
@@ -806,7 +838,13 @@ def _run_engine(bridge, task, context, steps, requests):
             'UPDATE validation_tasks SET context=? WHERE task_id=?',
             (_json(context), task['task_id']),
         )
-    _freeze(task, context, failure or 'engine_done', interrupted=_stop.is_set())
+    interrupted = _stop.is_set()
+    _freeze(
+        task,
+        context,
+        failure or ('bridge_stopped' if interrupted else 'engine_done'),
+        interrupted=interrupted,
+    )
 
 
 def _probes(run_id):

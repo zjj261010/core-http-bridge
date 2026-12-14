@@ -17,6 +17,8 @@ ExecStart=<CORE_VENV>/bin/python -m uvicorn app:app --host 0.0.0.0 --port 8080
 Restart=on-failure
 RestartSec=3
 KillMode=control-group
+KillSignal=SIGTERM
+TimeoutStopSec=15
 # Environment=BRIDGE_VALIDATION_TOKEN=<现场凭据>
 # Environment=BRIDGE_VALIDATION_CALLBACK_URL=<数字平台接收端>
 

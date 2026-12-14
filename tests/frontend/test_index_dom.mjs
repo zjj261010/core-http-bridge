@@ -182,4 +182,20 @@ check('⑪ showCreateSessionModal 不引用 importText（原版潜伏 TypeError 
   assert.equal(els['createModal'].style.display, 'flex');
 });
 
-console.log(process.exitCode ? '\n存在失败项' : '\n全部通过（11 项）');
+check('⑫ switchTab(topologies) 透传 ?session= 参数且不依赖 URLSearchParams.size（Chrome 105-107 兼容）', () => {
+  const frame = document.getElementById('tabFrame');
+  const origHref = location.href;
+  const origDesc = Object.getOwnPropertyDescriptor(URLSearchParams.prototype, 'size');
+  try {
+    Object.defineProperty(URLSearchParams.prototype, 'size', {value: undefined, configurable: true});
+    location.href = 'http://localhost:8080/static/index.html?session=3#topologies';
+    frame.removeAttribute('data-src');
+    switchTab('topologies', true);
+    assert.equal(frame.getAttribute('data-src'), '/static/topologies.html?session=3');
+  } finally {
+    location.href = origHref;
+    if (origDesc) Object.defineProperty(URLSearchParams.prototype, 'size', origDesc);
+  }
+});
+
+console.log(process.exitCode ? '\n存在失败项' : '\n全部通过（12 项）');

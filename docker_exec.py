@@ -44,12 +44,12 @@ async def negotiate() -> str:
                 dmaj, dmin = (int(x) for x in daemon.split('.')[:2])
                 use = min(_CLIENT_API, (dmaj, dmin))
                 _API_PREFIX = f'/v{use[0]}.{use[1]}'
+                _negotiated = True
+                logger.info('docker API 前缀协商结果: %s', _API_PREFIX)
             else:
-                logger.warning('docker /version 返回 HTTP %s, API 前缀保持 %s', status, _API_PREFIX)
+                logger.warning('docker /version 返回 HTTP %s, API 前缀暂用 %s', status, _API_PREFIX)
         except Exception as e:
-            logger.warning('docker API 版本协商失败(%s), API 前缀保持 %s', e, _API_PREFIX)
-        _negotiated = True
-        logger.info('docker API 前缀协商结果: %s', _API_PREFIX)
+            logger.warning('docker API 版本协商失败(%s), API 前缀暂用 %s', e, _API_PREFIX)
         return _API_PREFIX
 
 
@@ -57,8 +57,11 @@ async def _request(method: str, path: str, body: bytes | None = None):
     """unix socket 上的裸 HTTP 请求（一次性连接，读完整响应）。"""
     reader, writer = await asyncio.open_unix_connection(DOCKER_SOCK)
     payload = body or b''
+    # /version 用于首次版本协商，必须无版本前缀：老 daemon（如麒麟 Docker 18.04，最高 1.37）
+    # 收到 /v1.44/version 会直接返回 400（client version too new）导致协商失败
+    target = path if path == '/version' else f'{_API_PREFIX}{path}'
     head = (
-        f'{method} {_API_PREFIX}{path} HTTP/1.1\r\n'
+        f'{method} {target} HTTP/1.1\r\n'
         'Host: docker\r\n'
         'Content-Type: application/json\r\n'
         f'Content-Length: {len(payload)}\r\n'

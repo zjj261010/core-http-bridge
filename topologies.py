@@ -688,15 +688,32 @@ def _signature(definition):
         for key in ('iface1', 'iface2'):
             if link.get(key):
                 link[key].pop('name', None)
+    # 真机段只纳入定义态字段，剥离 snapshot_session 注入的运行态 takeover 与画布坐标 x/y，
+    # 避免带真机想定 stop→start 未改定义也被误判变化而强行 superseded / 签发新 drill_id
+    real_hosts = [
+        {
+            k: h.get(k)
+            for k in (
+                'id',
+                'name',
+                'mode',
+                'address',
+                'attach_node',
+                'credential',
+                'ssh_user',
+                'forward_subnet',
+            )
+        }
+        for h in (definition.get('real_hosts') or [])
+        if isinstance(h, dict)
+    ]
     return delivery_state.digest(
         {
             'nodes': sorted(nodes, key=lambda n: n['id']),
             'links': sorted(links, key=lambda l: (l['node1_id'], l['node2_id'])),
             'options': definition.get('options') or {},
             'network_activity': definition.get('network_activity') or {},
-            'real_hosts': sorted(
-                definition.get('real_hosts') or [], key=lambda h: str(h.get('id'))
-            ),
+            'real_hosts': sorted(real_hosts, key=lambda h: str(h.get('id'))),
         }
     )
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -239,20 +240,26 @@ def root_reached(output: str) -> bool:
 
 def _timed(run_command, command, timeout):
     """单步限时（§六-1）：CORE node_command(wait=True) 同步阻塞无超时参数，
-    用线程池隔离——超时返回 (124, 标记) 且不再等待该线程（daemon 线程随进程回收）。"""
+    用真 daemon 线程隔离——超时返回 (124, 标记) 且进程退出时不被 atexit 阻塞。"""
     if not timeout:
         return run_command(command)
-    import concurrent.futures
+    done = threading.Event()
+    outcome: dict = {}
 
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    try:
-        future = pool.submit(run_command, command)
+    def _target():
         try:
-            return future.result(timeout=timeout)
-        except concurrent.futures.TimeoutError:
-            return 124, f'[step timeout after {timeout}s — 命令仍在节点运行，结果不再等待]'
-    finally:
-        pool.shutdown(wait=False)
+            outcome['value'] = run_command(command)
+        except Exception as exc:
+            outcome['error'] = exc
+        finally:
+            done.set()
+
+    threading.Thread(target=_target, name='action-step-timed', daemon=True).start()
+    if not done.wait(timeout=timeout):
+        return 124, f'[step timeout after {timeout}s — 命令仍在节点运行，结果不再等待]'
+    if 'error' in outcome:
+        raise outcome['error']
+    return outcome['value']
 
 
 def execute_step(
@@ -495,7 +502,17 @@ def _shquote(text):
     return "'" + text.replace("'", "'" + chr(92) + "''") + "'"
 
 
-def execute_sequence(steps, entries, context, run_command, *, clock=time.monotonic):
+def execute_sequence(
+    steps,
+    entries,
+    context,
+    run_command,
+    *,
+    clock=time.monotonic,
+    on_step_start=None,
+    on_step_done=None,
+    should_stop=None,
+):
     """序列推进（§六-3）：按 seq 升序；某步非 SUCCESS → 序列终止，
     剩余步 SKIPPED 带 reason（docx：某步失败序列终止，已执行步照传）。"""
     ordered = sorted(
@@ -504,22 +521,32 @@ def execute_sequence(steps, entries, context, run_command, *, clock=time.monoton
     results = []
     halted = None
     for step in ordered:
+        if should_stop is not None and should_stop():
+            break
         if halted is not None:
             name = getattr(step, 'action_name', None) or step.get('action_name')
             seq = getattr(step, 'seq', None) or step.get('seq')
-            results.append(
-                StepResult(seq, name, SKIP, 0, 0.0, '', [], f'前序失败被跳过（seq={halted}）')
-            )
+            result = StepResult(seq, name, SKIP, 0, 0.0, '', [], f'前序失败被跳过（seq={halted}）')
+            results.append(result)
+            if on_step_done is not None:
+                on_step_done(result)
             continue
         entry = entries(step)
         if entry is None:
             name = getattr(step, 'action_name', None) or step.get('action_name')
             seq = getattr(step, 'seq', None) or step.get('seq')
-            results.append(StepResult(seq, name, FAIL, -1, 0.0, '', [], '动作未配置映射'))
+            result = StepResult(seq, name, FAIL, -1, 0.0, '', [], '动作未配置映射')
+            results.append(result)
+            if on_step_done is not None:
+                on_step_done(result)
             halted = seq
             continue
+        if on_step_start is not None:
+            on_step_start(step)
         result = execute_step(step, entry, context, run_command, clock=clock)
         results.append(result)
+        if on_step_done is not None:
+            on_step_done(result)
         if result.actual == FAIL and result.action_name not in NON_HALTING_ACTIONS:
             # 仅 FAIL 终止序列（SKIPPED 是合法的非失败产出，不级联——2026-11-30 口径）。
             # 2026-12-01 演练修正：侦察类与提权失败「不阻断」——提权失败不等于无法影响服务

@@ -434,4 +434,50 @@ check('无真机的想定：零真机渲染、无接管示意', () => {
   passed++; console.log('✓ 停止会话后已回收状态：画布「未接管」+ 面板「已停止，真机接入已回收」');
 }
 
+// ── ⑬ 真机 ID 防撞：删除中间项后再新增不得产生重复 ID ──
+{
+  const btnText = node => findAll(node, item => item.tag === '#text').map(item => item.textContent).join('');
+  T.setDefinition({schema_version:2, name:'t9',
+    nodes:[{id:1, name:'s1', type:'switch', x:200, y:200}, {id:2, name:'h1', type:'host', x:400, y:200}],
+    links:[],
+    real_hosts:[{id:'rh-1', name:'真机 1', attach_node:1, address:'10.99.0.1', mode:'routed', x:220, y:480}]}, null, 'edit');
+  await settle();
+  T.addRealHost(); // rh-2
+  assert.deepEqual(T.realHosts().map(h => h.id), ['rh-1', 'rh-2']);
+  // 选中 rh-1 并点击「移除真机」
+  const rh1Btn = findAll(document.getElementById('app'), node => node.tag === 'button' &&
+    String(node.className).includes('real-host') && node._attrs?.['data-node-id'] === 'rh-rh-1')[0];
+  rh1Btn.click();
+  const removeBtn = findAll(document.getElementById('app'), node => node.tag === 'button' && btnText(node) === '移除真机')[0];
+  removeBtn.click();
+  assert.deepEqual(T.realHosts().map(h => h.id), ['rh-2']);
+  // 再新增必须跳过已占用的 rh-2 → 生成 rh-3，两台视图独立指向各自源对象
+  T.addRealHost();
+  assert.deepEqual(T.realHosts().map(h => h.id), ['rh-2', 'rh-3'], '删中间项再增真机 ID 重复：' + JSON.stringify(T.realHosts()));
+  const views = T.canvasNodes().filter(node => T.isRealHost(node));
+  assert.equal(views.length, 2);
+  assert.notEqual(views[0].id, views[1].id);
+  assert.notEqual(T.realHostSource(views[0]), T.realHostSource(views[1]));
+  passed++; console.log('✓ 真机 ID 防撞：删 rh-1 再增生成唯一 rh-3，不串台');
+}
+
+// ── ⑭ 连线模式拦截真机：不得把真机写入 definition.links ──
+{
+  const btnText = node => findAll(node, item => item.tag === '#text').map(item => item.textContent).join('');
+  T.setDefinition({schema_version:2, name:'t10',
+    nodes:[{id:1, name:'s1', type:'switch', x:200, y:200}, {id:2, name:'h1', type:'host', x:400, y:200}],
+    links:[],
+    real_hosts:[{id:'rh-1', name:'真机 1', attach_node:1, address:'10.99.0.1', mode:'routed', x:220, y:480}]}, null, 'edit');
+  await settle();
+  const connectBtn = findAll(document.getElementById('app'), node => node.tag === 'button' && btnText(node) === '连线')[0];
+  connectBtn.click();
+  const rhBtn = findAll(document.getElementById('app'), node => node.tag === 'button' && String(node.className).includes('real-host'))[0];
+  rhBtn.click();
+  const hostBtn = findAll(document.getElementById('app'), node => node.tag === 'button' && node._attrs?.['data-node-id'] === '2')[0];
+  hostBtn.click();
+  assert.equal(T.definition().links.length, 0, '连线模式不应允许将真机连入 links：' + JSON.stringify(T.definition().links));
+  assert(POOL.some(text => text.includes('不使用画布连线模式')), '拦截真机连线后未给出中文提示');
+  passed++; console.log('✓ 连线模式拦截真机：真机无法被连入 definition.links');
+}
+
 console.log('\n全部通过（' + passed + ' 项）');

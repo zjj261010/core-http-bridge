@@ -823,3 +823,64 @@ def test_es1427_doc_template_renders_and_decodes():
     code = base64.b64decode(m.group(1)).decode()
     compile(code, 'es1427_payload', 'exec')
     assert 'getRuntime' in code and '9200' in code
+
+
+def test_timed_normal_exception_and_timeout_does_not_block_process_exit():
+    """_timed 使用真 daemon 线程：正常回传、异常重抛、超时返回 124 且不阻塞 Python 进程退出。"""
+    import os
+    import subprocess
+    import time
+
+    import pytest
+
+    assert ae._timed(lambda cmd: (0, f'ok:{cmd}'), 'echo hi', 5) == (0, 'ok:echo hi')
+    with pytest.raises(RuntimeError, match='boom'):
+        ae._timed(lambda cmd: (_ for _ in ()).throw(RuntimeError('boom')), 'x', 5)
+
+    rc, out = ae._timed(lambda cmd: (time.sleep(0.5), (0, 'late'))[1], 'slow', 0.05)
+    assert rc == 124 and 'timeout' in out
+
+    # 子进程实证：底层命令阻塞 30s 超时后，进程必须立即退出而非卡死在 atexit
+    pkg_dir = os.path.dirname(os.path.abspath(ae.__file__))
+    probe = (
+        f'import sys, time; sys.path.insert(0, {pkg_dir!r}); '
+        'import action_executor as ae; '
+        'rc, _ = ae._timed(lambda c: (time.sleep(30), (0, ""))[1], "hang", 0.05); '
+        'assert rc == 124'
+    )
+    done = subprocess.run([sys.executable, '-c', probe], timeout=3, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+
+
+def test_execute_sequence_callbacks_and_should_stop():
+    """execute_sequence 支持 on_step_start / on_step_done / should_stop，不破坏默认调用。"""
+    entries = {
+        'DiscoverRemoteSystems': {'command_template': 'echo ok', 'success_judge': 'ok'},
+        'ServiceDiscovery': {'command_template': 'echo ok', 'success_judge': 'ok'},
+    }
+    steps = [
+        FakeStep(1, 'DiscoverRemoteSystems'),
+        FakeStep(2, 'ServiceDiscovery'),
+    ]
+    events = []
+    stop_flag = {'stop': False}
+
+    def on_start(step):
+        events.append(('start', step.seq))
+
+    def on_done(result):
+        events.append(('done', result.seq, result.actual))
+        if result.seq == 1:
+            stop_flag['stop'] = True
+
+    results = ae.execute_sequence(
+        steps,
+        lambda s: entries[s.action_name],
+        {},
+        lambda cmd, timeout=None: (0, 'ok'),
+        on_step_start=on_start,
+        on_step_done=on_done,
+        should_stop=lambda: stop_flag['stop'],
+    )
+    assert len(results) == 1 and results[0].seq == 1 and results[0].actual == ae.SUCCESS
+    assert events == [('start', 1), ('done', 1, ae.SUCCESS)]

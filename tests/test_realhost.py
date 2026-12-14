@@ -1557,6 +1557,104 @@ def test_attach_peers_skips_cascaded_switches():
     )
 
 
+def test_signature_ignores_realhost_runtime_takeover_and_coords():
+    """_signature 只看真机定义态字段：运行态 takeover 与画布坐标变化不改变签名，改定义必变。"""
+    import topologies
+
+    base = definition(real_hosts=[host(x=100, y=200)])
+    with_empty = definition(real_hosts=[host(x=500, y=600, takeover={})])
+    with_released = definition(
+        real_hosts=[host(x=100, y=200, takeover={'ok': False, 'step': None, 'released': True})]
+    )
+    assert topologies._signature(base) == topologies._signature(with_empty)
+    assert topologies._signature(base) == topologies._signature(with_released)
+    # 改业务定义字段必须触发签名变化
+    for field, val in (
+        ('address', '106.14.183.122'),
+        ('mode', 'routed'),
+        ('attach_node', 9),
+        ('forward_subnet', '10.0.12.0/24'),
+    ):
+        assert topologies._signature(base) != topologies._signature(
+            definition(real_hosts=[host(**{field: val})])
+        )
+
+
+def test_prepare_start_reuses_deployment_on_stop_start_with_realhost(monkeypatch):
+    """回归：带真机想定 stop→start 不改定义时沿用同一 deployment_id 与 drill_id，不误 superseded。"""
+    import types
+
+    from core.api.grpc import wrappers
+
+    import app
+    import core_adapter
+    import platform_db
+    import repository as repo
+    import topologies
+
+    platform_db.init()
+    monkeypatch.setattr(core_adapter, 'identities', lambda bridge: {'7': 'id-rh-stop-start'})
+    fake_session = types.SimpleNamespace(
+        id=7,
+        nodes={
+            1: wrappers.Node(
+                id=1,
+                name='s1',
+                type=wrappers.NodeType.SWITCH,
+                position=wrappers.Position(x=10, y=10),
+            )
+        },
+        links=[],
+        options={},
+    )
+    monkeypatch.setattr(app, 'bridge', types.SimpleNamespace(get_session=lambda sid: fake_session))
+    monkeypatch.setattr(rh, 'teardown', lambda states, sid=None: [])
+    monkeypatch.setattr(platform_db, 'subscribe_events', lambda sid: True)
+
+    drill1 = platform_db.issue_drill(7, identity='id-rh-stop-start')
+    repo.put(
+        'deployments',
+        'deploy-rh-keep',
+        {
+            'deployment_id': 'deploy-rh-keep',
+            'core_sid': 7,
+            'drill_id': drill1,
+            'status': 'defined',
+            'bindings': {},
+            'has_run': False,
+            'source': {
+                'schema_version': 2,
+                'name': 'topo-rh',
+                'nodes': [{'id': 1, 'name': 's1', 'type': 'switch', 'x': 10, 'y': 10}],
+                'links': [],
+                'options': {},
+                'real_hosts': [host(mode='routed')],
+            },
+        },
+    )
+    first = topologies.prepare_start(7)
+    topologies.state(7, 'running')
+    rec = topologies.for_session(7)
+    rec['realhost_state'] = [{'name': '真机-kali', 'ok': True, 'step': None, 'error': None}]
+    repo.put('deployments', rec['deployment_id'], rec)
+
+    # 未修改拓扑直接停止再启动 → 沿用同一逻辑部署与 drill_id
+    topologies.state(7, 'stopped')
+    second = topologies.prepare_start(7)
+    assert second['deployment_id'] == first['deployment_id'] == 'deploy-rh-keep'
+    assert second['drill_id'] == first['drill_id'] == drill1
+    assert repo.read('deployments', 'deploy-rh-keep')['status'] != 'superseded'
+
+    # 确实修改了真机地址再启动 → 应当 superseded 并签发新部署
+    cur = repo.read('deployments', 'deploy-rh-keep')
+    cur['source']['real_hosts'][0]['address'] = '106.14.183.122'
+    repo.put('deployments', 'deploy-rh-keep', cur)
+    third = topologies.prepare_start(7)
+    assert third['deployment_id'] != first['deployment_id']
+    assert third['drill_id'] != first['drill_id']
+    assert repo.read('deployments', 'deploy-rh-keep')['status'] == 'superseded'
+
+
 # ───────────── 同一台真机不得同时出现在两个会话里（2026-12-11 第五轮）─────────────
 
 

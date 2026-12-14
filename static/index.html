@@ -411,7 +411,8 @@ function switchTab(name, approved=false) {
     pageUrl.searchParams.delete('deployment');
     pageUrl.searchParams.delete('history');
   }
-  const src = TAB_SRC[name]+(tabQuery.size ? '?'+tabQuery : '');
+  const qs = tabQuery.toString();
+  const src = TAB_SRC[name]+(qs ? '?'+qs : '');
   if (!src) return;
   if (frame.getAttribute('data-src') !== src) {
     frame.contentWindow.location.replace(src + (src.includes('?')?'&':'?')+'embedded=1');

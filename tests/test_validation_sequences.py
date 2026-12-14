@@ -739,3 +739,113 @@ def test_mock_mode_full_flow_and_fallback(client, monkeypatch):
     monkeypatch.delenv('BRIDGE_VALIDATION_MOCK', raising=False)
     assert client.get('/api/v1/attack-sequences/never-seen?scenario_id=999').status_code == 404
     assert client.get('/api/v1/attack-sequences/never-seen?scenario_id=999').json()['code'] == 1001
+
+
+def test_run_engine_persists_steps_incrementally_and_honors_stop(monkeypatch):
+    """回归：_run_engine 执行前即落观测上下文，每步执行前后实时落库，收到 _stop 时保留已完成步。"""
+    import action_executor as ae
+
+    validation.initialize()
+    drill = platform_db.issue_drill(42, identity='session-engine')
+
+    def _seed_engine_task(task_id, seq_id):
+        s1 = {
+            'request': {
+                'seq': 1,
+                'action_name': 'DiscoverRemoteSystems',
+                'source_node': {'ip': '10.0.0.1', 'subnet': '10.0.0.0/24'},
+                'target_node': {'ip': '10.0.0.2', 'subnet': '10.0.0.0/24'},
+            }
+        }
+        s2 = {
+            'request': {
+                'seq': 2,
+                'action_name': 'ServiceDiscovery',
+                'source_node': {'ip': '10.0.0.1', 'subnet': '10.0.0.0/24'},
+                'target_node': {'ip': '10.0.0.2', 'subnet': '10.0.0.0/24'},
+            }
+        }
+        with repo.transaction() as connection:
+            connection.execute(
+                'INSERT INTO validation_tasks VALUES(?,?,?,?,?,?,?,?)',
+                (task_id, '42', seq_id, 'deploy-eng', 'executing', 'dig', '{}', time.time()),
+            )
+            connection.execute(
+                'INSERT INTO validation_steps VALUES(?,?,?,?)',
+                (task_id, 1, 'pending', json.dumps(s1)),
+            )
+            connection.execute(
+                'INSERT INTO validation_steps VALUES(?,?,?,?)',
+                (task_id, 2, 'pending', json.dumps(s2)),
+            )
+        with repo.connection() as connection:
+            rows = connection.execute(
+                'SELECT * FROM validation_steps WHERE task_id=? ORDER BY seq', (task_id,)
+            ).fetchall()
+        task = {'task_id': task_id, 'scenario_id': '42', 'sequence_id': seq_id}
+        ctx = {'drill_id': drill, 'source_id': 1, 'target_id': 2, 'target_ids': {'1': 2, '2': 2}}
+        reqs = [json.loads(r['body'])['request'] for r in rows]
+        return task, ctx, rows, reqs
+
+    monkeypatch.setattr(validation, '_same_runtime', lambda b, t, c: (None, {}))
+    monkeypatch.setattr(
+        validation,
+        '_engine_resolver',
+        lambda cat, ms: lambda st: {'command_template': 'echo ok', 'success_judge': 'ok'},
+    )
+    monkeypatch.setattr(
+        validation, '_engine_runner', lambda b, t, c: lambda cmd, timeout=None: (0, 'ok')
+    )
+
+    # 1) 逐步持久化：第 2 步开始执行时，DB 中第 1 步已是 SUCCESS、第 2 步已是 running、context 已落 observation_start
+    task1, ctx1, rows1, reqs1 = _seed_engine_task('task-eng-1', 'seq-eng-1')
+    mid_snapshot = {}
+    orig_exec_step = ae.execute_step
+
+    def spy_exec(step, entry, context, run_command, **kw):
+        if step.seq == 2:
+            with repo.connection() as connection:
+                mid_snapshot['steps'] = [
+                    (r['seq'], r['state'])
+                    for r in connection.execute(
+                        'SELECT seq,state FROM validation_steps WHERE task_id=? ORDER BY seq',
+                        (task1['task_id'],),
+                    )
+                ]
+                mid_snapshot['context'] = json.loads(
+                    connection.execute(
+                        'SELECT context FROM validation_tasks WHERE task_id=?', (task1['task_id'],)
+                    ).fetchone()['context']
+                )
+        return orig_exec_step(step, entry, context, run_command, **kw)
+
+    monkeypatch.setattr(ae, 'execute_step', spy_exec)
+    validation._stop.clear()
+    validation._run_engine(None, task1, ctx1, rows1, reqs1)
+    assert mid_snapshot['steps'] == [(1, 'SUCCESS'), (2, 'running')]
+    assert 'observation_start' in mid_snapshot['context']
+
+    # 2) 中途停机：第 1 步完成后触发 _stop，第 1 步永久保留 SUCCESS，第 2 步被 _freeze 标为 SKIPPED
+    task2, ctx2, rows2, reqs2 = _seed_engine_task('task-eng-2', 'seq-eng-2')
+
+    def stop_after_first(step, entry, context, run_command, **kw):
+        res = orig_exec_step(step, entry, context, run_command, **kw)
+        if step.seq == 1:
+            validation._stop.set()
+        return res
+
+    monkeypatch.setattr(ae, 'execute_step', stop_after_first)
+    try:
+        validation._stop.clear()
+        validation._run_engine(None, task2, ctx2, rows2, reqs2)
+    finally:
+        validation._stop.clear()
+    with repo.connection() as connection:
+        final_rows = [
+            (r['seq'], r['state'], json.loads(r['body']).get('reason'))
+            for r in connection.execute(
+                'SELECT seq,state,body FROM validation_steps WHERE task_id=? ORDER BY seq',
+                (task2['task_id'],),
+            )
+        ]
+    assert final_rows == [(1, 'SUCCESS', None), (2, 'SKIPPED', 'bridge_stopped')]

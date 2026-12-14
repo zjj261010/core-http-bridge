@@ -54,17 +54,23 @@ def test_negotiate_daemon_older_takes_daemon_cap():
     assert de._API_PREFIX == '/v1.37'
 
 
-def test_negotiate_version_endpoint_failure_keeps_fallback():
+def test_negotiate_version_endpoint_failure_keeps_fallback_and_retries():
     calls = []
     de._request = install_fake_request(calls, '500', b'{"message":"boom"}')
     assert asyncio.run(de.negotiate()) == '/v1.44'  # fallback 放行，不让现场打不开终端
+    assert de._negotiated is False  # 失败不永久锁死，下次打开终端允许重新协商
+    de._request = install_fake_request(calls, '200', b'{"ApiVersion":"1.37"}')
+    assert asyncio.run(de.negotiate()) == '/v1.37'
     assert de._negotiated is True
 
 
-def test_negotiate_connection_error_keeps_fallback():
+def test_negotiate_connection_error_keeps_fallback_and_retries():
     calls = []
     de._request = install_fake_request(calls, exc=OSError('sock unreachable'))
     assert asyncio.run(de.negotiate()) == '/v1.44'
+    assert de._negotiated is False
+    de._request = install_fake_request(calls, '200', b'{"ApiVersion":"1.37"}')
+    assert asyncio.run(de.negotiate()) == '/v1.37'
     assert de._negotiated is True
 
 
@@ -122,7 +128,53 @@ def test_create_exec_uses_negotiated_prefix(monkeypatch):
         await de.create_exec('c1', ['bash'])
 
     asyncio.run(scenario())
+    assert sent[0].startswith(b'GET /version HTTP/1.1\r\n')
     assert any(s.startswith(b'POST /v1.37/containers/c1/exec') for s in sent)
+
+
+def test_negotiate_against_docker_1804_rejects_v144_version(monkeypatch):
+    """回归（麒麟 Docker 18.04，最高 API 1.37）：/v1.44/* 会被拒 400，唯有无前缀 GET /version 才通。"""
+    sent = []
+
+    class _Docker1804Writer(_FakeWriter):
+        def __init__(self, reader):
+            super().__init__()
+            self._reader = reader
+
+        def write(self, data):
+            sent.append(data)
+            line = data.split(b'\r\n', 1)[0]
+            target = line.split()[1]
+            if target == b'/version':
+                body = b'{"ApiVersion":"1.37"}'
+                resp = b'HTTP/1.1 200 OK\r\nContent-Length: 21\r\n\r\n' + body
+            elif target == b'/v1.37/containers/c1/exec':
+                body = b'{"Id":"kylin-eid"}\n'
+                resp = b'HTTP/1.1 201 Created\r\nContent-Length: 19\r\n\r\n' + body
+            else:
+                body = b'{"message":"client version 1.44 is too new. Maximum supported API version is 1.37"}'
+                resp = (
+                    b'HTTP/1.1 400 Bad Request\r\nContent-Length: '
+                    + str(len(body)).encode()
+                    + b'\r\n\r\n'
+                    + body
+                )
+            self._reader.feed_data(resp)
+            self._reader.feed_eof()
+
+    async def scenario():
+        async def fake_open(sock, **kw):
+            reader = asyncio.StreamReader()
+            return reader, _Docker1804Writer(reader)
+
+        monkeypatch.setattr('asyncio.open_unix_connection', fake_open)
+        return await de.create_exec('c1', ['bash'])
+
+    assert asyncio.run(scenario()) == 'kylin-eid'
+    assert sent[0].startswith(b'GET /version HTTP/1.1\r\n')
+    assert sent[1].startswith(b'POST /v1.37/containers/c1/exec HTTP/1.1\r\n')
+    assert de._API_PREFIX == '/v1.37'
+    assert de._negotiated is True
 
 
 def test_create_exec_non_201_raises():
