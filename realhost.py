@@ -22,9 +22,13 @@ from __future__ import annotations
 import ipaddress
 import re
 import subprocess
+import threading
 from dataclasses import dataclass, field
 
 from fastapi import APIRouter, HTTPException
+
+# 序列化并发真机接管的 tun 序号分配与宿主接管，与 topologies.mutation_lock 独立避免阻塞全站编辑
+_takeover_lock = threading.Lock()
 
 MODES = ('tunnel', 'routed')
 CHAIN = 'DRILL_REALHOST'  # iptables 自定义链（与 Docker 规则区隔离）
@@ -805,8 +809,28 @@ def current_pool() -> str:
     return saved or DEFAULT_TUNNEL_BASE
 
 
+# 回收时"对象本就不存在"的命令输出片段：属于幂等重放的正常结果，不算失败
+_ABSENT_MARKERS = (
+    'not loaded',
+    'not found',
+    'does not exist',
+    'cannot find device',
+    'no such process',
+    'no chain/target/match',
+)
+
+
+def _is_critical_teardown(cmd: list[str]) -> bool:
+    return cmd[:2] == ['systemctl', 'stop'] or cmd[:3] == ['ip', 'link', 'del']
+
+
+def _is_absent_output(output: str) -> bool:
+    low = (output or '').lower()
+    return any(marker in low for marker in _ABSENT_MARKERS)
+
+
 def active_deployments() -> list[dict]:
-    """仍占着宿主侧资源的真机部署：running，或 stopped 但还没回收（状态未标 released）。
+    """仍占着宿主侧资源的真机部署：running（含正在接管占位），或 stopped 但还没回收（状态未标 released）。
 
     已回收的不算——它们的 veth、隧道、规则都已清掉，不再占用接入网段与隧道序号。
     """
@@ -819,7 +843,7 @@ def active_deployments() -> list[dict]:
         states = [
             s
             for s in record.get('realhost_state') or []
-            if 'veth_host' in s and not s.get('released')
+            if ('veth_host' in s or s.get('taking_over')) and not s.get('released')
         ]
         if states:
             out.append({**record, 'realhost_state': states})
@@ -1302,6 +1326,28 @@ def preflight(p: Plan, core_sid: int | None = None) -> tuple[str | None, list[st
     return ('；'.join(errors) if errors else None), warnings
 
 
+def takeover_placeholders(definition: dict, hosts: list[dict]) -> list[dict]:
+    """在释放 topologies.mutation_lock 跑慢接管前写入占位，确保并发部署/改池立即被冲突检查拦截。"""
+    out = []
+    for host in hosts or []:
+        subnet = host.get('forward_subnet') or forward_subnet_for(
+            definition, host.get('attach_node')
+        )
+        out.append(
+            {
+                'id': host.get('id'),
+                'name': host.get('name'),
+                'mode': host.get('mode', 'tunnel'),
+                'address': host.get('address'),
+                'forward_subnet': subnet,
+                'taking_over': True,
+                'ok': False,
+                'released': False,
+            }
+        )
+    return out
+
+
 def takeover(
     definition: dict, hosts: list[dict], core_sid: int, node_command=None, live: list | None = None
 ) -> list[dict]:
@@ -1314,6 +1360,13 @@ def takeover(
     隧道序号在全宿主范围内分配（used_indexes）；每台真机动手前先做预检（preflight），预检不过
     的只记失败、不碰宿主。地址池与已占序号用到时才读——声明阶段就不成立的真机不产生宿主命令。
     """
+    with _takeover_lock:
+        return _takeover_locked(definition, hosts, core_sid, node_command=node_command, live=live)
+
+
+def _takeover_locked(
+    definition: dict, hosts: list[dict], core_sid: int, node_command=None, live: list | None = None
+) -> list[dict]:
     import platform_db
 
     pool, used, taken = current_pool(), None, set()
@@ -1399,35 +1452,54 @@ def _state_to_plan(state: dict) -> Plan:
 
 
 def teardown(states: list[dict], core_sid: int | None = None) -> list[dict]:
-    """回收入口：倒序容忍执行。链非空（另有真机在用）时保留链与 jump。"""
+    """回收入口：倒序容忍已不存在对象；但关键释放命令（停单元/删 veth）超时或真实失败时如实回报 ok=False。"""
     results = []
     for state in reversed(states or []):
         if 'veth_host' not in state:
             continue
         p = _state_to_plan(state)
-        errors = []
+        ignored = []
+        failed = []
         for cmd in teardown_cmds(p):
-            rc, out = _run(cmd)
+            label = ' '.join(cmd[:4])
+            try:
+                rc, out = _run(cmd)
+            except (subprocess.SubprocessError, OSError) as exc:
+                msg = f'{label}: {exc}'
+                if _is_critical_teardown(cmd):
+                    failed.append(msg)
+                else:
+                    ignored.append(msg)
+                continue
             if rc:
-                errors.append(' '.join(cmd[:4]) + ': ' + (out or f'exit {rc}'))
+                msg = label + ': ' + (out or f'exit {rc}')
+                if _is_critical_teardown(cmd) and not _is_absent_output(out):
+                    failed.append(msg)
+                else:
+                    ignored.append(msg)
         import os
 
-        if p.script and os.path.isfile(p.script):
+        if not failed and p.script and os.path.isfile(p.script):
             try:
                 os.remove(p.script)
             except OSError:
                 pass
-        results.append({'name': p.name, 'ok': True, 'ignored': errors})
-        _audit('realhost.teardown', p, ok=True)
+        ok = not failed
+        entry = {'name': p.name, 'ok': ok, 'ignored': ignored}
+        if failed:
+            entry['errors'] = failed
+        results.append(entry)
+        _audit('realhost.teardown', p, ok=ok, **({'errors': failed} if failed else {}))
     return results
 
 
-def restore(channel_for=None) -> list[dict]:
+def restore(channel_for=None, live_sessions: set[int] | None = None) -> list[dict]:
     """bridge 启动时对活跃部署幂等重建接管（命令可重入，重复执行无副作用）。
 
     channel_for: 可选，(core_sid) -> 节点命令通道。提供时对 running 的部署把节点侧配置
     （网关邻居项 + 回程路由）重放一遍并写回部署记录——早于修复的部署重启即被修复；网关 veth
     若被重建换了 MAC，节点里的永久邻居项也随之更正。
+    live_sessions: 可选，当前 CORE 中仍存活的会话号集合；提供时跳过已消失会话避免建出孤儿 veth。
     下发对象按启动后的实时链路定位（live_links），回读不到时退回部署记录里的定义。
     已随会话回收的状态（released）一律跳过：宿主侧已清干净，重新 ensure 会把隧道单元拉起来、
     留下悬空 veth，真机上还会重新出现指向已停会话网段的路由（2026-12-11 实测）。
@@ -1438,6 +1510,8 @@ def restore(channel_for=None) -> list[dict]:
     restored = []
     for record in repo.read('deployments').values():
         if record.get('status') not in ('running', 'stopped') or not record.get('realhost_state'):
+            continue
+        if live_sessions is not None and record.get('core_sid') not in live_sessions:
             continue
         if platform_db.drill_status(record.get('drill_id')) not in (None, 'active'):
             continue
@@ -1471,6 +1545,18 @@ def restore(channel_for=None) -> list[dict]:
     return restored
 
 
+def _ensure_forward_jump() -> bool:
+    """确认 FORWARD → DRILL_REALHOST 入口仍在；若因 Docker 重启丢失则幂等插回首位。"""
+    try:
+        rc, _ = _run(['iptables', '-w', '-C', 'FORWARD', '-j', CHAIN])
+        if rc == 0:
+            return True
+        rc, _ = _run(['iptables', '-w', '-I', 'FORWARD', '1', '-j', CHAIN])
+        return rc == 0
+    except (subprocess.SubprocessError, OSError):
+        return False
+
+
 def status(deployment_id: str) -> list[dict]:
     """接管状态查询（含实时可达探测），供 GET /deployments/{id}/realhosts。"""
     import repository as repo
@@ -1483,11 +1569,13 @@ def status(deployment_id: str) -> list[dict]:
     for state in record.get('realhost_state') or []:
         item = dict(state)
         item['active'] = active
-        item['reachable'] = (
-            reachable(_state_to_plan(state))
-            if active and state.get('ok') and 'veth_host' in state
-            else False
-        )
+        if active and state.get('ok') and 'veth_host' in state:
+            p = _state_to_plan(state)
+            # routed 模式无后台 heal 循环：查状态时顺带校验 FORWARD 入口，丢失即补回，补不回则判不可达
+            forward_ok = True if p.mode != 'routed' else _ensure_forward_jump()
+            item['reachable'] = forward_ok and reachable(p)
+        else:
+            item['reachable'] = False
         out.append(item)
     return out
 
@@ -1532,23 +1620,25 @@ def put_settings(body: dict):
     """
     import platform_db
     import repository as repo
+    import topologies
 
     try:
         pool = validate_pool((body or {}).get('tunnel_pool'))
     except RealhostError as error:
         raise HTTPException(400, str(error)) from error
-    old = current_pool()
-    if pool != old and (users := tunnel_users()):
-        raise HTTPException(
-            409,
-            '有隧道部署正在使用当前地址池，请先停止：'
-            + '、'.join(f'会话 {u["core_sid"]}（{u["name"]}）' for u in users),
-        )
-    if pool != old:
-        repo.put('realhost_settings', 'tunnel', {'tunnel_pool': pool, 'updated_at': repo.now()})
-        platform_db.write_audit(
-            'realhost.settings', name='tunnel_pool', detail={'old': old, 'new': pool}
-        )
+    with topologies.mutation_lock:
+        old = current_pool()
+        if pool != old and (users := tunnel_users()):
+            raise HTTPException(
+                409,
+                '有隧道部署正在使用当前地址池，请先停止：'
+                + '、'.join(f'会话 {u["core_sid"]}（{u["name"]}）' for u in users),
+            )
+        if pool != old:
+            repo.put('realhost_settings', 'tunnel', {'tunnel_pool': pool, 'updated_at': repo.now()})
+            platform_db.write_audit(
+                'realhost.settings', name='tunnel_pool', detail={'old': old, 'new': pool}
+            )
     return {'ok': True, 'data': {**_settings_view(pool, old), 'previous': old}}
 
 

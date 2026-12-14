@@ -2,7 +2,6 @@
 
 import copy
 import json
-import shlex
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
@@ -153,6 +152,18 @@ def update(draft_id: str, body: dict):
 def publish(draft_id: str, body: dict):
     import target_admin as ta
 
+    # 在 SQLite BEGIN IMMEDIATE 写事务外预先执行 docker image inspect，避免外部子进程占死全局写锁
+    preview = get(draft_id)['data']
+    prefetched: dict[str, str | None] = {}
+    if preview['kind'] == 'target':
+        ref = (preview.get('body') or {}).get('image_ref')
+        if ref:
+            prefetched[ref] = ta._inspect_image_id(ref)
+    elif (preview.get('body') or {}).get('runtime_type') == 'docker':
+        ref = (preview.get('body') or {}).get('image_tag')
+        if ref:
+            prefetched[ref] = ta._inspect_image_id(ref)
+
     with ta._store_lock, repo.transaction():
         draft = get(draft_id)['data']
         if draft['status'] != 'draft' or body.get('revision') != draft['revision']:
@@ -166,8 +177,8 @@ def publish(draft_id: str, body: dict):
         if draft['kind'] == 'target':
             payload = draft['body']
             ref = payload['image_ref']
-            actual, code = ta._docker('image inspect --format {{.Id}} ' + shlex.quote(ref), 30)
-            if code or actual.strip() != payload['image_digest']:
+            actual = prefetched[ref] if ref in prefetched else ta._inspect_image_id(ref)
+            if not actual or actual != payload['image_digest']:
                 raise HTTPException(409, '镜像 ID 已变化，发布前请刷新草稿')
             published = repo.publish('target', draft['name'], payload)
             versions.materialize(draft['name'], published)
@@ -180,7 +191,9 @@ def publish(draft_id: str, body: dict):
             repo.put('manifests', draft['name'], manifest)
         else:
             try:
-                published = versions.template(draft['name'], draft['body'])
+                published = versions.template(
+                    draft['name'], draft['body'], image_digests=prefetched
+                )
             except ValueError as e:
                 raise HTTPException(400, str(e))
             repo.put('instances', draft['name'], published)

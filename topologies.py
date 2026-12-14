@@ -209,6 +209,8 @@ def validate(definition, pin=True, *, check_local=False):
     import network_activity
 
     if definition.get('format') == 'core-xml':
+        if definition.get('real_hosts'):
+            raise ValueError('原生 XML 想定暂不支持配置外部真机（real_hosts）')
         import xml.etree.ElementTree as ET
 
         try:
@@ -460,28 +462,89 @@ def _deployment_removable(d) -> bool:
     return platform_db.drill_status(d.get('drill_id')) in (None, 'closed', 'interrupted')
 
 
+def _has_unreleased_realhost(d) -> bool:
+    if not isinstance(d, dict):
+        return False
+    return any('veth_host' in s and not s.get('released') for s in (d.get('realhost_state') or []))
+
+
+def _teardown_states(states, sid):
+    """回收部署中的真机宿主资源，按逐项回收结果更新 released 标记；返回 (updated_states, all_released)。"""
+    if not states:
+        return states, True
+    if not any('veth_host' in s and not s.get('released') for s in states):
+        return [dict(s, ok=False, released=True) for s in states], True
+    try:
+        import realhost
+
+        results = realhost.teardown(states, sid)
+    except Exception as error:
+        __import__('app').logger.warning('realhost teardown failed for session %s: %s', sid, error)
+        updated = [
+            dict(s, ok=False, released=False, teardown_error=str(error)[:200])
+            if 'veth_host' in s and not s.get('released')
+            else dict(s, ok=False, released=True)
+            for s in states
+        ]
+        return updated, False
+    by_name = {r.get('name'): r for r in (results or []) if isinstance(r, dict)}
+    updated = []
+    all_ok = True
+    for s in states:
+        if 'veth_host' not in s or s.get('released'):
+            updated.append(dict(s, ok=False, released=True))
+            continue
+        res = by_name.get(s.get('name'))
+        if res is not None and res.get('ok') is False:
+            all_ok = False
+            err_msg = '；'.join(res.get('errors') or []) or '宿主资源回收未完成'
+            updated.append(dict(s, ok=False, released=False, teardown_error=err_msg[:300]))
+        else:
+            entry = dict(s, ok=False, released=True)
+            entry.pop('teardown_error', None)
+            updated.append(entry)
+    return updated, all_ok
+
+
 @router.delete('/deployments/{deployment_id}')
 def delete_deployment(deployment_id: str):
-    d = repo.read('deployments', deployment_id)
-    if not d:
-        raise HTTPException(404, '部署记录不存在')
-    if not _deployment_removable(d):
-        raise HTTPException(409, '部署仍活跃（演练未关闭），不能删除历史记录')
-    repo.remove('deployments', deployment_id)
-    platform_db.write_audit('deployment.history.delete', deployment_id=deployment_id)
-    return {'ok': True, 'data': {'removed': deployment_id}}
+    with mutation_lock:
+        d = repo.read('deployments', deployment_id)
+        if not d:
+            raise HTTPException(404, '部署记录不存在')
+        if not _deployment_removable(d):
+            raise HTTPException(409, '部署仍活跃（演练未关闭），不能删除历史记录')
+        if _has_unreleased_realhost(d):
+            updated, all_ok = _teardown_states(d['realhost_state'], d.get('core_sid'))
+            d['realhost_state'] = updated
+            if not all_ok:
+                repo.put('deployments', deployment_id, d)
+                raise HTTPException(
+                    409, '该部署的真机宿主资源尚未回收成功，暂不能删除历史记录（请先清理宿主资源）'
+                )
+        repo.remove('deployments', deployment_id)
+        platform_db.write_audit('deployment.history.delete', deployment_id=deployment_id)
+        return {'ok': True, 'data': {'removed': deployment_id}}
 
 
 @router.post('/deployments/prune')
 def prune_deployments():
-    """一键清理全部可删的部署历史（终态/演练已关闭）——返回删除清单"""
-    removed = []
-    for d in list(repo.read('deployments').values()):
-        if _deployment_removable(d):
+    """一键清理全部可删的部署历史（终态/演练已关闭）——未回收真机资源的记录先回收，失败则保留台账。"""
+    with mutation_lock:
+        removed = []
+        for d in list(repo.read('deployments').values()):
+            if not _deployment_removable(d):
+                continue
+            if _has_unreleased_realhost(d):
+                updated, all_ok = _teardown_states(d['realhost_state'], d.get('core_sid'))
+                d['realhost_state'] = updated
+                if not all_ok:
+                    repo.put('deployments', d['deployment_id'], d)
+                    continue
             repo.remove('deployments', d['deployment_id'])
             removed.append(d['deployment_id'])
-    platform_db.write_audit('deployment.history.prune', count=len(removed))
-    return {'ok': True, 'data': {'removed': removed, 'kept': len(repo.read('deployments'))}}
+        platform_db.write_audit('deployment.history.prune', count=len(removed))
+        return {'ok': True, 'data': {'removed': removed, 'kept': len(repo.read('deployments'))}}
 
 
 def for_session(sid):
@@ -617,40 +680,43 @@ def snapshot_session(sid):
 
 
 def state(sid, status):
-    drill = platform_db.get_active_drill(sid)
-    for d in repo.read('deployments').values():
-        if d.get('drill_id') == drill:
-            # 真机接管随会话终止回收（closed/stopped/superseded 都经此），失败只记日志
-            if status in ('closed', 'stopped', 'superseded', 'interrupted') and d.get(
-                'realhost_state'
-            ):
-                try:
-                    import realhost
-
-                    realhost.teardown(d['realhost_state'], sid)
-                except Exception as error:
-                    __import__('app').logger.warning(
-                        'realhost teardown failed for session %s: %s', sid, error
+    with mutation_lock:
+        drill = platform_db.get_active_drill(sid)
+        targets = [d for d in repo.read('deployments').values() if d.get('drill_id') == drill]
+        if not targets:
+            return
+        # 宿主回收（可能涉及 systemctl stop）在 SQLite 写事务外执行，按逐项结果决定是否标记 released
+        teardown_updates = {}
+        if status in ('closed', 'stopped', 'superseded', 'interrupted'):
+            for d in targets:
+                if d.get('realhost_state'):
+                    updated, _ = _teardown_states(d['realhost_state'], sid)
+                    teardown_updates[d['deployment_id']] = updated
+        with repo.transaction():
+            for orig in targets:
+                d = repo.read('deployments', orig['deployment_id'])
+                if not d:
+                    continue
+                if orig['deployment_id'] in teardown_updates:
+                    d['realhost_state'] = teardown_updates[orig['deployment_id']]
+                d['status'] = status
+                if status == 'running':
+                    d['validation_epoch'] = repo.identifier('run')
+                    d.pop('network_activity_start', None)
+                if status == 'running' and not d.get('has_run'):
+                    execution = snapshot_session(sid)
+                    d.update(
+                        has_run=True,
+                        source=execution,
+                        snapshot=execution,
+                        execution_definition=execution,
+                        bindings=copy.deepcopy(bindings(sid)),
                     )
-                d['realhost_state'] = [
-                    dict(s, ok=False, released=True) for s in d['realhost_state']
-                ]
-            d['status'] = status
-            if status == 'running':
-                d['validation_epoch'] = repo.identifier('run')
-                d.pop('network_activity_start', None)
-            if status == 'running' and not d.get('has_run'):
-                execution = snapshot_session(sid)
-                d.update(
-                    has_run=True,
-                    source=execution,
-                    snapshot=execution,
-                    execution_definition=execution,
-                    bindings=copy.deepcopy(bindings(sid)),
-                )
-                if d.get('native_xml'):
-                    d['native_xml'] = __import__('native_xml').export(__import__('app').bridge, sid)
-            repo.put('deployments', d['deployment_id'], d)
+                    if d.get('native_xml'):
+                        d['native_xml'] = __import__('native_xml').export(
+                            __import__('app').bridge, sid
+                        )
+                repo.put('deployments', d['deployment_id'], d)
 
 
 def _signature(definition):
@@ -737,12 +803,17 @@ def prepare_start(sid):
         ) != _signature(definition)
         if current.get('has_run') and not changed:
             return current
+        superseded_states = None
+        if changed and _has_unreleased_realhost(current):
+            superseded_states, _ = _teardown_states(current['realhost_state'], sid)
         with repo.transaction() as c:
             if changed:
                 row = c.execute(
                     'SELECT identity FROM drills WHERE drill_id=?', (current['drill_id'],)
                 ).fetchone()
                 old = current
+                if superseded_states is not None:
+                    old['realhost_state'] = superseded_states
                 old['status'] = 'superseded'
                 repo.put('deployments', old['deployment_id'], old)
                 platform_db.unsubscribe_events(sid)
@@ -976,23 +1047,24 @@ def deployments():
 
 @router.post('/deployments/{deployment_id}/redeploy', status_code=201)
 def redeploy(deployment_id: str):
-    d = repo.read('deployments', deployment_id)
-    if not d:
-        raise HTTPException(404, '部署不存在')
-    if d.get('native_xml'):
-        import app
-        import native_xml
+    with mutation_lock:
+        d = repo.read('deployments', deployment_id)
+        if not d:
+            raise HTTPException(404, '部署不存在')
+        if d.get('native_xml'):
+            import app
+            import native_xml
 
-        response = native_xml.load(app.bridge, d['native_xml'])
-        if not response['result']:
-            raise HTTPException(400, 'XML 快照重新部署失败')
-        return {'ok': True, 'data': repo.read('deployments', response['deployment_id'])}
-    return {
-        'ok': True,
-        'data': deploy_definition(
-            d.get('source') or d['snapshot'], d.get('topology_id'), d.get('revision')
-        ),
-    }
+            response = native_xml.load(app.bridge, d['native_xml'])
+            if not response['result']:
+                raise HTTPException(400, 'XML 快照重新部署失败')
+            return {'ok': True, 'data': repo.read('deployments', response['deployment_id'])}
+        return {
+            'ok': True,
+            'data': deploy_definition(
+                d.get('source') or d['snapshot'], d.get('topology_id'), d.get('revision')
+            ),
+        }
 
 
 @router.post('/deployments/{deployment_id}/draft', status_code=201)

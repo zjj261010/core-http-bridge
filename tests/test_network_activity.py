@@ -307,3 +307,36 @@ def test_docker_namespace_rejects_a_host_network_container(monkeypatch):
     )
     with pytest.raises(ValueError, match='独立的网络命名空间'):
         network._bind_docker_namespace('node1', {'name': 'node1', 'pid': 42})
+
+
+def test_network_stop_releases_global_lock_before_waiting():
+    """stop() 在锁外执行 run.stop()，等待期间不阻塞其他会话获取 _lock。"""
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+    lock_free = {'ok': False}
+
+    class SlowRun:
+        drill = 'd-slow'
+
+        def stop(self):
+            entered.set()
+            release.wait(2)
+
+    with network._lock:
+        network._runs[99] = SlowRun()
+
+    t = threading.Thread(target=network.stop, args=(99,))
+    t.start()
+    try:
+        assert entered.wait(1), 'run.stop 未进入'
+        got = network._lock.acquire(blocking=False)
+        if got:
+            lock_free['ok'] = True
+            network._lock.release()
+    finally:
+        release.set()
+        t.join(2)
+    assert lock_free['ok'] is True
+    assert 99 not in network._runs

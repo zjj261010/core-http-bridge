@@ -3,6 +3,7 @@
 import contextlib
 import hashlib
 import json
+import os
 import shutil
 import threading
 import time
@@ -34,6 +35,15 @@ CREATE TABLE IF NOT EXISTS schema_migrations(name TEXT PRIMARY KEY,applied_at TE
 """
 
 _schema_lock = threading.RLock()
+_initialized_key: tuple[str, int] | None = None
+
+
+def _db_file_key(path: str) -> tuple[str, int] | None:
+    abs_path = os.path.abspath(path)
+    try:
+        return (abs_path, os.stat(abs_path).st_ino)
+    except OSError:
+        return None
 
 
 def _history_indexes(connection):
@@ -59,65 +69,82 @@ def _history_indexes(connection):
 
 
 def initialize():
+    global _initialized_key
+    was_init = platform_db._initialized
     platform_db.init()
     if database.current(platform_db.DB_PATH):
         return
-    with _schema_lock, database.connection(platform_db.DB_PATH) as c:
-        table = c.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
-        ).fetchone()
-        if (
-            table
-            and c.execute("SELECT 1 FROM schema_migrations WHERE name='plan-closure-v1'").fetchone()
-        ):
-            _history_indexes(c)
+    key = _db_file_key(platform_db.DB_PATH)
+    if was_init and key is not None and key == _initialized_key:
+        return
+    with _schema_lock:
+        key = _db_file_key(platform_db.DB_PATH)
+        if was_init and key is not None and key == _initialized_key:
             return
-        c.executescript(_SCHEMA)
-        columns = {r[1] for r in c.execute('PRAGMA table_info(revisions)')}
-        if 'publication_state' not in columns:
-            c.execute(
-                "ALTER TABLE revisions ADD COLUMN publication_state TEXT NOT NULL DEFAULT 'published' CHECK(publication_state='published')"
-            )
-        c.execute(
-            "CREATE TRIGGER IF NOT EXISTS published_immutable_update BEFORE UPDATE ON revisions BEGIN SELECT RAISE(ABORT,'published revision is immutable'); END"
-        )
-        c.execute(
-            "CREATE TRIGGER IF NOT EXISTS published_immutable_delete BEFORE DELETE ON revisions BEGIN SELECT RAISE(ABORT,'published revision is immutable'); END"
-        )
-        duplicates = c.execute(
-            "SELECT name,body FROM documents WHERE collection='deployments' AND json_extract(body,'$.status') IN ('defined','running','stopped') AND rowid NOT IN (SELECT MAX(rowid) FROM documents WHERE collection='deployments' AND json_extract(body,'$.status') IN ('defined','running','stopped') GROUP BY json_extract(body,'$.drill_id'))"
-        ).fetchall()
-        for row in duplicates:
-            original = json.loads(row['body'])
-            original['status'] = 'interrupted'
-            c.execute(
-                'UPDATE documents SET body=? WHERE collection=? AND name=?',
-                (json.dumps(original), 'deployments', row['name']),
-            )
-            c.execute(
-                'INSERT OR REPLACE INTO reference_issues VALUES(?,?,?,?)',
-                (
-                    'deployments',
-                    row['name'],
-                    'legacy-duplicate',
-                    '同演练重复活动部署，原快照保留并标记中断',
-                ),
-            )
-        c.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS one_active_deployment_per_drill ON documents(json_extract(body,'$.drill_id')) WHERE collection='deployments' AND json_extract(body,'$.status') IN ('defined','running','stopped')"
-        )
-        if not c.execute(
-            "SELECT 1 FROM schema_migrations WHERE name='revision-references-v1'"
-        ).fetchone():
-            for r in c.execute('SELECT collection,name,body FROM documents').fetchall():
-                _sync_refs(c, r['collection'], r['name'], json.loads(r['body']), legacy=True)
-            for r in c.execute('SELECT kind,name,version,body FROM revisions').fetchall():
-                _revision_refs(
-                    c, r['kind'], r['name'], r['version'], json.loads(r['body']), legacy=True
+        with database.connection(platform_db.DB_PATH) as c:
+            table = c.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+            ).fetchone()
+            if (
+                table
+                and c.execute(
+                    "SELECT 1 FROM schema_migrations WHERE name='plan-closure-v1'"
+                ).fetchone()
+            ):
+                _history_indexes(c)
+                _initialized_key = _db_file_key(platform_db.DB_PATH)
+                return
+            c.executescript(_SCHEMA)
+            columns = {r[1] for r in c.execute('PRAGMA table_info(revisions)')}
+            if 'publication_state' not in columns:
+                c.execute(
+                    "ALTER TABLE revisions ADD COLUMN publication_state TEXT NOT NULL DEFAULT 'published' CHECK(publication_state='published')"
                 )
-            c.execute("INSERT INTO schema_migrations VALUES('revision-references-v1',?)", (now(),))
-        c.execute("INSERT OR IGNORE INTO schema_migrations VALUES('plan-closure-v1',?)", (now(),))
-        _history_indexes(c)
+            c.execute(
+                "CREATE TRIGGER IF NOT EXISTS published_immutable_update BEFORE UPDATE ON revisions BEGIN SELECT RAISE(ABORT,'published revision is immutable'); END"
+            )
+            c.execute(
+                "CREATE TRIGGER IF NOT EXISTS published_immutable_delete BEFORE DELETE ON revisions BEGIN SELECT RAISE(ABORT,'published revision is immutable'); END"
+            )
+            duplicates = c.execute(
+                "SELECT name,body FROM documents WHERE collection='deployments' AND json_extract(body,'$.status') IN ('defined','running','stopped') AND rowid NOT IN (SELECT MAX(rowid) FROM documents WHERE collection='deployments' AND json_extract(body,'$.status') IN ('defined','running','stopped') GROUP BY json_extract(body,'$.drill_id'))"
+            ).fetchall()
+            for row in duplicates:
+                original = json.loads(row['body'])
+                original['status'] = 'interrupted'
+                c.execute(
+                    'UPDATE documents SET body=? WHERE collection=? AND name=?',
+                    (json.dumps(original), 'deployments', row['name']),
+                )
+                c.execute(
+                    'INSERT OR REPLACE INTO reference_issues VALUES(?,?,?,?)',
+                    (
+                        'deployments',
+                        row['name'],
+                        'legacy-duplicate',
+                        '同演练重复活动部署，原快照保留并标记中断',
+                    ),
+                )
+            c.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS one_active_deployment_per_drill ON documents(json_extract(body,'$.drill_id')) WHERE collection='deployments' AND json_extract(body,'$.status') IN ('defined','running','stopped')"
+            )
+            if not c.execute(
+                "SELECT 1 FROM schema_migrations WHERE name='revision-references-v1'"
+            ).fetchone():
+                for r in c.execute('SELECT collection,name,body FROM documents').fetchall():
+                    _sync_refs(c, r['collection'], r['name'], json.loads(r['body']), legacy=True)
+                for r in c.execute('SELECT kind,name,version,body FROM revisions').fetchall():
+                    _revision_refs(
+                        c, r['kind'], r['name'], r['version'], json.loads(r['body']), legacy=True
+                    )
+                c.execute(
+                    "INSERT INTO schema_migrations VALUES('revision-references-v1',?)", (now(),)
+                )
+            c.execute(
+                "INSERT OR IGNORE INTO schema_migrations VALUES('plan-closure-v1',?)", (now(),)
+            )
+            _history_indexes(c)
+        _initialized_key = _db_file_key(platform_db.DB_PATH)
 
 
 @contextlib.contextmanager

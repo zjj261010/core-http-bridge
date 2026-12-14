@@ -167,13 +167,19 @@ async def lifespan(_app: FastAPI):
         __import__('network_activity').recover()
         # 真机接管幂等重建：veth/iptables/隧道单元在宿主上易失，bridge 重启后按部署记录重放（命令可重入）
         try:
+            # 核对 CORE 存活会话号：daemon 同时重启时跳过已消失旧会话，避免建出孤儿 veth
+            try:
+                live_sids = {s.id for s in bridge.get_sessions()}
+            except Exception:
+                live_sids = None
             # 节点侧配置（网关邻居项/回程路由）按各部署自己的会话号建通道补推，结果写回部署记录
             restored = __import__('realhost').restore(
                 channel_for=lambda sid: (
                     lambda node_id, command: bridge.node_command(
                         sid, node_id, command, wait=True, shell=True
                     )
-                )
+                ),
+                live_sessions=live_sids,
             )
             if restored:
                 logger.info('realhost takeover restored: %s', restored)
@@ -185,6 +191,7 @@ async def lifespan(_app: FastAPI):
     except Exception:
         logger.exception('platform_db startup failed')
     yield
+    await asyncio.to_thread(__import__('platform_db').stop_sampler)
     await asyncio.to_thread(__import__('jobs').shutdown)
     await asyncio.to_thread(__import__('validation_sequences').shutdown)
     __import__('image_services').shutdown()
@@ -798,37 +805,38 @@ def delete_session(session_id: int):
     stop 是异步收尾: 会话仍在 RUNTIME/DATACOLLECT 时先补 stop 并等状态退出（实测立即 delete 会失败）"""
     import time as _t
 
-    __import__('network_activity').stop(session_id)
-    try:
-        s = bridge.get_session(session_id)
-        st = getattr(s.state, 'value', s.state)
-        if st in (4, 5):
-            try:
-                bridge.stop_session(session_id)
-            except Exception:
-                pass
-            for _ in range(20):  # 最多等 10s 让节点收尾
-                _t.sleep(0.5)
-                st2 = getattr(bridge.get_session(session_id).state, 'value', None)
-                if st2 not in (4, 5):
-                    break
-    except Exception:
-        pass  # 会话已不存在等情况 → 直接尝试删除
-    result = bridge.delete_session(session_id)
-    if not result:
-        return {'result': False}
     import topologies
 
-    topologies.state(session_id, 'closed')
-    try:
-        import platform_db
+    __import__('network_activity').stop(session_id)
+    with topologies.mutation_lock:
+        try:
+            s = bridge.get_session(session_id)
+            st = getattr(s.state, 'value', s.state)
+            if st in (4, 5):
+                try:
+                    bridge.stop_session(session_id)
+                except Exception:
+                    pass
+                for _ in range(20):  # 最多等 10s 让节点收尾
+                    _t.sleep(0.5)
+                    st2 = getattr(bridge.get_session(session_id).state, 'value', None)
+                    if st2 not in (4, 5):
+                        break
+        except Exception:
+            pass  # 会话已不存在等情况 → 直接尝试删除
+        result = bridge.delete_session(session_id)
+        if not result:
+            return {'result': False}
+        topologies.state(session_id, 'closed')
+        try:
+            import platform_db
 
-        platform_db.unsubscribe_events(session_id)
-        platform_db.release_deploy_refs(core_sid=session_id)  # 会话删除 → 实例引用解除
-        platform_db.close_drill(session_id, status='closed')
-    except Exception:
-        logger.exception('close drill failed')
-    return {'result': result}
+            platform_db.unsubscribe_events(session_id)
+            platform_db.release_deploy_refs(core_sid=session_id)  # 会话删除 → 实例引用解除
+            platform_db.close_drill(session_id, status='closed')
+        except Exception:
+            logger.exception('close drill failed')
+        return {'result': result}
 
 
 @app.get('/api/sessions/{session_id}/check')
@@ -844,6 +852,9 @@ def start_session(session_id: int, body: StartSessionRequest):
     import repository
     import topologies
 
+    definition = {}
+    pending_realhosts = []
+    deployment_id = None
     with topologies.mutation_lock:
         session = bridge.get_session(session_id)
         plan, errors, network_error = None, {}, None
@@ -867,34 +878,59 @@ def start_session(session_id: int, body: StartSessionRequest):
             return response
         topologies.for_session(session_id)
         topologies.state(session_id, 'defined' if body.definition else 'running')
-        # 真机接入（docs/真机接入拓扑-开发方案.md）：实例化成功后接管；失败只记状态不阻塞 RUNTIME
+        record = topologies.for_session(session_id)
+        deployment_id = record.get('deployment_id') if isinstance(record, dict) else None
+        # 真机接入（docs/真机接入拓扑-开发方案.md）：先在锁内落占位阻止并发冲突，
+        # 再在 mutation_lock 外执行慢速 SSH/宿主接管，避免单台真机超时冻结全站编辑
         if not body.definition and (definition.get('real_hosts') or []):
             import realhost
 
-            def node_command(node_id: int, command: str):
-                # 回程路由须在节点 netns 内生效（shell=True 走 bash -c，与终端命令同通道）
-                return bridge.node_command(session_id, node_id, command, wait=True, shell=True)
-
-            try:
-                # 下发对象按启动后的实时链路定位：启动前快照里的接口名只是 CORE 的临时名
-                response['real_hosts'] = realhost.takeover(
-                    definition,
-                    definition['real_hosts'],
-                    session_id,
-                    node_command=node_command,
-                    live=realhost.live_links(session_id),
+            pending_realhosts = list(definition['real_hosts'])
+            if isinstance(record, dict) and deployment_id:
+                record['realhost_state'] = realhost.takeover_placeholders(
+                    definition, pending_realhosts
                 )
-            except Exception as error:
-                logger.exception('realhost takeover failed for session %s', session_id)
-                response['real_hosts'] = [
-                    {'ok': False, 'step': 'exception', 'error': str(error)[:350]}
-                ]
-            if response['real_hosts']:
-                record = topologies.for_session(session_id)
-                record['realhost_state'] = response['real_hosts']
-                repository.put('deployments', record['deployment_id'], record)
-        if plan is None and not network_error:
-            return response
+                repository.put('deployments', deployment_id, record)
+
+    if pending_realhosts:
+        import realhost
+
+        def node_command(node_id: int, command: str):
+            # 回程路由须在节点 netns 内生效（shell=True 走 bash -c，与终端命令同通道）
+            return bridge.node_command(session_id, node_id, command, wait=True, shell=True)
+
+        try:
+            # 下发对象按启动后的实时链路定位：启动前快照里的接口名只是 CORE 的临时名
+            response['real_hosts'] = realhost.takeover(
+                definition,
+                pending_realhosts,
+                session_id,
+                node_command=node_command,
+                live=realhost.live_links(session_id),
+            )
+        except Exception as error:
+            logger.exception('realhost takeover failed for session %s', session_id)
+            response['real_hosts'] = [{'ok': False, 'step': 'exception', 'error': str(error)[:350]}]
+        if response['real_hosts']:
+            with topologies.mutation_lock:
+                latest = (
+                    repository.read('deployments', deployment_id)
+                    if deployment_id
+                    else topologies.for_session(session_id)
+                )
+                if isinstance(latest, dict) and latest.get('status') == 'running':
+                    latest['realhost_state'] = response['real_hosts']
+                    repository.put('deployments', latest['deployment_id'], latest)
+                else:
+                    # 接管期间会话已被停止/删除/中断 → 当场回收刚建好的宿主资源，不留孤儿
+                    cleaned, _ = topologies._teardown_states(response['real_hosts'], session_id)
+                    if isinstance(latest, dict) and latest.get('deployment_id'):
+                        latest['realhost_state'] = cleaned
+                        repository.put('deployments', latest['deployment_id'], latest)
+
+    if plan is None and not network_error:
+        return response
+    with topologies.mutation_lock:
         record = topologies.for_session(session_id)
         if not network_error:
             try:
@@ -914,20 +950,22 @@ def start_session(session_id: int, body: StartSessionRequest):
 def stop_session(session_id: int):
     """停止运行中的会话。停止后保留拓扑定义（节点/链路不丢失），
     状态重置为 DEFINITION_STATE，可再次 start。"""
-    try:
-        # 1. 保存拓扑定义（在 stop 之前获取，因为 stop 会销毁会话）
-        session_data = bridge.get_session(session_id)
-        __import__('network_activity').stop(session_id)
-        # 2. 停止（销毁运行时资源）
-        bridge.stop_session(session_id)
-        # 3. 从保存的定义中恢复拓扑（节点/链路仍保留）
-        result, exceptions = bridge.start_session(session_data, definition=True)
-        if not result:
-            return {'result': False, 'exceptions': exceptions}
-        import topologies
+    import topologies
 
-        topologies.state(session_id, 'stopped')
-        return {'result': True}
+    try:
+        __import__('network_activity').stop(session_id)
+        with topologies.mutation_lock:
+            # 1. 保存拓扑定义（在 stop 之前获取，因为 stop 会销毁会话）
+            session_data = bridge.get_session(session_id)
+            # 2. 停止（销毁运行时资源）
+            bridge.stop_session(session_id)
+            # 3. 从保存的定义中恢复拓扑（节点/链路仍保留）
+            result, exceptions = bridge.start_session(session_data, definition=True)
+            # 无论转定义态是否成功，CORE 运行时容器与会话桥均已销毁，必须回收真机并落账
+            topologies.state(session_id, 'stopped')
+            if not result:
+                return {'result': False, 'exceptions': exceptions}
+            return {'result': True}
     except Exception as e:
         grpc_err = _parse_grpc_error(e)
         if grpc_err:
@@ -1634,24 +1672,24 @@ def _event_to_dict(event: wrappers.Event) -> dict:
 
 
 @app.get('/api/sessions/{session_id}/events/stream')
-def events_stream(session_id: int, request: Request):
+async def events_stream(session_id: int, request: Request):
     """Stream persisted event IDs; history and live data share one journal and cursor."""
     import time
 
     import platform_db
 
     try:
-        drill_id = platform_db.ensure_drill(session_id)
+        drill_id = await asyncio.to_thread(platform_db.ensure_drill, session_id)
     except platform_db.IdentityUnconfirmed as e:
         raise HTTPException(503, str(e))
-    if not platform_db.subscribe_events(session_id):
+    if not await asyncio.to_thread(platform_db.subscribe_events, session_id):
         raise HTTPException(503, 'CORE 事件订阅暂未就绪，正在退避重连')
-    cursor = platform_db.event_cursor(drill_id)
+    cursor = await asyncio.to_thread(platform_db.event_cursor, drill_id)
     header = request.headers.get('last-event-id')
     if header and header.isdigit():
         cursor = min(int(header), cursor)
 
-    def generate():
+    async def generate():
         nonlocal cursor
         yield 'retry: 1000\n\n'
         yield (
@@ -1659,13 +1697,13 @@ def events_stream(session_id: int, request: Request):
             + json.dumps({'ready': True, 'drill_id': drill_id, 'cursor': cursor})
             + '\n\n'
         )
-        check_at = 0
-        heartbeat_at = 0
-        while True:
+        check_at = 0.0
+        heartbeat_at = 0.0
+        while not await request.is_disconnected():
             if time.monotonic() >= check_at:
                 check_at = time.monotonic() + 1
                 try:
-                    current = platform_db.ensure_drill(session_id)
+                    current = await asyncio.to_thread(platform_db.ensure_drill, session_id)
                     stream = platform_db._event_subs.get(session_id)
                     if current != drill_id:
                         yield (
@@ -1684,7 +1722,9 @@ def events_stream(session_id: int, request: Request):
                         + '\n\n'
                     )
                     return
-            rows = platform_db.query_events(drill_id=drill_id, after_id=cursor, limit=250)
+            rows = await asyncio.to_thread(
+                platform_db.query_events, drill_id=drill_id, after_id=cursor, limit=250
+            )
             for row in rows:
                 event = {
                     **row['detail'],
@@ -1697,16 +1737,16 @@ def events_stream(session_id: int, request: Request):
             if time.monotonic() >= heartbeat_at:
                 heartbeat_at = time.monotonic() + 5
                 yield ': heartbeat\n\n'
-            time.sleep(0.1)
+            await asyncio.sleep(0.1)
 
     return StreamingResponse(generate(), media_type='text/event-stream')
 
 
 @app.get('/api/sessions/{session_id}/throughputs/stream')
-async def throughputs_stream(session_id: int):
+async def throughputs_stream(session_id: int, request: Request):
     """SSE 吞吐量流（每 3 秒）。注意 handler 必须传给 bridge（CORE 客户端后台线程驱动）"""
 
-    def generate():
+    async def generate():
         tps = deque(maxlen=32)
         lock = threading.Lock()
 
@@ -1737,9 +1777,9 @@ async def throughputs_stream(session_id: int):
                     )
                 )
 
-        stream = bridge.throughputs(session_id, handler)
+        stream = await asyncio.to_thread(bridge.throughputs, session_id, handler)
         try:
-            while True:
+            while not await request.is_disconnected():
                 if hasattr(stream, 'is_active') and not stream.is_active():
                     yield 'event: upstream-error\ndata: {"message":"CORE 订阅中断，正在重连"}\n\n'
                     return
@@ -1749,20 +1789,18 @@ async def throughputs_stream(session_id: int):
                 for item in batch:
                     yield f'data: {item}\n\n'
                 yield ': heartbeat\n\n'
-                import time
-
-                time.sleep(1)
+                await asyncio.sleep(1)
         finally:
-            stream.cancel()
+            await asyncio.to_thread(stream.cancel)
 
     return StreamingResponse(generate(), media_type='text/event-stream')
 
 
 @app.get('/api/cpu-usage/stream')
-async def cpu_usage_stream(delay: int = 1):
+async def cpu_usage_stream(request: Request, delay: int = 1):
     """SSE CPU 使用率流。含 1s 心跳兜底（daemon 不发事件时前端也知道流是活的）"""
 
-    def generate():
+    async def generate():
         cpus = deque(maxlen=32)
         lock = threading.Lock()
 
@@ -1770,9 +1808,9 @@ async def cpu_usage_stream(delay: int = 1):
             with lock:
                 cpus.append(json.dumps({'usage': event.usage}))
 
-        stream = bridge.cpu_usage(delay, handler)
+        stream = await asyncio.to_thread(bridge.cpu_usage, delay, handler)
         try:
-            while True:
+            while not await request.is_disconnected():
                 if hasattr(stream, 'is_active') and not stream.is_active():
                     yield 'event: upstream-error\ndata: {"message":"CORE 订阅中断，正在重连"}\n\n'
                     return
@@ -1782,11 +1820,9 @@ async def cpu_usage_stream(delay: int = 1):
                 for item in batch:
                     yield f'data: {item}\n\n'
                 yield ': heartbeat\n\n'
-                import time
-
-                time.sleep(1)
+                await asyncio.sleep(1)
         finally:
-            stream.cancel()
+            await asyncio.to_thread(stream.cancel)
 
     return StreamingResponse(generate(), media_type='text/event-stream')
 
@@ -1819,7 +1855,7 @@ async def move_nodes_ws(websocket: WebSocket, session_id: int):
         pass
     finally:
         streamer.stop()
-        t.join(timeout=2)
+        await asyncio.to_thread(t.join, 2)
 
 
 @app.websocket('/api/sessions/{session_id}/emane-pathlosses/ws')
@@ -1848,7 +1884,7 @@ async def emane_pathlosses_ws(websocket: WebSocket, session_id: int):
         pass
     finally:
         streamer.send(None)
-        t.join(timeout=2)
+        await asyncio.to_thread(t.join, 2)
 
 
 @app.websocket('/api/sessions/{session_id}/emane-events/ws')
@@ -1898,7 +1934,7 @@ async def emane_events_ws(websocket: WebSocket, session_id: int):
         pass
     finally:
         streamer.send(None)
-        t.join(timeout=2)
+        await asyncio.to_thread(t.join, 2)
 
 
 # ===================================================================
@@ -2348,6 +2384,29 @@ async def _run_docker_terminal_session(
         await docker_exec.release_exec(exec_id)
 
 
+async def _write_pty(loop: asyncio.AbstractEventLoop, fd: int, data: bytes) -> None:
+    """非阻塞 PTY 写入：处理部分写与 BlockingIOError（大段粘贴 >4–8KB 不再直接断连）。"""
+    view = memoryview(data)
+    while view:
+        try:
+            written = os.write(fd, view)
+            if written <= 0:
+                break
+            view = view[written:]
+        except BlockingIOError:
+            fut = loop.create_future()
+
+            def _ready():
+                if not fut.done():
+                    fut.set_result(None)
+
+            loop.add_writer(fd, _ready)
+            try:
+                await fut
+            finally:
+                loop.remove_writer(fd)
+
+
 @app.websocket('/api/sessions/{session_id}/nodes/{node_id}/terminal/ws')
 async def terminal_ws(websocket: WebSocket, session_id: int, node_id: int):
     """WebSocket 交互式终端。通过 vcmd 连接到节点的 bash，实现双向交互。
@@ -2401,16 +2460,24 @@ async def terminal_ws(websocket: WebSocket, session_id: int, node_id: int):
 
         # 创建真实 PTY 对: vcmd -i 需要 tty, 否则 tcgetattr/ioctl 报错
         master_fd, slave_fd = pty.openpty()
-
-        # 启动 vcmd 子进程, stdin/stdout/stderr 都挂到 PTY slave 上
-        # start_new_session=True: 让 vcmd 成为独立进程组组长, 便于断开时整组回收
-        process = await asyncio.create_subprocess_shell(
-            cmd,
-            stdin=slave_fd,
-            stdout=slave_fd,
-            stderr=slave_fd,
-            start_new_session=True,
-        )
+        process = None
+        try:
+            # 启动 vcmd 子进程, stdin/stdout/stderr 都挂到 PTY slave 上
+            # start_new_session=True: 让 vcmd 成为独立进程组组长, 便于断开时整组回收
+            process = await asyncio.create_subprocess_shell(
+                cmd,
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                start_new_session=True,
+            )
+        except Exception:
+            for fd in (slave_fd, master_fd):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
         os.close(slave_fd)  # 父进程只保留 master 端
         # openpty 默认 winsize 是 0x0, top/vim 等全屏程序 ioctl 拿到 0 尺寸行为未定义;
         # 先按默认 80x24 初始化, 前端 xterm fit 后经二进制控制帧同步真实尺寸
@@ -2422,29 +2489,42 @@ async def terminal_ws(websocket: WebSocket, session_id: int, node_id: int):
             set_winsize,
         )
 
-        set_winsize(master_fd, INIT_COLS, INIT_ROWS)
-        os.set_blocking(master_fd, False)
-
         loop = asyncio.get_running_loop()
+        try:
+            set_winsize(master_fd, INIT_COLS, INIT_ROWS)
+            os.set_blocking(master_fd, False)
+            read_queue = PtyQueue(loop, master_fd)
 
-        read_queue = PtyQueue(loop, master_fd)
+            def _on_master_readable():
+                """PTY master 可读回调: 读数据入队, EOF/IO 错 → None 终止"""
+                try:
+                    data = os.read(master_fd, 4096)
+                except BlockingIOError:
+                    return
+                except OSError:
+                    read_queue.put_nowait(None)
+                    return
+                if not data:
+                    read_queue.put_nowait(None)
+                else:
+                    read_queue.put_nowait(data)
 
-        def _on_master_readable():
-            """PTY master 可读回调: 读数据入队, EOF/IO 错 → None 终止"""
+            read_queue.callback = _on_master_readable
+            loop.add_reader(master_fd, _on_master_readable)
+        except Exception:
             try:
-                data = os.read(master_fd, 4096)
-            except BlockingIOError:
-                return
+                loop.remove_reader(master_fd)
+            except Exception:
+                pass
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except Exception:
+                pass
+            try:
+                os.close(master_fd)
             except OSError:
-                read_queue.put_nowait(None)
-                return
-            if not data:
-                read_queue.put_nowait(None)
-            else:
-                read_queue.put_nowait(data)
-
-        read_queue.callback = _on_master_readable
-        loop.add_reader(master_fd, _on_master_readable)
+                pass
+            raise
 
         async def pipe_stdout_to_ws():
             """后台任务：PTY master 输出持续转发到 WebSocket（同时喂给命令留痕的输出缓冲）"""
@@ -2490,15 +2570,15 @@ async def terminal_ws(websocket: WebSocket, session_id: int, node_id: int):
                 raw = msg.get('text') or ''
                 if process.returncode is not None:
                     break
-                # 处理 Ctrl+C / Ctrl+D
+                # 处理 Ctrl+C / Ctrl+D（非阻塞 PTY 走分块写背压，大段粘贴不抛 BlockingIOError 断连）
                 if raw == '\x03':
-                    os.write(master_fd, b'\x03')  # PTY 会把它变成前台进程的 SIGINT
+                    await _write_pty(loop, master_fd, b'\x03')  # PTY 会把它变成前台进程的 SIGINT
                     _on_line(''.join(input_buf) + '^C')
                     input_buf.clear()
                 elif raw == '\x04':
-                    os.write(master_fd, b'\x04')
+                    await _write_pty(loop, master_fd, b'\x04')
                 else:
-                    os.write(master_fd, raw.encode())
+                    await _write_pty(loop, master_fd, raw.encode())
                     for ch in raw:
                         if ch in ('\n', '\r'):
                             _on_line(''.join(input_buf))

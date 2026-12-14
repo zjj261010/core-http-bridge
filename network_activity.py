@@ -1185,12 +1185,14 @@ def start(record, bridge, plan, errors):
 def stop(sid, drill=None):
     with _lock:
         run = _runs.get(sid)
-        if run and (drill is None or run.drill == drill):
-            _runs.pop(sid)
-            run.stop()
+        if not run or (drill is not None and run.drill != drill):
+            return
+        _runs.pop(sid)
+    run.stop()
 
 
 def reconcile(sessions):
+    to_stop, active = [], []
     with _lock:
         for sid, run in list(_runs.items()):
             session = sessions.get(sid)
@@ -1199,15 +1201,22 @@ def reconcile(sessions):
                 or session.state.value != 4
                 or platform_db.get_active_drill(sid) != run.drill
             ):
-                stop(sid, run.drill)
+                _runs.pop(sid, None)
+                to_stop.append(run)
             else:
-                run.reconcile_docker()
+                active.append(run)
+    for run in to_stop:
+        run.stop()
+    for run in active:
+        run.reconcile_docker()
 
 
 def shutdown():
     with _lock:
-        for sid in list(_runs):
-            stop(sid)
+        runs = list(_runs.values())
+        _runs.clear()
+    for run in runs:
+        run.stop()
 
 
 def recover():

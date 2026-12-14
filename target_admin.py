@@ -60,8 +60,35 @@ def _load_manifests() -> dict:
     return _load_store(MANIFEST_STORE)
 
 
-def _save_manifests(data: dict):
-    _save_store(MANIFEST_STORE, data)
+def _inspect_image_id(ref: str) -> str | None:
+    import shlex
+
+    raw, code = _docker('image inspect --format {{.Id}} ' + shlex.quote(ref), 30)
+    text = raw.strip()
+    if code != 0 or not text:
+        return None
+    if text[0] in '{[':
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list) and parsed:
+                parsed = parsed[0]
+            if isinstance(parsed, dict) and parsed.get('Id'):
+                return str(parsed['Id']).strip()
+        except json.JSONDecodeError:
+            pass
+    return text
+
+
+def _prefetch_image_digests(refs) -> dict[str, str | None]:
+    out: dict[str, str | None] = {}
+    for ref in refs:
+        if isinstance(ref, str) and ref.strip() and ref not in out:
+            out[ref] = _inspect_image_id(ref)
+    return out
+
+
+def _save_manifests(data: dict, *, image_digests: dict[str, str | None] | None = None):
+    _save_store(MANIFEST_STORE, data, image_digests=image_digests)
 
 
 def _collection(path):
@@ -80,11 +107,33 @@ def _load_store(path: str) -> dict:
     return repository.read(collection)
 
 
-def _save_store(path: str, data: dict):
+def _save_store(path: str, data: dict, *, image_digests: dict[str, str | None] | None = None):
     collection = _collection(path)
     if not collection:
         return storage.write_json(path, data)
     repository.migrate(collection, path)
+    # 事务外预取本次变更项涉及的本地镜像 ID，避免在 SQLite BEGIN IMMEDIATE 写锁内等待 docker 子进程
+    import database as _database
+    import platform_db as _platform_db
+
+    if image_digests is None and not _database.current(_platform_db.DB_PATH):
+        prev = repository.read(collection)
+        refs = []
+        if collection == 'manifests':
+            for name, body in data.items():
+                if body == prev.get(name) and name not in _dirty_packages:
+                    continue
+                img = body.get('image') if isinstance(body, dict) else None
+                if isinstance(img, dict) and img.get('name'):
+                    refs.append(img['name'] + ':' + img.get('tag', 'latest'))
+        elif collection == 'instances':
+            for name, body in data.items():
+                if body == prev.get(name) or not isinstance(body, dict):
+                    continue
+                if body.get('runtime_type') == 'docker' and body.get('image_tag'):
+                    refs.append(body['image_tag'])
+        if refs:
+            image_digests = _prefetch_image_digests(refs)
     with _store_lock, repository.transaction():
         if collection == 'manifests':
             existing = repository.read(collection)
@@ -101,7 +150,7 @@ def _save_store(path: str, data: dict):
                     continue  # Retain legacy records for correction, never silently delete them.
                 import publications
 
-                payload = versions.target_body(name, validated)
+                payload = versions.target_body(name, validated, image_digests=image_digests)
                 problems = publications.target_issues(payload)
                 if problems:
                     draft = publications.pending_target(name, payload)
@@ -144,7 +193,7 @@ def _save_store(path: str, data: dict):
                     'netns',
                 ):
                     continue
-                published = versions.template(name, body)
+                published = versions.template(name, body, image_digests=image_digests)
                 body.update(published)
         repository.replace_collection(collection, data)
 
@@ -850,7 +899,6 @@ def targets_get_manifest(name: str):
 
 
 @router.post('/targets/manifest/{name}')
-@_serialized
 def targets_edit_manifest(name: str, body: dict):
     """手动补录/编辑清单（详情抽屉 JSON 表单保存入口）"""
     manifest = body.get('manifest') if 'manifest' in body else body
@@ -860,10 +908,17 @@ def targets_edit_manifest(name: str, body: dict):
             raise ValueError('清单名称与登记名称不一致')
     except ValueError as e:
         return _err('MANIFEST_INVALID', str(e))
-    store = _load_manifests()
-    store[name] = manifest
-    _save_manifests(store)
-    _audit('manifest.edit', name=name)
+    img = manifest.get('image') or {}
+    digests = (
+        _prefetch_image_digests([img['name'] + ':' + img.get('tag', 'latest')])
+        if img.get('name')
+        else {}
+    )
+    with _store_lock, repository.transaction():
+        store = _load_manifests()
+        store[name] = manifest
+        _save_manifests(store, image_digests=digests)
+        _audit('manifest.edit', name=name)
     return JSONResponse({'ok': True, 'data': manifest})
 
 
@@ -1698,67 +1753,87 @@ def instances_available_services():
 
 
 @router.post('/instances')
-@_serialized
 def instances_create(body: dict):
     """创建节点实例。body: {name, runtime_type, image_tag?, services?, ports?, cve?, flags?}"""
     inst = dict(body)
     name = (inst.get('name') or '').strip()
-    available = _available_services()
-    err = _validate_instance(inst, available)
-    if err:
-        return err
-    instances = _load_store(INSTANCE_STORE)
-    if name in instances:
-        return _err('INSTANCE_DUPLICATE', f'实例已存在: {name}', status=409)
-    instances[name] = {k: v for k, v in inst.items() if k != 'name'}
-    _save_store(INSTANCE_STORE, instances)
-    _audit('instance.create', name=name, runtime_type=inst.get('runtime_type'))
+    digests = (
+        _prefetch_image_digests([inst['image_tag']])
+        if inst.get('runtime_type') == 'docker' and inst.get('image_tag')
+        else {}
+    )
+    with _store_lock, repository.transaction():
+        available = _available_services()
+        err = _validate_instance(inst, available)
+        if err:
+            return err
+        instances = _load_store(INSTANCE_STORE)
+        if name in instances:
+            return _err('INSTANCE_DUPLICATE', f'实例已存在: {name}', status=409)
+        instances[name] = {k: v for k, v in inst.items() if k != 'name'}
+        _save_store(INSTANCE_STORE, instances, image_digests=digests)
+        _audit('instance.create', name=name, runtime_type=inst.get('runtime_type'))
     return JSONResponse({'ok': True, 'data': {'name': name}})
 
 
 @router.post('/instances/{name}')
-@_serialized
 def instances_update(name: str, body: dict):
     """更新实例（模板式：引用它的拓扑下次部署生效）。被引用锁定 → 409（设计 §5.2）"""
-    instances = _load_store(INSTANCE_STORE)
-    if name not in instances:
-        return _err('NOT_FOUND', f'实例不存在: {name}', status=404)
-    if body.get('base_version') is not None and body['base_version'] != (
-        repository.revision('template', name) or {}
-    ).get('version'):
-        return _err('VERSION_CONFLICT', '模板已有更新版本，请重新打开并合并修改', status=409)
-    inst = dict(body)
-    inst.pop('base_version', None)
-    inst['name'] = name  # 实例名不可改（引用锚点）
-    err = _validate_instance(inst, _available_services())
-    if err:
-        return err
-    instances[name] = {k: v for k, v in inst.items() if k != 'name'}
-    _save_store(INSTANCE_STORE, instances)
-    _audit('instance.update', name=name)
+    digests = (
+        _prefetch_image_digests([body['image_tag']])
+        if body.get('runtime_type') == 'docker' and body.get('image_tag')
+        else {}
+    )
+    with _store_lock, repository.transaction():
+        instances = _load_store(INSTANCE_STORE)
+        if name not in instances:
+            return _err('NOT_FOUND', f'实例不存在: {name}', status=404)
+        if body.get('base_version') is not None and body['base_version'] != (
+            repository.revision('template', name) or {}
+        ).get('version'):
+            return _err('VERSION_CONFLICT', '模板已有更新版本，请重新打开并合并修改', status=409)
+        inst = dict(body)
+        inst.pop('base_version', None)
+        inst['name'] = name  # 实例名不可改（引用锚点）
+        err = _validate_instance(inst, _available_services())
+        if err:
+            return err
+        instances[name] = {k: v for k, v in inst.items() if k != 'name'}
+        _save_store(INSTANCE_STORE, instances, image_digests=digests)
+        _audit('instance.update', name=name)
     return JSONResponse({'ok': True, 'data': {'name': name}})
 
 
 @router.post('/instances/{name}/clone')
-@_serialized
 def instances_clone(name: str, body: dict):
     """复制实例（被引用锁定的出路之二，设计 §5.2）。body: {name?: 新名}"""
-    instances = _load_store(INSTANCE_STORE)
-    if name not in instances:
-        return _err('NOT_FOUND', f'实例不存在: {name}', status=404)
-    base = name + '-copy'
-    new = (body.get('name') or '').strip()
-    if not new:
-        i = 1
-        new = base
-        while new in instances:
-            i += 1
-            new = f'{base}{i}'
-    if new in instances:
-        return _err('INSTANCE_DUPLICATE', f'实例已存在: {new}', status=409)
-    instances[new] = {k: v for k, v in instances[name].items() if k not in ('version', 'entity_id')}
-    _save_store(INSTANCE_STORE, instances)
-    _audit('instance.clone', name=name, new=new)
+    existing_item = (_load_store(INSTANCE_STORE) or {}).get(name) or {}
+    digests = (
+        _prefetch_image_digests([existing_item['image_tag']])
+        if isinstance(existing_item, dict)
+        and existing_item.get('runtime_type') == 'docker'
+        and existing_item.get('image_tag')
+        else {}
+    )
+    with _store_lock, repository.transaction():
+        instances = _load_store(INSTANCE_STORE)
+        if name not in instances:
+            return _err('NOT_FOUND', f'实例不存在: {name}', status=404)
+        base = name + '-copy'
+        new = (body.get('name') or '').strip()
+        if not new:
+            i = 1
+            new = base
+            while new in instances:
+                i += 1
+                new = f'{base}{i}'
+        if new in instances:
+            return _err('INSTANCE_DUPLICATE', f'实例已存在: {new}', status=409)
+        instances[new] = {
+            k: v for k, v in instances[name].items() if k not in ('version', 'entity_id')
+        }
+        _save_store(INSTANCE_STORE, instances, image_digests=digests)
+        _audit('instance.clone', name=name, new=new)
     return JSONResponse({'ok': True, 'data': {'name': new}})
 
 

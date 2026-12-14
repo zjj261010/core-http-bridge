@@ -306,3 +306,33 @@ class TestStreamingFactories:
 
     def test_emane_events_streamer(self, bridge):
         assert bridge.emane_events_streamer() is not None
+
+
+class TestDeadlineInterceptor:
+    def test_rpc_deadline_tiers(self):
+        from bridge import rpc_deadline
+
+        assert rpc_deadline('/core.CoreApi/GetSessions') == 15.0
+        assert rpc_deadline(b'/core.CoreApi/CheckSession') == 15.0
+        assert rpc_deadline('/core.CoreApi/StartSession') == 180.0
+        assert rpc_deadline('/core.CoreApi/OpenXml') == 180.0
+        assert rpc_deadline('/core.CoreApi/NodeCommand') == 330.0
+        assert rpc_deadline('/core.CoreApi/AddNode') == 30.0
+
+    def test_interceptor_injects_default_and_preserves_explicit_timeout(self):
+        from bridge import _CallDetails, _DeadlineInterceptor
+
+        seen = []
+        interceptor = _DeadlineInterceptor()
+
+        def cont(details, req):
+            seen.append(details.timeout)
+            return 'ok'
+
+        # 未显式指定 timeout → 按方法名注入
+        d1 = _CallDetails('/core.CoreApi/GetSessions', None, None, None, None, None)
+        assert interceptor.intercept_unary_unary(cont, d1, None) == 'ok'
+        # 显式指定 timeout → 保留原值不覆盖
+        d2 = _CallDetails('/core.CoreApi/GetSessions', 3.5, None, None, None, None)
+        assert interceptor.intercept_unary_unary(cont, d2, None) == 'ok'
+        assert seen == [15.0, 3.5]

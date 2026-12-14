@@ -123,7 +123,22 @@ def load(bridge, text, start=False):
     if start:
         import app
 
-        outcome = app.start_session(sid, app.StartSessionRequest())
-        if not outcome['result']:
-            return {'result': False, 'session_id': sid, 'exceptions': outcome['exceptions']}
+        try:
+            outcome = app.start_session(sid, app.StartSessionRequest())
+            if not outcome['result']:
+                raise RuntimeError(
+                    'XML 启动失败: ' + '; '.join(map(str, outcome.get('exceptions') or []))
+                )
+        except Exception as exc:
+            try:
+                if bridge.delete_session(sid):
+                    platform_db.close_drill(sid, 'interrupted')
+                    platform_db.release_deploy_refs(core_sid=sid)
+                    platform_db.unsubscribe_events(sid)
+            finally:
+                record.update(status='failed', error=str(exc))
+                repo.put('deployments', deployment_id, record)
+            if isinstance(exc, RuntimeError) and str(exc).startswith('XML 启动失败: '):
+                return {'result': False, 'session_id': sid, 'exceptions': outcome['exceptions']}
+            raise
     return {'result': True, 'session_id': sid, 'deployment_id': deployment_id}

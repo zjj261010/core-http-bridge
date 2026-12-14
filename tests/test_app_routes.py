@@ -481,3 +481,100 @@ class TestGlobalRoutes:
         resp = client.get('/api/config')
         assert resp.json()['services'][0]['name'] == 'Zebra'
         assert resp.json()['emane_models'] == ['rfpipe']
+
+
+class TestAsyncStreamsAndPty:
+    def test_sse_endpoints_use_async_generators_and_cancel_upstream(self, monkeypatch):
+        """三条 SSE 流均为异步生成器（不长期占用同步线程池）且断连后取消上游 gRPC 流。"""
+        import asyncio
+        import inspect
+        from types import SimpleNamespace
+
+        import app as app_mod
+
+        class FakeReq:
+            def __init__(self, polls=1):
+                self.headers = {}
+                self._polls = polls
+
+            async def is_disconnected(self):
+                if self._polls <= 0:
+                    return True
+                self._polls -= 1
+                return False
+
+        cancelled = []
+
+        class FakeStream:
+            def is_active(self):
+                return True
+
+            def cancel(self):
+                cancelled.append(True)
+
+        fake_bridge = SimpleNamespace(
+            throughputs=lambda sid, handler: FakeStream(),
+            cpu_usage=lambda delay, handler: FakeStream(),
+        )
+        monkeypatch.setattr(app_mod, 'bridge', fake_bridge)
+
+        async def run_streams():
+            import platform_db
+
+            monkeypatch.setattr(platform_db, 'ensure_drill', lambda sid: 'd-test')
+            monkeypatch.setattr(platform_db, 'subscribe_events', lambda sid: True)
+            monkeypatch.setattr(platform_db, 'event_cursor', lambda d: 0)
+            monkeypatch.setattr(platform_db, 'query_events', lambda **kw: [])
+            monkeypatch.setitem(platform_db._event_subs, 1, FakeStream())
+
+            r1 = await app_mod.events_stream(1, FakeReq(polls=1))
+            r2 = await app_mod.throughputs_stream(1, FakeReq(polls=1))
+            r3 = await app_mod.cpu_usage_stream(FakeReq(polls=1), delay=1)
+            assert inspect.isasyncgen(r1.body_iterator)
+            assert inspect.isasyncgen(r2.body_iterator)
+            assert inspect.isasyncgen(r3.body_iterator)
+
+            chunks1 = [c async for c in r1.body_iterator]
+            chunks2 = [c async for c in r2.body_iterator]
+            chunks3 = [c async for c in r3.body_iterator]
+            return chunks1, chunks2, chunks3
+
+        c1, c2, c3 = asyncio.run(run_streams())
+        assert any('event: ready' in x for x in c1)
+        assert any(': heartbeat' in x for x in c2)
+        assert any(': heartbeat' in x for x in c3)
+        assert len(cancelled) == 2  # throughputs 与 cpu_usage 均取消上游
+
+    def test_write_pty_handles_blocking_io_and_partial_writes(self):
+        """大块写入触发 BlockingIOError/部分写时不抛异常，经事件循环可写回调写完。"""
+        import asyncio
+        import os
+
+        import app as app_mod
+
+        r_fd, w_fd = os.pipe()
+        os.set_blocking(r_fd, False)
+        os.set_blocking(w_fd, False)
+        payload = b'A' * 200_000  # 超过 Linux 默认 64KB pipe 缓冲，必触发 BlockingIOError
+
+        async def scenario():
+            loop = asyncio.get_running_loop()
+            received = bytearray()
+
+            async def drain():
+                while len(received) < len(payload):
+                    try:
+                        chunk = os.read(r_fd, 16384)
+                        if chunk:
+                            received.extend(chunk)
+                    except BlockingIOError:
+                        await asyncio.sleep(0.005)
+
+            await asyncio.gather(app_mod._write_pty(loop, w_fd, payload), drain())
+            return bytes(received)
+
+        try:
+            assert asyncio.run(scenario()) == payload
+        finally:
+            os.close(r_fd)
+            os.close(w_fd)

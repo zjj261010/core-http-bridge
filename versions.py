@@ -10,7 +10,7 @@ import delivery
 import repository as repo
 
 
-def target_body(name, manifest, sources=None, templates=None):
+def target_body(name, manifest, sources=None, templates=None, *, image_digests=None):
     import target_admin as ta
 
     m = copy.deepcopy(manifest)
@@ -39,8 +39,11 @@ def target_body(name, manifest, sources=None, templates=None):
 
     image = m['image']
     ref = image['name'] + ':' + image.get('tag', 'latest')
-    raw, code = ta._docker('image inspect --format {{.Id}} ' + shlex.quote(ref), 30)
-    digest = raw.strip() if code == 0 else None
+    if image_digests is not None and ref in image_digests:
+        digest = image_digests[ref]
+    else:
+        raw, code = ta._docker('image inspect --format {{.Id}} ' + shlex.quote(ref), 30)
+        digest = raw.strip() if code == 0 else None
     return {
         'manifest': m,
         'image_ref': ref,
@@ -50,8 +53,8 @@ def target_body(name, manifest, sources=None, templates=None):
     }
 
 
-def target(name, manifest):
-    body = target_body(name, manifest)
+def target(name, manifest, *, image_digests=None):
+    body = target_body(name, manifest, image_digests=image_digests)
     import publications
 
     issues = publications.target_issues(body)
@@ -105,21 +108,23 @@ def materialize(name, published):
     return mapping, str(dst)
 
 
-def matches_image(published, ref):
+def matches_image(published, ref, *, image_digests=None):
     if not published.get('catalog'):
         return published['image_ref'] == ref
-    from image_services import inspect_image
-
     digest = published.get('image_digest')
     if not digest:
         return False
+    if image_digests is not None and ref in image_digests:
+        return image_digests[ref] == digest
+    from image_services import inspect_image
+
     try:
         return inspect_image(ref).get('Id') == digest
     except (ValueError, OSError):
         return False
 
 
-def template_body(name, body):
+def template_body(name, body, *, image_digests=None):
     import target_admin as ta
 
     if not isinstance(body, dict) or body.get('runtime_type') not in ('docker', 'netns'):
@@ -136,12 +141,12 @@ def template_body(name, body):
             target_name = target_name or manifest['name']
         t = repo.revision('target', target_name, requested)
         if not t and not requested and manifest and target_name == manifest['name']:
-            t = target(target_name, manifest)
+            t = target(target_name, manifest, image_digests=image_digests)
         if not t:
             raise ValueError('靶标版本不存在')
         if not t.get('image_digest'):
             raise ValueError('此靶标版本未固定本地镜像 ID，请先导入镜像再发布靶标版本')
-        if not matches_image(t, body['image_tag']):
+        if not matches_image(t, body['image_tag'], image_digests=image_digests):
             raise ValueError('靶标版本与镜像不一致')
         body.update(target_name=target_name, target_version=t['version'])
         if t.get('catalog'):
@@ -165,8 +170,8 @@ def template_body(name, body):
     return body
 
 
-def template(name, body):
-    return repo.publish('template', name, template_body(name, body))
+def template(name, body, *, image_digests=None):
+    return repo.publish('template', name, template_body(name, body, image_digests=image_digests))
 
 
 def resolve(name, version=None, service_overrides=None, *, prepare_files=True):

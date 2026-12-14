@@ -98,6 +98,8 @@ def _conn() -> sqlite3.Connection:
 
 def init() -> None:
     global _initialized
+    if _initialized:
+        return
     with _init_lock:
         if _initialized:
             return
@@ -220,7 +222,20 @@ def ensure_drill(core_sid: int, identity: str | None = None) -> str:
             {'status': 'pending', 'message': str(e), 'updated_at': _now()},
         )
         raise IdentityUnconfirmed(core_sid, str(e)) from e
-    with repo.transaction() as c:
+    # 快速只读路径：身份未变且无待清诊断时免取写锁与 mutation_lock（保证锁顺序恒为 mutation_lock → transaction）
+    with repo.connection() as c:
+        row = c.execute(
+            "SELECT drill_id,identity FROM drills WHERE core_sid=? AND status='active'", (core_sid,)
+        ).fetchone()
+        has_diag = c.execute(
+            "SELECT 1 FROM documents WHERE collection='identity_diagnostics' AND name=?",
+            (str(core_sid),),
+        ).fetchone()
+        if row and row['identity'] == identity and not has_diag:
+            return row['drill_id']
+    import topologies
+
+    with topologies.mutation_lock, repo.transaction() as c:
         row = c.execute(
             "SELECT drill_id,identity FROM drills WHERE core_sid=? AND status='active'", (core_sid,)
         ).fetchone()
@@ -229,8 +244,6 @@ def ensure_drill(core_sid: int, identity: str | None = None) -> str:
             return row['drill_id']
         if row:
             unsubscribe_events(core_sid)
-            import topologies
-
             topologies.state(core_sid, 'interrupted')
             close_drill(core_sid, 'interrupted')
             release_deploy_refs(core_sid=core_sid)
@@ -241,7 +254,8 @@ def drill_status(drill_id: str | None) -> str | None:
     """drill 当前状态（closed/interrupted=终态；None=不存在）——部署记录是否仍有否决权的判据"""
     if not drill_id:
         return None
-    with _conn() as c:
+    init()
+    with database.connection(DB_PATH) as c:
         row = c.execute('SELECT status FROM drills WHERE drill_id=?', (drill_id,)).fetchone()
     return row[0] if row else None
 
@@ -312,9 +326,8 @@ def query_audit(
         args.append(node_id)
     sql += ' ORDER BY id DESC LIMIT ?'
     args.append(limit)
-    c = _conn()
-    rows = [dict(r) for r in c.execute(sql, args).fetchall()]
-    c.close()
+    with database.connection(DB_PATH) as c:
+        rows = [dict(r) for r in c.execute(sql, args).fetchall()]
     for r in rows:
         try:
             r['detail'] = json.loads(r['detail']) if r['detail'] else {}
@@ -369,20 +382,18 @@ def event_to_dict(event) -> dict:
 def record_event(core_sid: int, detail: dict, drill_id: str | None = None) -> None:
     init()
     drill_id = drill_id or ensure_drill(core_sid)
-    c = _conn()
-    c.execute(
-        'INSERT INTO events(ts, drill_id, core_sid, type, action, detail) VALUES (?,?,?,?,?,?)',
-        (
-            _now(),
-            drill_id,
-            core_sid,
-            detail.get('type'),
-            detail.get('action'),
-            json.dumps(detail, ensure_ascii=False, default=str),
-        ),
-    )
-    c.commit()
-    c.close()
+    with database.connection(DB_PATH) as c:
+        c.execute(
+            'INSERT INTO events(ts, drill_id, core_sid, type, action, detail) VALUES (?,?,?,?,?,?)',
+            (
+                _now(),
+                drill_id,
+                core_sid,
+                detail.get('type'),
+                detail.get('action'),
+                json.dumps(detail, ensure_ascii=False, default=str),
+            ),
+        )
 
 
 def query_events(
@@ -516,16 +527,14 @@ def release_deploy_ref_node(core_sid, node_id):
 
 def query_deploy_refs(instance_name: str) -> list[dict]:
     init()
-    c = _conn()
-    rows = [
-        dict(r)
-        for r in c.execute(
-            'SELECT drill_id, core_sid, node_id FROM deploy_refs WHERE instance_name=?',
-            (instance_name,),
-        ).fetchall()
-    ]
-    c.close()
-    return rows
+    with database.connection(DB_PATH) as c:
+        return [
+            dict(r)
+            for r in c.execute(
+                'SELECT drill_id, core_sid, node_id FROM deploy_refs WHERE instance_name=?',
+                (instance_name,),
+            ).fetchall()
+        ]
 
 
 # ═══════════════════════════════════════════════
@@ -537,27 +546,25 @@ def insert_metrics(drill_id: str, core_sid: int, rows: list[dict]) -> None:
     if not rows:
         return
     init()
-    c = _conn()
-    c.executemany(
-        'INSERT INTO metrics(ts, drill_id, core_sid, node_id, name, cpu, mem_usage, mem_pct, net_io) '
-        'VALUES (?,?,?,?,?,?,?,?,?)',
-        [
-            (
-                _now(),
-                drill_id,
-                core_sid,
-                r['node_id'],
-                r['name'],
-                r['cpu'],
-                r['mem_usage'],
-                r['mem_pct'],
-                r['net_io'],
-            )
-            for r in rows
-        ],
-    )
-    c.commit()
-    c.close()
+    with database.connection(DB_PATH) as c:
+        c.executemany(
+            'INSERT INTO metrics(ts, drill_id, core_sid, node_id, name, cpu, mem_usage, mem_pct, net_io) '
+            'VALUES (?,?,?,?,?,?,?,?,?)',
+            [
+                (
+                    _now(),
+                    drill_id,
+                    core_sid,
+                    r['node_id'],
+                    r['name'],
+                    r['cpu'],
+                    r['mem_usage'],
+                    r['mem_pct'],
+                    r['net_io'],
+                )
+                for r in rows
+            ],
+        )
 
 
 def query_metrics(
@@ -574,25 +581,21 @@ def query_metrics(
         args.append(node_id)
     sql += ' ORDER BY id DESC LIMIT ?'
     args.append(limit)
-    c = _conn()
-    rows = [dict(r) for r in c.execute(sql, args).fetchall()]
-    c.close()
-    return rows
+    with database.connection(DB_PATH) as c:
+        return [dict(r) for r in c.execute(sql, args).fetchall()]
 
 
 def query_drills(limit: int = 200) -> list[dict]:
     init()
-    c = _conn()
-    rows = [
-        dict(r)
-        for r in c.execute(
-            'SELECT drill_id, core_sid, name, created_at, closed_at, status FROM drills '
-            'ORDER BY created_at DESC LIMIT ?',
-            (limit,),
-        ).fetchall()
-    ]
-    c.close()
-    return rows
+    with database.connection(DB_PATH) as c:
+        return [
+            dict(r)
+            for r in c.execute(
+                'SELECT drill_id, core_sid, name, created_at, closed_at, status FROM drills '
+                'ORDER BY created_at DESC LIMIT ?',
+                (limit,),
+            ).fetchall()
+        ]
 
 
 # ═══════════════════════════════════════════════
@@ -608,15 +611,17 @@ def cleanup_old(
     """按 ts 删除超期数据（ts 为 'YYYY-MM-DD HH:MM:SS', 字符串比较即时间序）"""
     init()
     deleted = {}
-    c = _conn()
-    for table, days in (('metrics', metrics_days), ('events', events_days), ('audit', audit_days)):
-        if not days:
-            continue
-        cutoff = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time() - days * 86400))
-        cur = c.execute(f'DELETE FROM {table} WHERE ts < ?', (cutoff,))
-        deleted[table] = cur.rowcount
-    c.commit()
-    c.close()
+    with database.connection(DB_PATH) as c:
+        for table, days in (
+            ('metrics', metrics_days),
+            ('events', events_days),
+            ('audit', audit_days),
+        ):
+            if not days:
+                continue
+            cutoff = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time() - days * 86400))
+            cur = c.execute(f'DELETE FROM {table} WHERE ts < ?', (cutoff,))
+            deleted[table] = cur.rowcount
     if any(deleted.values()):
         logger.info('retention cleanup: %s', deleted)
     return deleted
@@ -625,11 +630,9 @@ def cleanup_old(
 def purge_drill_data(drill_id: str) -> dict:
     """手动清除某演练的 metrics/events（drills 行保留作历史索引; audit 不动）"""
     init()
-    c = _conn()
-    m = c.execute('DELETE FROM metrics WHERE drill_id=?', (drill_id,)).rowcount
-    e = c.execute('DELETE FROM events WHERE drill_id=?', (drill_id,)).rowcount
-    c.commit()
-    c.close()
+    with database.connection(DB_PATH) as c:
+        m = c.execute('DELETE FROM metrics WHERE drill_id=?', (drill_id,)).rowcount
+        e = c.execute('DELETE FROM events WHERE drill_id=?', (drill_id,)).rowcount
     logger.info('purge drill data: %s metrics=%s events=%s', drill_id, m, e)
     return {'metrics': m, 'events': e}
 
@@ -639,6 +642,8 @@ def purge_drill_data(drill_id: str) -> dict:
 # ═══════════════════════════════════════════════
 
 _sampler_started = False
+_sampler_stop = threading.Event()
+_sampler_thread: threading.Thread | None = None
 _subscription_lock = threading.RLock()
 _subscription_retry = {}
 _event_subs: dict = {}  # core_sid -> gRPC events stream
@@ -721,21 +726,35 @@ def unsubscribe_events(core_sid: int) -> None:
 
 
 def start_sampler() -> None:
-    global _sampler_started
+    global _sampler_started, _sampler_thread
     if _sampler_started:
         return
+    _sampler_stop.clear()
     _sampler_started = True
-    threading.Thread(target=_sampler_loop, name='platform-db-sampler', daemon=True).start()
+    _sampler_thread = threading.Thread(
+        target=_sampler_loop, name='platform-db-sampler', daemon=True
+    )
+    _sampler_thread.start()
+
+
+def stop_sampler(timeout: float = 5.0) -> None:
+    global _sampler_started, _sampler_thread
+    _sampler_stop.set()
+    thread = _sampler_thread
+    if thread is not None and thread.is_alive():
+        thread.join(timeout=timeout)
+    _sampler_started = False
+    _sampler_thread = None
 
 
 def _sampler_loop() -> None:
-    while True:
+    while not _sampler_stop.is_set():
         try:
             _tick()
             _maybe_cleanup()
         except Exception:
             logger.exception('sampler tick failed')
-        time.sleep(5)
+        _sampler_stop.wait(5)
 
 
 def _tick() -> None:
@@ -755,9 +774,10 @@ def _tick() -> None:
 
     tokens = core_adapter.identities(b)
     # 1) reconciler: 会话消失的 active drill → interrupted（daemon 重启/被杀）
-    c = _conn()
-    actives = c.execute("SELECT drill_id, core_sid FROM drills WHERE status='active'").fetchall()
-    c.close()
+    with database.connection(DB_PATH) as c:
+        actives = c.execute(
+            "SELECT drill_id, core_sid FROM drills WHERE status='active'"
+        ).fetchall()
     for r in actives:
         if r['core_sid'] not in sessions:
             import topologies

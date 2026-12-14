@@ -1655,6 +1655,362 @@ def test_prepare_start_reuses_deployment_on_stop_start_with_realhost(monkeypatch
     assert repo.read('deployments', 'deploy-rh-keep')['status'] == 'superseded'
 
 
+def test_core_xml_rejects_real_hosts_and_native_xml_rolls_back_on_start_failure(monkeypatch):
+    """core-xml 明确拒绝 real_hosts；native_xml 启动失败时完整清理会话、drill 与部署记录。"""
+    import types
+
+    import app
+    import native_xml
+    import platform_db
+    import repository as repo
+    import topologies
+
+    with pytest.raises(ValueError, match='原生 XML 想定暂不支持配置外部真机'):
+        topologies.validate(
+            {
+                'schema_version': 2,
+                'format': 'core-xml',
+                'name': 'xml-rh',
+                'xml_text': '<scenario name="x"/>',
+                'real_hosts': [host()],
+            },
+            check_local=False,
+        )
+
+    platform_db.init()
+    deleted = []
+    fake_bridge = types.SimpleNamespace(
+        open_xml=lambda path, start: (True, 19),
+        delete_session=lambda sid: (deleted.append(sid), True)[1],
+    )
+    monkeypatch.setattr(
+        app, 'start_session', lambda sid, req: {'result': False, 'exceptions': ['boom']}
+    )
+    out = native_xml.load(fake_bridge, '<scenario name="x"/>', start=True)
+    assert out['result'] is False and deleted == [19]
+    assert platform_db.get_active_drill(19) is None
+    deps = [d for d in repo.read('deployments').values() if d.get('core_sid') == 19]
+    assert len(deps) == 1 and deps[0]['status'] == 'failed'
+
+
+def test_teardown_distinguishes_absent_vs_real_failure_and_preserves_occupancy(monkeypatch):
+    """teardown 对已不存在对象宽容 ok=True；关键释放命令真实失败/超时返 ok=False 且 state 不标 released。"""
+    import subprocess
+
+    import platform_db
+    import repository as repo
+    import topologies
+
+    platform_db.init()
+    p = rh.plan(definition(), host(), 7, 0)
+    state_dict = p.to_dict() | {'ok': True}
+
+    # 1) 对象已不存在 → ok=True
+    def absent_run(cmd, timeout=rh.RUN_TIMEOUT):
+        if cmd[:2] == ['systemctl', 'stop']:
+            return 5, 'Unit drill-rh-7-rh1.service not loaded.'
+        if cmd[:3] == ['ip', 'link', 'del']:
+            return 1, 'Cannot find device "rh7-rh1h"'
+        return 0, ''
+
+    monkeypatch.setattr(rh, '_run', absent_run)
+    res_ok = rh.teardown([state_dict], 7)
+    assert res_ok[0]['ok'] is True and 'errors' not in res_ok[0]
+
+    # 2) systemctl stop 超时 → ok=False 且 state('stopped') 保留 released=False，网段仍占位
+    def timeout_run(cmd, timeout=rh.RUN_TIMEOUT):
+        if cmd[:2] == ['systemctl', 'stop']:
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        return 0, ''
+
+    monkeypatch.setattr(rh, '_run', timeout_run)
+    drill = platform_db.issue_drill(7, identity='id-td-fail')
+    repo.put(
+        'deployments',
+        'deploy-td-fail',
+        {
+            'deployment_id': 'deploy-td-fail',
+            'core_sid': 7,
+            'drill_id': drill,
+            'status': 'running',
+            'realhost_state': [state_dict],
+        },
+    )
+    topologies.state(7, 'stopped')
+    saved = repo.read('deployments', 'deploy-td-fail')
+    assert saved['status'] == 'stopped'
+    assert saved['realhost_state'][0]['released'] is False
+    assert 'teardown_error' in saved['realhost_state'][0]
+    assert rh.subnet_holders('10.0.11.0/24') != [], '回收失败时网段必须仍被视为占用'
+
+
+def test_stop_session_and_superseded_and_delete_guard_prevent_orphan_realhost(client, monkeypatch):
+    """stop 转定义态失败仍回收；superseded 前先回收；未释放宿主资源的记录删/清空时先回收，失败则拒删。"""
+    import types
+
+    from core.api.grpc import wrappers
+
+    import app
+    import platform_db
+    import repository as repo
+    import topologies
+
+    platform_db.init()
+    p = rh.plan(definition(), host(mode='routed'), 8, 0)
+    live_state = p.to_dict() | {'ok': True}
+
+    # 1) stop_session：start_session(definition=True) 返回 False，仍须触发真机回收与状态落账
+    torn = []
+    monkeypatch.setattr(
+        rh,
+        'teardown',
+        lambda states, sid=None: (torn.append(sid), [{'name': p.name, 'ok': True}])[1],
+    )
+    drill = platform_db.issue_drill(8, identity='id-stop-fail')
+    repo.put(
+        'deployments',
+        'deploy-stop-fail',
+        {
+            'deployment_id': 'deploy-stop-fail',
+            'core_sid': 8,
+            'drill_id': drill,
+            'status': 'running',
+            'realhost_state': [live_state],
+        },
+    )
+    fake_bridge = types.SimpleNamespace(
+        get_session=lambda sid: types.SimpleNamespace(id=sid, nodes={}, links=[], options={}),
+        stop_session=lambda sid: True,
+        start_session=lambda s, definition=False: (False, ['def-restore-err']),
+    )
+    monkeypatch.setattr(app, 'bridge', fake_bridge)
+    resp = client.post('/api/sessions/8/stop')
+    assert resp.status_code == 200 and resp.json()['result'] is False
+    assert torn == [8]
+    assert repo.read('deployments', 'deploy-stop-fail')['realhost_state'][0]['released'] is True
+
+    # 2) delete_deployment / prune_deployments：未释放且回收失败 → 409 / 跳过保留台账；回收成功则允许删除
+    repo.put(
+        'deployments',
+        'deploy-orphan-guard',
+        {
+            'deployment_id': 'deploy-orphan-guard',
+            'core_sid': 9,
+            'drill_id': 'd-closed',
+            'status': 'superseded',
+            'realhost_state': [live_state],
+        },
+    )
+    monkeypatch.setattr(
+        rh, 'teardown', lambda states, sid=None: [{'name': p.name, 'ok': False, 'errors': ['busy']}]
+    )
+    assert client.delete('/deployments/deploy-orphan-guard').status_code == 409
+    pruned = client.post('/deployments/prune').json()['data']
+    assert 'deploy-orphan-guard' not in pruned['removed']
+    assert repo.read('deployments', 'deploy-orphan-guard') is not None
+
+    monkeypatch.setattr(rh, 'teardown', lambda states, sid=None: [{'name': p.name, 'ok': True}])
+    assert client.delete('/deployments/deploy-orphan-guard').status_code == 200
+    assert repo.read('deployments', 'deploy-orphan-guard') is None
+
+    # 3) prepare_start superseded 分支：旧部署仍有未释放 realhost_state 时先回收再 superseded
+    import core_adapter
+
+    monkeypatch.setattr(core_adapter, 'identities', lambda b: {'11': 'id-sup-11'})
+    monkeypatch.setattr(platform_db, 'subscribe_events', lambda sid: True)
+    fake_session = types.SimpleNamespace(
+        id=11,
+        nodes={
+            1: wrappers.Node(
+                id=1,
+                name='s1',
+                type=wrappers.NodeType.SWITCH,
+                position=wrappers.Position(x=10, y=10),
+            )
+        },
+        links=[],
+        options={},
+    )
+    monkeypatch.setattr(app, 'bridge', types.SimpleNamespace(get_session=lambda sid: fake_session))
+    d11 = platform_db.issue_drill(11, identity='id-sup-11')
+    repo.put(
+        'deployments',
+        'deploy-sup-old',
+        {
+            'deployment_id': 'deploy-sup-old',
+            'core_sid': 11,
+            'drill_id': d11,
+            'status': 'running',
+            'has_run': True,
+            'bindings': {},
+            'source': {
+                'schema_version': 2,
+                'name': 'sup',
+                'nodes': [{'id': 1, 'name': 's1', 'type': 'switch', 'x': 10, 'y': 10}],
+                'links': [],
+                'options': {},
+                'real_hosts': [host(mode='routed', address='106.14.183.122')],
+            },
+            'execution_definition': {
+                'schema_version': 2,
+                'name': 'sup',
+                'nodes': [{'id': 1, 'name': 's1', 'type': 'switch', 'x': 10, 'y': 10}],
+                'links': [],
+                'options': {},
+                'real_hosts': [host(mode='routed', address='106.14.183.121')],
+            },
+            'realhost_state': [live_state],
+        },
+    )
+    sup_calls = []
+    monkeypatch.setattr(
+        rh,
+        'teardown',
+        lambda states, sid=None: (sup_calls.append(sid), [{'name': p.name, 'ok': True}])[1],
+    )
+    topologies.prepare_start(11)
+    assert sup_calls == [11]
+    old_rec = repo.read('deployments', 'deploy-sup-old')
+    assert old_rec['status'] == 'superseded' and old_rec['realhost_state'][0]['released'] is True
+
+
+def test_restore_skips_dead_sessions_and_routed_status_heals_forward_jump(monkeypatch):
+    """restore(live_sessions=...) 跳过已消失会话；routed 模式 status() 自检并补回丢失的 FORWARD 入口。"""
+    import platform_db
+    import repository as repo
+
+    platform_db.init()
+    p = rh.plan(definition(), host(mode='routed'), 7, 0)
+    state_ok = p.to_dict() | {'ok': True}
+    repo.put(
+        'deployments',
+        'deploy-dead-sid',
+        {
+            'deployment_id': 'deploy-dead-sid',
+            'core_sid': 7,
+            'drill_id': None,
+            'status': 'running',
+            'realhost_state': [state_ok],
+        },
+    )
+    stub = RunStub()
+    monkeypatch.setattr(rh, '_run', stub)
+    assert rh.restore(live_sessions={99}) == []
+    assert stub.calls == [], '已消失会话不得发出任何宿主命令'
+
+    # routed 状态查询：FORWARD 入口缺失时幂等补回，补回成功则可达，补回失败则不可达
+    cmds = []
+
+    def routed_run(cmd, timeout=rh.RUN_TIMEOUT):
+        cmds.append(cmd)
+        if cmd[:3] == ['iptables', '-w', '-C']:
+            return 1, 'bad rule'
+        return 0, ''
+
+    monkeypatch.setattr(rh, '_run', routed_run)
+    st = rh.status('deploy-dead-sid')
+    assert st[0]['reachable'] is True
+    assert ['iptables', '-w', '-I', 'FORWARD', '1', '-j', rh.CHAIN] in cmds
+
+    monkeypatch.setattr(
+        rh,
+        '_run',
+        lambda cmd, timeout=rh.RUN_TIMEOUT: (1, 'denied') if cmd[0] == 'iptables' else (0, ''),
+    )
+    assert rh.status('deploy-dead-sid')[0]['reachable'] is False
+
+
+def test_start_session_runs_takeover_outside_mutation_lock_with_placeholder(monkeypatch):
+    """start_session 持锁写入占位（阻断并发冲突）→ 释放 mutation_lock 跑慢接管 → 回写结果。"""
+    import threading
+    import types
+
+    from core.api.grpc import wrappers
+
+    import app
+    import core_adapter
+    import platform_db
+    import repository as repo
+    import topologies
+
+    platform_db.init()
+    monkeypatch.setattr(core_adapter, 'identities', lambda b: {'12': 'id-lock-12'})
+    monkeypatch.setattr(platform_db, 'subscribe_events', lambda sid: True)
+    fake_session = types.SimpleNamespace(
+        id=12,
+        nodes={
+            1: wrappers.Node(
+                id=1,
+                name='s1',
+                type=wrappers.NodeType.SWITCH,
+                position=wrappers.Position(x=10, y=10),
+            ),
+            2: wrappers.Node(
+                id=2,
+                name='n2',
+                type=wrappers.NodeType.DOCKER,
+                image='target-x:v1',
+                position=wrappers.Position(x=80, y=10),
+            ),
+        },
+        links=[
+            wrappers.Link(
+                node1_id=1,
+                node2_id=2,
+                iface2=wrappers.Interface(id=0, ip4='10.0.11.20', ip4_mask=24),
+            )
+        ],
+        options={},
+    )
+    fake_bridge = types.SimpleNamespace(
+        get_session=lambda sid: fake_session,
+        start_session=lambda s, definition=False: (True, []),
+        node_command=lambda *a, **kw: (0, ''),
+    )
+    monkeypatch.setattr(app, 'bridge', fake_bridge)
+    drill = platform_db.issue_drill(12, identity='id-lock-12')
+    topo_def = definition(real_hosts=[host(mode='routed')])
+    repo.put(
+        'deployments',
+        'deploy-lock-12',
+        {
+            'deployment_id': 'deploy-lock-12',
+            'core_sid': 12,
+            'drill_id': drill,
+            'status': 'defined',
+            'bindings': {},
+            'has_run': False,
+            'source': topo_def,
+        },
+    )
+
+    observed = {}
+
+    def spy_takeover(defn, hosts, sid, node_command=None, live=None):
+        # 在另一线程尝试获取 mutation_lock：必须立刻拿到（证明 takeover 在锁外运行）
+        def probe():
+            got = topologies.mutation_lock.acquire(blocking=False)
+            if got:
+                topologies.mutation_lock.release()
+            observed['lock_free'] = got
+            observed['subnet_blocked'] = bool(rh.subnet_holders('10.0.11.0/24'))
+            observed['machine_blocked'] = bool(rh.machine_holders('106.14.183.121'))
+
+        t = threading.Thread(target=probe)
+        t.start()
+        t.join(2)
+        p = rh.plan(defn, hosts[0], sid, 0)
+        return [p.to_dict() | {'ok': True}]
+
+    monkeypatch.setattr(rh, 'takeover', spy_takeover)
+    monkeypatch.setattr(rh, 'live_links', lambda sid: [])
+    res = app.start_session(12, app.StartSessionRequest(definition=False))
+    assert res['result'] is True
+    assert observed == {'lock_free': True, 'subnet_blocked': True, 'machine_blocked': True}
+    final = repo.read('deployments', 'deploy-lock-12')
+    assert final['realhost_state'][0]['ok'] is True and 'veth_host' in final['realhost_state'][0]
+
+
 # ───────────── 同一台真机不得同时出现在两个会话里（2026-12-11 第五轮）─────────────
 
 

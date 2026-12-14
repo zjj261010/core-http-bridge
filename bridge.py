@@ -10,12 +10,82 @@ from __future__ import annotations
 import logging
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Generator, Iterator
+from typing import Any, Callable, Generator, Iterator, NamedTuple
 
+import grpc
 from core.api.grpc import client as grpc_client
-from core.api.grpc import wrappers
+from core.api.grpc import core_pb2_grpc, wrappers
 
 logger = logging.getLogger(__name__)
+
+# 按 RPC 类型分档设默认一元调用 deadline（流式 RPC 不经 UnaryUnary 拦截器）：
+# - 快速查询/健康检查 15s（防止 core-daemon 僵死时 /health 永久挂起）
+# - 重型生命周期 180s（留足小机器实例化 >1 分钟裕量）
+# - 节点命令 330s（略高于 action_executor.STEP_TIMEOUT=300s，防死锁同时不抢先截断）
+# - 其他一元写 RPC 30s
+DEFAULT_RPC_TIMEOUT = 30.0
+_FAST_RPCS = frozenset(
+    {
+        'GetSessions',
+        'CheckSession',
+        'GetSession',
+        'GetConfig',
+        'GetNode',
+        'GetIfaces',
+        'GetNodeLinks',
+        'GetNodeTerminal',
+        'GetSessionOptions',
+        'GetServiceDefaults',
+        'GetNodeService',
+        'GetNodeServiceFile',
+        'GetEmaneModelConfig',
+        'GetEmaneEventChannel',
+        'GetWlanConfig',
+        'GetMobilityConfig',
+        'GetMobilityConfigs',
+        'GetHooks',
+        'GetSessionLocation',
+        'GetSessionMetadata',
+    }
+)
+_HEAVY_RPCS = frozenset(
+    {'StartSession', 'StopSession', 'DeleteSession', 'OpenXml', 'SaveXml', 'ExecuteScript'}
+)
+
+
+def rpc_deadline(method: str | bytes) -> float:
+    text = method.decode('utf-8', 'ignore') if isinstance(method, bytes) else str(method or '')
+    short = text.rsplit('/', 1)[-1]
+    if short == 'NodeCommand':
+        return 330.0
+    if short in _HEAVY_RPCS:
+        return 180.0
+    if short in _FAST_RPCS:
+        return 15.0
+    return DEFAULT_RPC_TIMEOUT
+
+
+class _CallDetails(NamedTuple):
+    method: Any
+    timeout: float | None
+    metadata: Any
+    credentials: Any
+    wait_for_ready: Any
+    compression: Any
+
+
+class _DeadlineInterceptor(grpc.UnaryUnaryClientInterceptor):
+    def intercept_unary_unary(self, continuation, client_call_details, request):
+        if client_call_details.timeout is None:
+            client_call_details = _CallDetails(
+                method=client_call_details.method,
+                timeout=rpc_deadline(client_call_details.method),
+                metadata=client_call_details.metadata,
+                credentials=client_call_details.credentials,
+                wait_for_ready=getattr(client_call_details, 'wait_for_ready', None),
+                compression=getattr(client_call_details, 'compression', None),
+            )
+        return continuation(client_call_details, request)
 
 
 class CoreGrpcBridge:
@@ -38,6 +108,9 @@ class CoreGrpcBridge:
     def connect(self) -> None:
         self._client = grpc_client.CoreGrpcClient(address=self.address)
         self._client.connect()
+        if isinstance(getattr(self._client, 'channel', None), grpc.Channel):
+            intercepted = grpc.intercept_channel(self._client.channel, _DeadlineInterceptor())
+            self._client.stub = core_pb2_grpc.CoreApiStub(intercepted)
         logger.info('connected to core-daemon at %s', self.address)
 
     def close(self) -> None:
