@@ -1026,9 +1026,19 @@
     function showKey(item) {
       const area = el('div');
       const popup = P.modal('公钥与安装命令', area, [], () => {});
+      const box = el('textarea', {readonly:true, rows:3, style:'width:100%;font-family:monospace;font-size:12px'}, item.install_command);
+      const copy = async () => {
+        try {
+          if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(item.install_command); }
+          else { box.focus(); box.select(); document.execCommand('copy'); }
+          P.notice('已复制安装命令。');
+        } catch {
+          box.focus(); box.select();
+          P.notice(document.execCommand?.('copy') ? '已复制安装命令。' : '请手动复制文本框中的命令。', false);
+        }
+      };
       area.append(el('p', {class:'muted'}, '在真机上以 root 执行下面这条命令，即完成公钥安装：'),
-        el('textarea', {readonly:true, rows:3, style:'width:100%;font-family:monospace;font-size:12px'}, item.install_command),
-        el('div', {class:'actions'}, button('复制安装命令', () => navigator.clipboard?.writeText(item.install_command))));
+        box, el('div', {class:'actions'}, button('复制安装命令', copy)));
     }
     popup.footer.append(button('关闭', popup.close));
     load();
