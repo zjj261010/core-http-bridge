@@ -9,6 +9,9 @@
   let current = null, definition = null, dirty = false, selected = null, selectedLink = null;
   let view = 'edit', context = null, connect = false, firstEndpoint = null, optionsToken = 0;
   let query = '', filter = 'all', paletteQuery = '', auxiliary = false, opening = 0;
+  // 接入网段占用清单（GET /realhosts/settings 的 reserved）：画布给新画的网段选缺省地址时避开。
+  // 异步加载，失败或没加载完按空清单处理——退回"从 10.90.0.0/24 起"的现状，不阻断画图。
+  let reservedEntries = [];
   // 拓扑列表批量删除（2026-12-08）：已保存配置 + 历史记录可勾选；活动会话不可（详情里停止后删）。
   // batcher 在模块级创建——列表刷新/筛选重渲不清空勾选；逐项走单删接口，活跃部署 409 失败并保留。
   const listBatcher = P.batchDeleter({
@@ -270,11 +273,15 @@
           table(['源节点','目标地址','结果','详情'], result.results.map(r => [nodeName(r.source),r.target,labels[r.result] || r.result,r.detail]))));
       }), button('停止运行', async () => {
         if (!confirm('停止当前拓扑运行？保留拓扑配置和历史记录。')) return;
-        await sessionAction('stop'); await refresh(); P.notice('运行已停止，拓扑配置与历史记录已保留。');
+        await sessionAction('stop');
+        for (const host of definition.real_hosts || []) if (host.takeover) host.takeover = {ok:false, released:true};
+        await refresh(); P.notice('运行已停止，拓扑配置与历史记录已保留。');
       }));
       if (session) actions.append(button('删除会话', async () => {
         if (!confirm('删除此会话及其运行资源？保存的拓扑和运行历史继续保留。')) return;
-        await sessionAction('delete'); await refresh(); P.notice('会话已删除，当前保留最后查看的配置。');
+        await sessionAction('delete');
+        for (const host of definition.real_hosts || []) if (host.takeover) host.takeover = {ok:false, released:true};
+        await refresh(); P.notice('会话已删除，当前保留最后查看的配置。');
       }));
     }
     app.append(el('section', {class:'topology-panel topology-toolbar'},
@@ -573,7 +580,7 @@
       P.notice('这两个节点已有链路。点击画布上的链路即可修改。', true); return;
     }
     const link = {node1_id:firstEndpoint, node2_id:id};
-    const warning = TopologyAddressing.assign(link, definition.links, addressNodes());
+    const warning = TopologyAddressing.assign(link, definition.links, addressNodes(), TopologyAddressing.ranges(reservedFor()));
     definition.links.push(link); selectedLink = definition.links.length - 1; selected = null;
     connect = false; firstEndpoint = null; changed(); render();
     P.notice(warning || '链路已添加，可在右侧调整接口地址和参数。', !!warning);
@@ -744,6 +751,7 @@
       const state = node.takeover || {};
       if (!Object.keys(state).length) return el('span', {class:'real-host-badge', title:'外部真机（部署后接管）'}, '外部');
       if (state.ok) return el('span', {class:'real-host-badge ok', title:'已接管：双向可达'}, '已接管');
+      if (state.released) return el('span', {class:'real-host-badge', title:'会话已停止，真机接入已回收'}, '未接管');
       return el('span', {class:'real-host-badge fail', title:'接管失败：' + (state.error || state.step || '未知')}, '接管失败');
     }
     for (const node of nodes) {
@@ -769,6 +777,32 @@
       el('p', {id:'canvas-controls-hint', class:'muted topology-view-hint'}, '拖动空白处平移，滚轮缩放。聚焦画布后可用方向键、+、− 和 0。'), area);
   }
   // ── 真机接入（docs/真机接入拓扑-开发方案.md §4）──────────────────────────
+  // 接入网段的占用（§2.5）：别的已存想定里真机的接入网段、在跑的会话、宿主自身网络、隧道地址池。
+  // 本想定自己的条目不算——它已存过，那个接入网段本来就是它的。
+  function loadReserved() {
+    api('/realhosts/settings').then(result => {reservedEntries = result.reserved || [];})
+      .catch(() => {reservedEntries = [];});
+  }
+  const reservedFor = () => (reservedEntries || []).filter(entry => !current || entry.topology_id !== current.topology_id);
+  // 各台真机接入网段的现状 → [{host, range, entry}]：range 为空表示接入交换机的链路还没配地址；
+  // entry 是占用清单里命中它网段的那条
+  function accessNotes() {
+    return realHosts().filter(host => host.attach_node !== undefined).map(host => {
+      const range = TopologyAddressing.segmentSubnet(definition.links, addressNodes(), host.attach_node);
+      const entry = range && reservedFor().find(item => {
+        const other = TopologyAddressing.ranges([item])[0];
+        return other && other.first <= range.last && range.first <= other.last;
+      });
+      return {host, range, entry};
+    });
+  }
+  const ACCESS_TEXT = {
+    topology: (text, entry) => '接入网段 ' + text + ' 与' + entry.label + '的真机相同——两个想定同时部署时，后部署的一份会被拒',
+    deployment: (text, entry) => '接入网段 ' + text + ' 已被' + entry.label + '的真机占用——现在启动会被拒',
+    host: (text, entry) => '接入网段 ' + text + ' 与' + entry.label + '所在网络重叠——真机接管会被拒，请更换接入网段',
+    pool: (text, entry) => '接入网段 ' + text + ' 与' + entry.label + '重叠——保存时会被拒',
+  };
+  const accessText = note => ACCESS_TEXT[note.entry.kind](TopologyAddressing.cidr(note.range), note.entry);
   function realHostInspector(area, node) {
     const source = realHostSource(node);
     if (!source) {area.append(el('p', {class:'notice error'}, '真机声明已不存在，请刷新。')); return;}
@@ -787,13 +821,46 @@
         P.notice('已新建交换机「交换机 ' + id + '」并接入，请把它与靶标连成链路');
         return;
       }
-      source.attach_node = value ? Number(value) : undefined; changed();
+      source.attach_node = value ? Number(value) : undefined; changed(); renderAccess();
     });
     const attach = field('接入交换机（接管目标）', attachSelect);
     const subnet = field('转发网段（留空自动推导）', input(source.forward_subnet || '', value => {
       value.trim() ? (source.forward_subnet = value.trim()) : delete source.forward_subnet; changed();
     }));
-    subnet.append(el('small', {class:'muted'}, '宿主网关自动取网段内首个空闲地址（优先 .1，被节点占用则顺延）；真机地址不得落在拓扑编址网段内，保存时会校验'));
+    subnet.append(el('small', {class:'muted'}, '留空取接入交换机链路的网段；宿主网关自动取网段内首个空闲地址（优先 .1，被节点占用则顺延）。两个想定同时部署且都接真机时，接入网段不能相同；真机地址不得落在拓扑编址网段内，保存时会校验'));
+    // 接入网段的现状与出路（§2.5）：链路没配地址 → 可一键自动分配；已被别的想定、在跑的会话或宿主
+    // 自己的网络占用 → 可一键换一个空闲网段。两件事都会改写这一段节点接口的地址，必须用户确认——
+    // 引用了这些地址的服务配置、验证序列、演练命令要人工核对。RUNTIME 冻结时不出现。
+    const access = el('div', {role:'status'});
+    function accessButton(label, network, target, count) {
+      return button(label, () => {
+        const candidate = TopologyAddressing.free(definition.links, TopologyAddressing.ranges(reservedFor()));
+        if (!candidate) {P.localMessage(access, '缺省编址范围里已没有空闲网段，请手动调整接入链路的地址。', true); return;}
+        const text = TopologyAddressing.cidr(candidate);
+        if (!confirm('把' + (target ? '「' + target.name + '」' : '接入交换机') + '所在网段改为 ' + text + '？\n这一段里 ' +
+          count + ' 个节点接口的地址会被改写；引用了这些地址的服务配置、验证序列与演练命令需自行核对。')) return;
+        TopologyAddressing.readdress(definition.links, addressNodes(), network, candidate, realHosts());
+        changed(); render();
+        P.notice('接入网段已改为 ' + text + '，请核对引用了旧地址的配置。');
+      });
+    }
+    function renderAccess() {
+      const note = accessNotes().find(item => item.host === source);
+      if (!note || !editable()) {P.replace(access); return;}
+      const network = source.attach_node, target = switches.find(peer => peer.id === network);
+      const count = TopologyAddressing.segmentHosts(definition.links, addressNodes(), network).length;
+      if (!note.range) {
+        P.replace(access, count
+          ? [el('p', {class:'notice'}, '接入交换机的链路还没配地址，真机接管会失败。'), accessButton('自动分配网段', network, target, count)]
+          : el('p', {class:'muted'}, '接入交换机还没有连节点；连上后画布会自动分配一个未被占用的网段。'));
+        return;
+      }
+      const text = TopologyAddressing.cidr(note.range);
+      P.replace(access, el('p', {class: note.entry ? 'notice error' : 'muted'},
+        note.entry ? accessText(note) : '当前接入网段：' + text + '（转发网段留空即用它）'),
+        note.entry ? accessButton('换一个空闲网段', network, target, count) : null);
+    }
+    renderAccess();
     // select 单独持有：field() 返回的是 <label>，对 label 做 replaceChildren 会连标签文字一起替换掉
     const credentialSelect = select([], source.credential || '', value => {source.credential = value; changed();});
     const credential = field('凭据（隧道模式，须已生成）', credentialSelect);
@@ -827,13 +894,13 @@
       selected = allNodes()[0]?.id ?? null; changed(); render();
     });
     area.append(el('fieldset', {class:'topology-properties', disabled:!editable()},
-      propertyGroup('基本信息', name, address, attach, subnet),
+      propertyGroup('基本信息', name, address, attach, subnet, access),
       propertyGroup('接入方式', mode, modeHelp, credentialRow)),
       editable() ? el('div', {class:'actions'}, remove, button('真机接入设置', showCredentials)) : null, feedback);
     if (node.takeover && Object.keys(node.takeover).length) {
       const state = node.takeover;
-      const live = el('p', {class: state.ok ? 'notice' : 'notice error', role:'status'},
-        state.ok ? '已接管' : '接管失败：' + (state.error || state.step || '未知'));
+      const live = el('p', {class: (state.ok || state.released) ? 'notice' : 'notice error', role:'status'},
+        state.ok ? '已接管' : state.released ? '已停止，真机接入已回收' : '接管失败：' + (state.error || state.step || '未知'));
       area.append(propertyGroup('接管状态', live));
       if (context?.deployment_id && state.ok) {
         // 实时可达性来自状态端点（后端 ping 真机/隧道对端），比部署时快照更可信
@@ -884,6 +951,7 @@
     poolEdit.hidden = true;
     function renderPool(data) {
       const findings = data.findings || [], inUse = data.in_use || [];
+      reservedEntries = data.reserved || reservedEntries;  // 改池后占用清单跟着变（隧道地址池是其中一类）
       P.replace(poolView,
         el('p', {class:'muted'}, '隧道模式的点对点地址从这个池里按 /30 分配，每台真机一个；缺省 ' + data.default + '。宿主与真机所在网络不要与它重叠。'),
         el('p', {}, '当前地址池：', el('b', {}, data.tunnel_pool), data.tunnel_pool === data.default ? el('span', {class:'muted'}, '（缺省值）') : null),
@@ -1229,7 +1297,11 @@
       await api('/topology-workspace/sessions/' + context.sid + '/capture', 'POST', {identity:context.identity, definition}) :
       await api(current ? '/topologies/' + current.topology_id : '/topologies', current ? 'PUT' : 'POST', {definition, revision:current?.revision});
     current = record; definition = normalize(record.definition); dirty = false;
-    P.notice('拓扑已保存。'); await refresh(); return record;
+    // 后端的同网段提醒（非阻断）：撞上别的想定、在跑的会话或宿主自己的网络时提前说一声
+    const warnings = record.warnings || [];
+    P.notice('拓扑已保存。' + (warnings.length ? '提醒：' + warnings.join('；') : ''));
+    loadReserved();  // 刚存的想定从此也是"别的想定"：新建下一个想定时画布缺省要避开它的接入网段
+    await refresh(); return record;
   }
   async function start() {
     if (!editable()) return;
@@ -1238,13 +1310,16 @@
     const warnings = definition.format === 'core-xml' ? [] : TopologyAddressing.warnings(definition.links, addressNodes());
     const addressNotice = warnings.length ? '\nIPv4 检查\n' + warnings.slice(0, 8).join('\n') +
       (warnings.length > 8 ? '\n另有 ' + (warnings.length - 8) + ' 项。' : '') + '\n仍要启动？' : '';
+    // 接入网段已被别的会话占着时，启动会被拒：确认框里先说（保存后的提示会被"拓扑已启动"盖掉）
+    const taken = definition.format === 'core-xml' ? [] : accessNotes().filter(item => item.entry);
+    const accessNotice = taken.length ? '\n接入网段提醒\n' + taken.map(accessText).join('\n') + '\n仍要启动？' : '';
     const source = definition.nodes?.find(node => node.validation_source);
     const target = definition.nodes?.find(node => node.validation_http_port);
     const validationNotice = source && target ? '序列验证由 ' + source.name + ' 执行，目标为 ' +
       target.name + ' 的 HTTP 端口 ' + target.validation_http_port + '。\n' : '';
     if (!confirm('启动“' + definition.name + '”？\n' + allNodes().length + ' 个节点，' + (definition.links?.length || 0) + ' 条链路。\n' +
       (dirty || !current ? '当前修改会先保存。\n' : '') + (active ? '此拓扑已有 ' + active + ' 个活动会话。\n' : '') +
-      validationNotice + '将创建新的 CORE 会话，已有运行不变。' + addressNotice)) return;
+      validationNotice + '将创建新的 CORE 会话，已有运行不变。' + addressNotice + accessNotice)) return;
     if (dirty || !current) await save();
     try {
       const run = await api('/topologies/' + current.topology_id + '/deploy', 'POST', {revision:current.revision, start:true});
@@ -1273,7 +1348,9 @@
           if (!confirm('已有同名拓扑，是否以“' + name + '”导入为新拓扑？')) return;
           def.name = name;
         }
-        opening++; setDefinition(def); changed(); P.notice('本机引用检查通过。检查节点和链路后保存。');
+        const taken = preview.warnings || [];  // 接入网段撞上别的想定/会话/宿主网络：导入时一并提醒
+        opening++; setDefinition(def); changed();
+        P.notice('本机引用检查通过。检查节点和链路后保存。' + (taken.length ? '提醒：' + taken.join('；') : ''));
       } catch (error) {P.notice(error.message, true);}
     }}); control.click();
   }
@@ -1286,6 +1363,7 @@
   P.guardNavigation(() => dirty, '放弃当前尚未保存的拓扑修改？');
   window.addEventListener('keydown', event => {if (event.key === 'Escape' && connect) {connect = false; firstEndpoint = null; render();}});
   async function load() {
+    loadReserved();  // 接入网段占用清单：不参与首屏等待，晚到也只是头几条链路按缺省分配
     const results = await Promise.allSettled([api('/topology-workspace?summary=true'), api('/instances'), NativeServices.readCatalog()]);
     if (results[0].status === 'rejected') throw results[0].reason;
     data = results[0].value;

@@ -498,7 +498,9 @@ def test_takeover_continues_after_one_host_fails(monkeypatch):
     monkeypatch.setattr(os.path, 'isfile', lambda p: True)
     stub = RunStub(fail={'ip addr replace'})
     monkeypatch.setattr(rh, '_run', stub)
-    hosts = rh.validate_hosts(definition(real_hosts=[host(), host(id='rh-2', name='第二台')]))
+    hosts = rh.validate_hosts(
+        definition(real_hosts=[host(), host(id='rh-2', name='第二台', address='106.14.183.122')])
+    )
     states = rh.takeover(definition(), hosts, 7)
     assert len(states) == 2 and [s['ok'] for s in states] == [False, False]
     assert {s['name'] for s in states} == {'真机-kali', '第二台'}
@@ -1088,7 +1090,11 @@ OTHER_DEF = definition(
         }
     ]
 )
-TWO_HOSTS = [host(), host(id='rh-2', name='第二台')]
+TWO_HOSTS = [
+    host(),
+    host(id='rh-2', name='第二台', address='106.14.183.122'),
+]  # 同一交换机的两台真机
+OTHER_MACHINE = '106.14.183.99'  # 别的会话里接入的那台真机（与本用例的真机不是同一台）
 
 
 def _active(deployment_id, core_sid, state, status='running'):
@@ -1175,7 +1181,11 @@ def test_plan_follows_pool_and_avoids_taken_gateway():
 def test_tunnel_index_is_host_wide(monkeypatch):
     """序号全宿主范围分配：别的活跃部署占了 tun1、宿主上另有孤儿 tun3 → 新部署取 tun2、tun4。
     2026-12-11 实测踩坑：按部署内下标分配时，两个会话都在宿主上抢 tun1。"""
-    _active('deploy-other', 3, rh.plan(definition(), host(), 3, 0).to_dict())
+    _active(
+        'deploy-other',
+        3,
+        rh.plan(definition(), host(address=OTHER_MACHINE, name='别的真机'), 3, 0).to_dict(),
+    )
     stub = _ready(monkeypatch)
     stub.links = '5: tun3: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1500 qdisc fq\n'
     hosts = rh.validate_hosts(OTHER_DEF | {'real_hosts': TWO_HOSTS})
@@ -1276,7 +1286,11 @@ def test_subnet_holders_ignore_self_and_released():
 
 def test_preflight_blocks_subnet_held_by_other_active_deployment(monkeypatch):
     """stop→start 不经过建会话前的检查：接入网段被别的活跃部署占着，在预检里兜住"""
-    _active('deploy-other', 3, rh.plan(definition(), host(), 3, 0).to_dict())
+    _active(
+        'deploy-other',
+        3,
+        rh.plan(definition(), host(address=OTHER_MACHINE, name='别的真机'), 3, 0).to_dict(),
+    )
     stub = _ready(monkeypatch)
     state = rh.takeover(definition(), rh.validate_hosts(definition(real_hosts=[host()])), 7)[0]
     assert state['step'] == 'preflight' and '会话 3' in state['error']
@@ -1288,7 +1302,11 @@ def test_check_deploy_conflicts():
     with_host = definition(real_hosts=[host()])
     rh.check_deploy_conflicts(definition())  # 没有真机：不查
     rh.check_deploy_conflicts(with_host)  # 没有别的活跃部署：放行
-    _active('deploy-other', 3, rh.plan(definition(), host(), 3, 0).to_dict())
+    _active(
+        'deploy-other',
+        3,
+        rh.plan(definition(), host(address=OTHER_MACHINE, name='别的真机'), 3, 0).to_dict(),
+    )
     with pytest.raises(rh.RealhostError, match='会话 3'):
         rh.check_deploy_conflicts(with_host)
     wider = with_host | {
@@ -1316,7 +1334,11 @@ def test_deploy_rejects_subnet_held_by_other_deployment_before_session(monkeypat
     import topologies
 
     monkeypatch.setattr('app.bridge', MagicMock())  # 万一没拦住，也不许打到真实 daemon
-    _active('deploy-other', 3, rh.plan(definition(), host(), 3, 0).to_dict())
+    _active(
+        'deploy-other',
+        3,
+        rh.plan(definition(), host(address=OTHER_MACHINE, name='别的真机'), 3, 0).to_dict(),
+    )
     deployable = {
         'schema_version': 2,
         'name': 't',
@@ -1533,6 +1555,316 @@ def test_attach_peers_skips_cascaded_switches():
     assert rh._attach_peers(live, 1) == [(2, LINK['iface2'])], (
         '实时链路形态下节点类型取定义里的 nodes'
     )
+
+
+# ───────────── 同一台真机不得同时出现在两个会话里（2026-12-11 第五轮）─────────────
+
+
+def _other_session(deployment_id='deploy-other', core_sid=3, status='running', **host_over):
+    """别的会话里已接入这台真机的活跃部署。接入网段用 10.0.12.0/24——与本用例不同，排除网段因素"""
+    other = host(id='rh-o', name='别的会话的真机', **host_over)
+    return _active(
+        deployment_id, core_sid, rh.plan(OTHER_DEF, other, core_sid, 0).to_dict(), status=status
+    )
+
+
+def test_machine_holders_ignore_self_released_and_other_machines():
+    """按真机地址识别：本会话不算、已回收的不算、别的真机不受影响、隧道与路由模式一视同仁"""
+    _active('deploy-self', 7, rh.plan(definition(), host(), 7, 0).to_dict())
+    assert rh.machine_holders('106.14.183.121') == ['会话 7（真机-kali，运行中）']
+    assert rh.machine_holders('106.14.183.121', exclude_sid=7) == []
+    assert rh.machine_holders('106.14.183.122') == []
+    import repository as repo
+
+    record = repo.read('deployments', 'deploy-self')
+    record['realhost_state'] = [dict(s, released=True) for s in record['realhost_state']]
+    repo.put('deployments', 'deploy-self', record)
+    assert rh.machine_holders('106.14.183.121') == [], '停止会话即回收真机接入，不再占用这台真机'
+    _other_session('deploy-routed', 8, mode='routed')
+    assert rh.machine_holders('106.14.183.121') == ['会话 8（别的会话的真机，运行中）'], (
+        '路由模式同样占用这台真机'
+    )
+
+
+def test_preflight_blocks_real_machine_used_by_other_session(monkeypatch):
+    """stop→start 不经过建会话前的检查：真机在别的会话里，接管前预检兜住；接入网段不同也一样拒"""
+    _other_session()
+    stub = _ready(monkeypatch)
+    state = rh.takeover(definition(), rh.validate_hosts(definition(real_hosts=[host()])), 7)[0]
+    assert state['ok'] is False and state['step'] == 'preflight'
+    assert (
+        '真机-kali（106.14.183.121）已在别的会话接入（会话 3（别的会话的真机，运行中））'
+        in state['error']
+    )
+    assert '同一台真机不能同时出现在两个会话里' in state['error']
+    assert 'veth_host' not in state, '预检不过的失败状态不得带 veth_host（否则会被重建/回收）'
+    assert not any(
+        c[0] in ('systemd-run', 'iptables') or c[:2] == ['ip', 'link'] for c in stub.calls
+    ), '预检不过：不碰宿主'
+
+
+def test_validate_rejects_same_machine_twice_in_one_definition(client):
+    """同一台真机在一个想定里只能写一处（R8，2026-12-11 定稿）：保存与部署时拒；两台不同真机照常"""
+    twice = [host(), host(id='rh-2', name='第二处接入')]
+    with pytest.raises(
+        rh.RealhostError, match='第二处接入：与 真机-kali 是同一台真机（106.14.183.121）'
+    ):
+        rh.validate_hosts(OTHER_DEF | {'real_hosts': twice})
+    blocked = client.post(
+        '/topologies/import-check',
+        json={
+            'definition': {
+                'schema_version': 2,
+                'name': 't',
+                'nodes': [
+                    {'id': 1, 'type': 'switch', 'name': 's'},
+                    {'id': 2, 'type': 'host', 'name': 'n'},
+                ],
+                'links': [
+                    {'node1_id': 1, 'node2_id': 2, 'iface2': {'ip4': '10.0.11.20', 'ip4_mask': 24}}
+                ],
+                'real_hosts': twice,
+            }
+        },
+    )
+    assert blocked.status_code == 400, blocked.text
+    assert '同一台真机在一个想定里只能写一处' in blocked.json()['detail']
+    out = rh.validate_hosts(OTHER_DEF | {'real_hosts': TWO_HOSTS})
+    assert [h['address'] for h in out] == ['106.14.183.121', '106.14.183.122'], '两台不同真机照常'
+
+
+def test_preflight_reports_machine_and_subnet_conflicts_together(monkeypatch):
+    """同一个想定再启动一份：真机与接入网段都撞，两条原因一次给全"""
+    _active('deploy-other', 3, rh.plan(definition(), host(), 3, 0).to_dict())
+    _ready(monkeypatch)
+    state = rh.takeover(definition(), rh.validate_hosts(definition(real_hosts=[host()])), 7)[0]
+    assert state['step'] == 'preflight'
+    assert '真机-kali（106.14.183.121）已在别的会话接入' in state['error']
+    assert '接入网段 10.0.11.0/24 已被其它真机部署占用' in state['error']
+
+
+def _conflict(definition_with_host):
+    with pytest.raises(rh.RealhostError) as caught:
+        rh.check_deploy_conflicts(definition_with_host)
+    return str(caught.value)
+
+
+def test_check_deploy_conflicts_rejects_real_machine_in_other_session():
+    """建会话前：真机已被别的会话占用 → 拒并说明是哪个会话；接入网段不同也拒；回收后放行"""
+    with_host = definition(real_hosts=[host()])
+    _other_session()
+    message = _conflict(with_host)
+    assert (
+        '真机-kali（106.14.183.121）已在别的会话接入（会话 3（别的会话的真机，运行中））' in message
+    )
+    assert '接入网段' not in message, '两边接入网段不同：只报真机这一条'
+    _other_session('deploy-stale', 5, status='stopped')
+    assert '会话 5（别的会话的真机，已停止，真机接入尚未回收）' in _conflict(with_host)
+    rh.check_deploy_conflicts(
+        definition(real_hosts=[host(address='106.14.183.122')])
+    )  # 换一台真机：放行
+    import repository as repo
+
+    for deployment_id in ('deploy-other', 'deploy-stale'):
+        record = repo.read('deployments', deployment_id)
+        record['realhost_state'] = [dict(s, released=True) for s in record['realhost_state']]
+        repo.put('deployments', deployment_id, record)
+    rh.check_deploy_conflicts(with_host)  # 那两个会话都回收了真机接入：放行（抛了用例即失败）
+
+
+def test_check_deploy_conflicts_lists_machine_and_subnet_together():
+    """同一个想定再部署一份：真机与接入网段都撞，一次列全（免得改完一处才看到下一处）"""
+    _active('deploy-other', 3, rh.plan(definition(), host(), 3, 0).to_dict())
+    message = str(_conflict(definition(real_hosts=[host()])))
+    assert '真机-kali（106.14.183.121）已在别的会话接入（会话 3' in message
+    assert '；真机-kali：接入网段 10.0.11.0/24 已被其它真机部署占用（会话 3' in message
+
+
+def test_deploy_rejects_real_machine_in_other_session_before_session(monkeypatch):
+    """建会话之前就拒：真机在别的会话里 → 409（接入网段不同也拒），不新建部署记录"""
+    from unittest.mock import MagicMock
+
+    from fastapi import HTTPException
+
+    import topologies
+
+    monkeypatch.setattr('app.bridge', MagicMock())  # 万一没拦住，也不许打到真实 daemon
+    _other_session()
+    deployable = {
+        'schema_version': 2,
+        'name': 't',
+        'nodes': [{'id': 1, 'type': 'switch', 'name': 's'}, {'id': 2, 'type': 'host', 'name': 'n'}],
+        'links': [{'node1_id': 1, 'node2_id': 2, 'iface2': {'ip4': '10.0.11.20', 'ip4_mask': 24}}],
+        'real_hosts': [host()],
+    }
+    with pytest.raises(HTTPException) as caught:
+        topologies.deploy_definition(deployable)
+    detail = caught.value.detail
+    assert caught.value.status_code == 409
+    assert (
+        '同一台真机不能同时出现在两个会话里' in detail
+        and '会话 3（别的会话的真机，运行中）' in detail
+    )
+    import repository as repo
+
+    assert list(repo.read('deployments')) == ['deploy-other'], '没有新建部署记录'
+
+
+# ───────────── 接入网段的缺省与占用（2026-12-14 第六轮）─────────────
+
+
+def _two_switch_def(second_ip='10.90.0.20', cascade=False):
+    nodes = [
+        {'id': 1, 'type': 'switch', 'name': 's1'},
+        {'id': 2, 'type': 'host', 'name': 'n1'},
+        {'id': 3, 'type': 'switch', 'name': 's2'},
+        {'id': 4, 'type': 'host', 'name': 'n2'},
+    ]
+    links = [
+        {'node1_id': 1, 'node2_id': 2, 'iface2': {'ip4': '10.90.0.10', 'ip4_mask': 24}},
+        {'node1_id': 3, 'node2_id': 4, 'iface2': {'ip4': second_ip, 'ip4_mask': 24}},
+    ]
+    if cascade:
+        links.append({'node1_id': 1, 'node2_id': 3})
+    return {
+        'schema_version': 2,
+        'name': 'two-sw',
+        'nodes': nodes,
+        'links': links,
+        'real_hosts': [
+            host(id='rh-1', name='真机A', attach_node=1, address='106.14.183.121'),
+            host(id='rh-2', name='真机B', attach_node=3, address='106.14.183.122'),
+        ],
+    }
+
+
+def test_access_reservations_lists_pool_host_topologies_and_deployments(monkeypatch, client):
+    """占用清单涵盖四类：隧道池、宿主网卡（跳过 tun/rh 平台口，docker0 算）、已存想定（可排除自己）、活跃部署"""
+    import repository as repo
+
+    monkeypatch.setattr(
+        rh,
+        '_run',
+        RunStub(
+            addr4='2: eth0    inet 172.27.6.7/20 scope global eth0\n'
+            '3: docker0    inet 172.17.0.1/16 scope global docker0\n'
+            '4: tun1    inet 10.250.0.1/30 scope global tun1\n'
+            '5: rh1-rh1h    inet 10.0.11.1/24 scope global rh1-rh1h\n'
+        ),
+    )
+    repo.put(
+        'topologies',
+        'topo-a',
+        {
+            'topology_id': 'topo-a',
+            'name': '想定A',
+            'definition': definition(real_hosts=[host()]),
+            'revision': 1,
+        },
+    )
+    _active('deploy-run', 4, rh.plan(OTHER_DEF, host(address=OTHER_MACHINE), 4, 0).to_dict())
+    entries = rh.access_reservations()
+    by_kind = {(e['kind'], e['subnet']): e for e in entries}
+    assert ('pool', rh.DEFAULT_TUNNEL_BASE) in by_kind
+    assert ('host', '172.27.0.0/20') in by_kind and ('host', '172.17.0.0/16') in by_kind
+    assert not any('tun1' in e['label'] or 'rh1-rh1h' in e['label'] for e in entries), (
+        '平台接口不算宿主网络'
+    )
+    assert by_kind[('topology', '10.0.11.0/24')]['topology_id'] == 'topo-a'
+    assert ('deployment', '10.0.12.0/24') in by_kind
+    assert not any(e.get('topology_id') == 'topo-a' for e in rh.access_reservations('topo-a'))
+    settings = client.get('/realhosts/settings').json()['data']
+    assert 'reserved' in settings and any(e['kind'] == 'pool' for e in settings['reserved'])
+
+
+def test_access_warnings_and_save_endpoint(monkeypatch, client):
+    """三类提醒措辞 + 保存端点：同网段第二个想定 201 且 data.warnings 点名第一个；无重叠不带 warnings 键"""
+    monkeypatch.setattr(
+        rh,
+        '_run',
+        RunStub(addr4='2: eth0    inet 10.90.8.7/24 scope global eth0\n'),
+    )
+    _active('deploy-run', 4, rh.plan(OTHER_DEF, host(address=OTHER_MACHINE), 4, 0).to_dict())
+    def_a = {
+        'schema_version': 2,
+        'name': '想定A',
+        'nodes': [{'id': 1, 'type': 'switch', 'name': 's'}, {'id': 2, 'type': 'host', 'name': 'n'}],
+        'links': [{'node1_id': 1, 'node2_id': 2, 'iface2': {'ip4': '10.90.0.10', 'ip4_mask': 24}}],
+        'real_hosts': [host(address='106.14.183.121')],
+    }
+    first = client.post('/topologies', json={'definition': def_a})
+    assert first.status_code == 201, first.text
+    assert 'warnings' not in first.json()['data'], '没有重叠时不带 warnings 键'
+
+    def_b = {**def_a, 'name': '想定B', 'real_hosts': [host(address='106.14.183.122')]}
+    second = client.post('/topologies', json={'definition': def_b})
+    assert second.status_code == 201, second.text
+    warnings = second.json()['data'].get('warnings') or []
+    assert any('10.90.0.0/24' in w and '想定「想定A」' in w for w in warnings), warnings
+
+    # 覆盖另两类提醒措辞：活跃会话、宿主网卡
+    w_dep = rh.access_warnings(OTHER_DEF | {'real_hosts': [host()]})
+    assert any('会话 4' in w and '现在启动会被拒' in w for w in w_dep), w_dep
+    host_def = {
+        **def_a,
+        'links': [{'node1_id': 1, 'node2_id': 2, 'iface2': {'ip4': '10.90.8.10', 'ip4_mask': 24}}],
+    }
+    w_host = rh.access_warnings(host_def)
+    assert any('eth0' in w and '真机接管会被拒' in w for w in w_host), w_host
+
+
+def test_validate_segments_r9_and_endpoints(monkeypatch, client):
+    """R9：不同交换机同网段拒（保存 400、部署 400）；级联同段放行、不同网段放行；导入检查不阻断"""
+    from unittest.mock import MagicMock
+
+    from fastapi import HTTPException
+
+    import topologies
+
+    monkeypatch.setattr('app.bridge', MagicMock())
+    monkeypatch.setattr(rh, '_run', RunStub(addr4=''))
+    bad = _two_switch_def(second_ip='10.90.0.20', cascade=False)
+    with pytest.raises(rh.RealhostError, match='却接在另一段网络上'):
+        rh.validate_segments(bad)
+    assert client.post('/topologies', json={'definition': bad}).status_code == 400
+    with pytest.raises(HTTPException) as caught:
+        topologies.deploy_definition(bad)
+    assert caught.value.status_code == 400 and '却接在另一段网络上' in caught.value.detail
+    assert client.post('/topologies/import-check', json={'definition': bad}).status_code == 200
+
+    # 级联同段 / 不同网段均放行
+    rh.validate_segments(_two_switch_def(second_ip='10.90.0.20', cascade=True))
+    rh.validate_segments(_two_switch_def(second_ip='10.90.1.20', cascade=False))
+
+
+def test_preflight_blocks_host_network_overlap(monkeypatch):
+    """接管前预检：接入网段与宿主网卡重叠 → 拒并点名接口，不碰宿主；tun1/rh1-rh1h 不算"""
+    _ready(monkeypatch)
+    stub = RunStub(
+        addr4='2: eth0    inet 10.90.0.9/24 scope global eth0\n'
+        '3: tun1    inet 10.0.11.1/24 scope global tun1\n'
+        '4: rh1-rh1h    inet 10.0.11.2/24 scope global rh1-rh1h\n'
+    )
+    monkeypatch.setattr(rh, '_run', stub)
+    bad_def = definition(
+        links=[
+            {
+                'node1_id': 1,
+                'node2_id': 2,
+                'iface1': {},
+                'iface2': {'ip4': '10.90.0.20', 'ip4_mask': 24},
+            }
+        ],
+        real_hosts=[host()],
+    )
+    state = rh.takeover(bad_def, rh.validate_hosts(bad_def), 7)[0]
+    assert state['step'] == 'preflight'
+    assert '与宿主自身网络重叠（eth0 10.90.0.9/24）' in state['error']
+    assert not any(
+        c[0] in ('systemd-run', 'iptables') or c[:2] == ['ip', 'link'] for c in stub.calls
+    )
+    # tun1 / rh1-rh1h 上的 10.0.11.0/24 不算宿主网络重叠
+    assert rh._host_network_conflicts('10.0.11.0/24') == []
 
 
 # ───────────── 密码引导装公钥（2026-12-08，密码不落盘）─────────────

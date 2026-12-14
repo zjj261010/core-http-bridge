@@ -54,6 +54,15 @@ class RealhostError(ValueError):
 # ───────────────────────────── 纯函数层 ─────────────────────────────
 
 
+def _machine_key(address) -> str | None:
+    """ "同一台真机"的识别键——真机地址（归一化后的地址文本；解析不了的原样比）。"""
+    text = str(address or '').strip()
+    try:
+        return str(ipaddress.ip_address(text))
+    except ValueError:
+        return text or None
+
+
 def validate_hosts(definition: dict, pool: str | None = None) -> list[dict]:
     """校验并归一化 real_hosts 段（想定保存与部署时调用，不合法即抛 RealhostError）。
 
@@ -69,6 +78,7 @@ def validate_hosts(definition: dict, pool: str | None = None) -> list[dict]:
         raise RealhostError('real_hosts 须为数组')
     nodes = {n['id']: n for n in definition.get('nodes') or []}
     used_ids: set[str] = set()
+    machines: dict[str, str] = {}  # 识别键 → 首次出现的真机名（R8：同一台真机只能写一处）
     out = []
     for host in hosts:
         if not isinstance(host, dict):
@@ -87,6 +97,9 @@ def validate_hosts(definition: dict, pool: str | None = None) -> list[dict]:
         used_ids.add(hid)
         if mode not in MODES:
             raise RealhostError(f'{name}：mode 仅支持 {" / ".join(MODES)}')
+        if not address:
+            # 真机地址是必填项（宿主连真机、节点回程、"同一台真机"识别都靠它），与转发网段无推导关系
+            raise RealhostError(f'{name}：真机地址不能为空（填真机自己的地址，不是接入网段）')
         if not _ADDRESS.match(address):
             raise RealhostError(f'{name}：真机地址无效（{address!r}）')
         try:
@@ -106,6 +119,15 @@ def validate_hosts(definition: dict, pool: str | None = None) -> list[dict]:
                 f'{name}：真机地址 {address} 不是可寻址的单播地址'
                 '（回环、全零、链路本地、组播、保留地址均不支持）'
             )
+        key = _machine_key(address)
+        if key in machines:
+            # R8：同一台真机在一个想定里只能写一处——两处接同一接入网段时，真机侧两条隧道
+            # 各自下发同一条回程路由、互相顶掉，实际只有一条生效；跨会话的占用另由部署前检查拦
+            raise RealhostError(
+                f'{name}：与 {machines[key]} 是同一台真机（{address}）——'
+                '同一台真机在一个想定里只能写一处'
+            )
+        machines[key] = name
         if mode == 'tunnel' and addr in pool_net:
             # R4：真机自身地址占了池内地址——真机上同一地址会同时出现在网卡与隧道两端
             raise RealhostError(
@@ -863,19 +885,58 @@ def subnet_holders(subnet: str, exclude_sid=None) -> list[str]:
     return holders
 
 
+def machine_holders(address: str, exclude_sid=None) -> list[str]:
+    """活跃真机部署里已经在用这台真机的（按真机地址识别；exclude_sid 指定的会话不算）。
+
+    同一台真机不能同时出现在两个会话里（2026-12-11 定稿）：真机只有一张路由表，两个会话的
+    回程路由都往它上面压；接入网段相同时它更是分不清两个会话里的同一个节点地址（实测：
+    第二个会话 0/5）。停止会话即回收真机接入（状态标 released），所以占用只算 running
+    与尚未回收的部署；隧道与路由模式一视同仁。
+    """
+    key = _machine_key(address)
+    holders = []
+    for record in active_deployments():
+        if exclude_sid is not None and record.get('core_sid') == exclude_sid:
+            continue
+        for state in record['realhost_state']:
+            if key and _machine_key(state.get('address')) == key:
+                running = record.get('status') == 'running'
+                holders.append(
+                    f'会话 {record.get("core_sid")}（{state.get("name")}，'
+                    + ('运行中' if running else '已停止，真机接入尚未回收')
+                    + '）'
+                )
+    return holders
+
+
+def _machine_conflict(name, address, holders: list[str]) -> str:
+    return (
+        f'{name}（{address}）已在别的会话接入（{"、".join(holders)}）——'
+        '同一台真机不能同时出现在两个会话里，请先停止那个会话，或更换真机'
+    )
+
+
 def check_deploy_conflicts(definition: dict) -> None:
-    """建会话之前的检查：接入网段已被别的活跃真机部署占用即拒。没有 real_hosts 不查。"""
+    """建会话之前的检查：真机本身、或它的接入网段，已被别的活跃真机部署占用即拒。
+
+    没有 real_hosts 不查。问题一次列全（同一想定再部署一份时真机与接入网段都撞），
+    免得改完一处才看到下一处。stop→start 不经过这里，在 preflight 里兜住。
+    """
+    problems = []
     for host in definition.get('real_hosts') or []:
+        address = host.get('address')
+        if holders := machine_holders(address):
+            problems.append(_machine_conflict(host.get('name'), address, holders))
         subnet = host.get('forward_subnet') or forward_subnet_for(
             definition, host.get('attach_node')
         )
-        if not subnet:
-            continue
-        if holders := subnet_holders(subnet):
-            raise RealhostError(
+        if subnet and (holders := subnet_holders(subnet)):
+            problems.append(
                 f'{host.get("name")}：接入网段 {subnet} 已被其它真机部署占用（{"、".join(holders)}）'
                 '——宿主网关地址在宿主上必须唯一，请更换接入网段，或先停止那些部署'
             )
+    if problems:
+        raise RealhostError('；'.join(problems))
 
 
 _ADDR_LINE = re.compile(r'\binet (\d{1,3}(?:\.\d{1,3}){3}/\d+)')
@@ -938,6 +999,194 @@ def pool_report(pool: str, baseline: str | None = None) -> list[dict]:
                 }
             )
     return out
+
+
+# ───────────────────────── 接入网段的缺省与占用 ─────────────────────────
+
+_PLATFORM_IFACE = re.compile(
+    r'^(tun\d+|rh\d+-)'
+)  # 平台自己的接口：隧道 tunN、真机网关 veth rh<会话>-…
+
+
+def _overlaps(subnet: str, other: str) -> bool:
+    try:
+        return ipaddress.ip_network(subnet, strict=False).overlaps(
+            ipaddress.ip_network(other, strict=False)
+        )
+    except ValueError:
+        return False
+
+
+def _host_networks() -> list[tuple[str, str]]:
+    """宿主自身网卡所在的网络 → [(接口, CIDR)]。
+
+    平台自己的隧道（tunN）与真机网关 veth（rh<会话>-…）不算——它们的地址本来就在隧道池与
+    接入网段内。docker0 这类是宿主真在用的网络，照算。
+    """
+    rc, text = _run(['ip', '-o', '-4', 'addr', 'show'])
+    return [
+        (device, cidr)
+        for device, cidr in _parse_addresses(text if rc == 0 else '')
+        if not _PLATFORM_IFACE.match(device)
+    ]
+
+
+def _host_network_conflicts(subnet: str) -> list[str]:
+    """接入网段撞上的宿主自身网络 → ['eth0 172.27.6.7/20', …]。"""
+    return [f'{device} {cidr}' for device, cidr in _host_networks() if _overlaps(subnet, cidr)]
+
+
+def access_subnets(definition: dict) -> list[str]:
+    """想定里各台真机的接入网段（显式或从接入交换机链路推导；推不出的不计），去重保序。"""
+    out = []
+    for host in (definition or {}).get('real_hosts') or []:
+        subnet = host.get('forward_subnet') or forward_subnet_for(
+            definition, host.get('attach_node')
+        )
+        if not subnet:
+            continue
+        try:
+            network = str(ipaddress.ip_network(subnet, strict=False))
+        except ValueError:
+            continue
+        if network not in out:
+            out.append(network)
+    return out
+
+
+def access_reservations(exclude_topology_id=None) -> list[dict]:
+    """接入网段的占用清单 → [{subnet, kind, label, topology_id?}]。
+
+    画布给新画的网段选缺省地址时避开这些（GET /realhosts/settings 的 reserved）；保存想定时的
+    同网段提醒（access_warnings）也由它得出。四类：pool 隧道地址池 / host 宿主自身网卡所在的
+    网络 / topology 别的已存想定里真机的接入网段 / deployment 活跃部署正占着的接入网段。
+    只读，不探测真机。
+    """
+    import repository as repo
+
+    out = [{'subnet': current_pool(), 'kind': 'pool', 'label': '隧道地址池'}]
+    for device, cidr in _host_networks():
+        try:
+            network = str(ipaddress.ip_network(cidr, strict=False))
+        except ValueError:
+            continue
+        out.append({'subnet': network, 'kind': 'host', 'label': f'宿主网卡 {device}（{cidr}）'})
+    for record in repo.read('topologies').values():
+        definition = record.get('definition')
+        if record.get('topology_id') == exclude_topology_id or not isinstance(definition, dict):
+            continue
+        topology_id, name = (
+            record.get('topology_id'),
+            record.get('name') or record.get('topology_id'),
+        )
+        for subnet in access_subnets(definition):
+            out.append(
+                {
+                    'subnet': subnet,
+                    'kind': 'topology',
+                    'label': f'想定「{name}」',
+                    'topology_id': topology_id,
+                }
+            )
+    seen = set()
+    for record in active_deployments():
+        for state in record['realhost_state']:
+            subnet = state.get('forward_subnet')
+            if not subnet:
+                continue
+            try:
+                subnet = str(ipaddress.ip_network(subnet, strict=False))
+            except ValueError:
+                continue
+            label = f'会话 {record.get("core_sid")}（{state.get("name")}）'
+            if (subnet, label) not in seen:
+                seen.add((subnet, label))
+                out.append({'subnet': subnet, 'kind': 'deployment', 'label': label})
+    return out
+
+
+def access_warnings(definition: dict, exclude_topology_id=None) -> list[str]:
+    """保存想定时的非阻断提醒：接入网段撞上别的想定、在跑的会话或宿主自己的网络。
+
+    不拦——撞别的想定只在"两个同时部署且都接真机"时才出问题，那是部署时拒；撞宿主网络是
+    接管前预检拒。这里提前说一声，免得等到部署才发现。隧道地址池不提：保存时 R2 就拒了。
+    """
+    warnings = []
+    for subnet in access_subnets(definition):
+        for entry in access_reservations(exclude_topology_id):
+            if not _overlaps(subnet, entry['subnet']):
+                continue
+            kind, label = entry['kind'], entry['label']
+            if kind == 'topology':
+                warnings.append(
+                    f'接入网段 {subnet} 与{label}的真机相同——两个想定同时部署时，'
+                    '后部署的一份会被拒（可在真机属性里换一个空闲网段）'
+                )
+            elif kind == 'deployment':
+                warnings.append(f'接入网段 {subnet} 已被{label}的真机占用——现在启动会被拒')
+            elif kind == 'host':
+                warnings.append(
+                    f'接入网段 {subnet} 与{label}所在网络重叠——真机接管会被拒，请更换接入网段'
+                )
+    return warnings
+
+
+def _network_nodes(definition: dict) -> set:
+    """交换机与集线器（类型名与数字皆可）——广播段由它们连起来。"""
+    return {
+        node.get('id')
+        for node in (definition or {}).get('nodes') or []
+        if str(node.get('type', '')).lower() in ('switch', 'hub', '4', '5')
+    }
+
+
+def _same_segment(definition: dict, first, second) -> bool:
+    """两台接入交换机是否在同一广播段（直接级联，或经别的交换机/集线器连着）。"""
+    if first == second:
+        return True
+    networks, parent = _network_nodes(definition), {}
+
+    def find(x):
+        while parent.setdefault(x, x) != x:
+            x = parent[x]
+        return x
+
+    for link in (definition or {}).get('links') or []:
+        a, b = link.get('node1_id'), link.get('node2_id')
+        if a in networks and b in networks:
+            parent[find(a)] = find(b)
+    return first in networks and second in networks and find(first) == find(second)
+
+
+def validate_segments(definition: dict) -> None:
+    """R9：同一想定里两台真机的接入网段重叠时，必须接在同一广播段。
+
+    接在两段不同的网络上却用同一个网段：宿主上会有两条同网段的路由，真机的回包分不清该回
+    哪一段——2026-12-11 实测第二台"接管成功"却静默通到了第一段。级联的交换机算同一段
+    （网关依次 .1/.2，正常）。保存与部署时调用；不放进 validate_hosts——那个函数还被地址池
+    报告和导入检查调用，放进去会把问题误报成地址池的事，还会让带毛病的文件导不进来。
+    """
+    hosts = [
+        (
+            host,
+            host.get('forward_subnet') or forward_subnet_for(definition, host.get('attach_node')),
+        )
+        for host in (definition or {}).get('real_hosts') or []
+    ]
+    for index, (later, subnet) in enumerate(hosts):
+        if not subnet:
+            continue
+        for earlier, other in hosts[:index]:
+            if not other or not _overlaps(subnet, other):
+                continue
+            if _same_segment(definition, later.get('attach_node'), earlier.get('attach_node')):
+                continue
+            raise RealhostError(
+                f'{later.get("name")}：接入网段 {subnet} 与 {earlier.get("name")} 的相同，'
+                f'却接在另一段网络上（交换机 {later.get("attach_node")} 与 '
+                f'{earlier.get("attach_node")} 之间没有级联）——宿主回包分不清这两段，'
+                '真机会通到另一段去。请把两台真机接到同一网段，或把两段改成不同的网段'
+            )
 
 
 # ───────────────────────── 接管前预检 ─────────────────────────
@@ -1014,11 +1263,15 @@ def preflight(p: Plan, core_sid: int | None = None) -> tuple[str | None, list[st
     """接管前检查，只读探测、不改任何配置。返回 (失败原因 | None, 提醒列表)。
 
     确定会坏的拒绝：宿主自己占用了隧道对端地址；真机自身网络与隧道地址或接入网段重叠；
-    接入网段已被别的活跃部署占用（stop→start 这条路不经过建会话前的检查，在这里兜住）。
+    真机已在别的会话接入；接入网段已被别的活跃部署占用，或与宿主自身网络重叠（后几条
+    stop→start 不经过建会话前的检查，在这里兜住）。
     可能影响别的机器的只提醒：隧道对端地址落在宿主直连网段内。
     真机侧探测失败（连不上、没有 ip 命令）不判失败——那是后续隧道流程的事，那边有明确报错。
     """
     errors, warnings = [], []
+    # 同一台真机不能同时出现在两个会话里：只查部署记录、不用探测，放在最前面；本会话自己不算
+    if holders := machine_holders(p.address, core_sid):
+        errors.append(_machine_conflict(p.name, p.address, holders))
     if p.mode == 'tunnel':
         conflict = host_route_conflict(p.tunnel_remote)
         if conflict['level'] == 'error':
@@ -1038,6 +1291,13 @@ def preflight(p: Plan, core_sid: int | None = None) -> tuple[str | None, list[st
         errors.append(
             f'接入网段 {p.forward_subnet} 已被其它真机部署占用（{"、".join(holders)}）'
             '——宿主网关地址在宿主上必须唯一，请更换接入网段，或先停止那些部署'
+        )
+    if p.forward_subnet and (hits := _host_network_conflicts(p.forward_subnet)):
+        # 2026-12-11 隔离实测：接入网段与宿主所在网络同前缀、网关又取到上游网关地址时，宿主
+        # 默认路由失效；是宿主所在网络的更具体子网时，该子网内的机器全被吸到真机网关上
+        errors.append(
+            f'接入网段 {p.forward_subnet} 与宿主自身网络重叠（{"、".join(hits)}）'
+            '——接管会把宿主发往该网段的流量吸到真机网关上，可能让宿主断网，请更换接入网段'
         )
     return ('；'.join(errors) if errors else None), warnings
 
@@ -1253,6 +1513,7 @@ def _settings_view(pool: str, baseline: str | None = None) -> dict:
         'default': DEFAULT_TUNNEL_BASE,
         'in_use': tunnel_users(),
         'findings': pool_report(pool, baseline),
+        'reserved': access_reservations(),  # 接入网段占用清单：画布给新网段选缺省地址时避开
     }
 
 

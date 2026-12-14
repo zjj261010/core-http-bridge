@@ -2,6 +2,7 @@
    覆盖：① 整页首屏渲染无运行时错 ② 含 real_hosts 的想定渲染（外部节点/接管示意/角标）
         ③ 真机属性面板组装 ④ 添加真机 ⑤ allNodes() 不被真机污染（ID 分配/连线校验安全）
         ⑥ 无真机的想定不受影响 ⑦ 凭据面板 ⑧ 真机接入设置弹窗（隧道地址池）
+        ⑨ 画布缺省编址避开占用清单 ⑩ 属性面板的接入网段提示与一键换网段 ⑪ 保存提醒
    抓的是 new Function 查不出的运行时错（整页重写后的页面必须过本测试再交付） */
 import {readFileSync} from 'fs';
 import assert from 'assert';
@@ -54,7 +55,9 @@ globalThis.innerWidth = 1280;
 globalThis.location = {protocol:'http:', host:'localhost:8080', pathname:'/static/topologies.html', search:'', hash:''};
 globalThis.history = {pushState(){}, replaceState(){}};
 globalThis.localStorage = {getItem(){return null;}, setItem(){}, removeItem(){}};
-globalThis.confirm = () => true;
+let CONFIRM = true;   // 确认框桩的返回值：改地址这类动作要先验证"用户取消时什么都不动"
+const CONFIRMS = [];  // 确认框文案（断言写明了影响范围）
+globalThis.confirm = text => {CONFIRMS.push(String(text)); return CONFIRM;};
 globalThis.navigator = {clipboard: {writeText: async () => {}}};
 globalThis.requestAnimationFrame = fn => fn();
 
@@ -99,7 +102,7 @@ import vm from 'vm';
 const managerSrc = readFileSync('/opt/core-http-bridge/static/topology-manager.js', 'utf-8');
 if (!managerSrc.trimEnd().endsWith('})();')) throw Error('topology-manager.js 尾部结构变化');
 const hooked = managerSrc.trimEnd().slice(0, -'})();'.length) +
-  'window.__test={setDefinition,allNodes,canvasNodes,realHosts,isRealHost,realHostSource,addRealHost,realHostInspector,nodeKind,canvas,render,showCredentials,definition:()=>definition};})();';
+  'window.__test={setDefinition,allNodes,canvasNodes,realHosts,isRealHost,realHostSource,addRealHost,realHostInspector,nodeKind,canvas,render,showCredentials,save,accessNotes,accessText,accessing:TopologyAddressing,setReserved:entries=>{reservedEntries=entries;},definition:()=>definition};})();';
 const bundle = ['platform-ui.js', 'native-services.js', 'network-activity.js', 'topology-addressing.js']
   .map(file => readFileSync('/opt/core-http-bridge/static/' + file, 'utf-8')).join('\n;\n') + '\n;\n' + hooked;
 vm.runInThisContext(bundle, {filename: 'topologies.bundle.js'});
@@ -335,6 +338,100 @@ check('无真机的想定：零真机渲染、无接管示意', () => {
   const refused = findAll(dialog, node => node._attrs?.role === 'status' && String(node.textContent).includes('正在使用当前地址池'))[0];
   assert(refused && refused.className === 'notice error', '后端拒绝未原样提示：' + (refused?.textContent || '无'));
   passed++; console.log('✓ 真机接入设置弹窗：地址池区渲染 / 重叠报告 / 修改提交 / 后端拒绝提示');
+}
+
+// ── ⑨ 画布缺省编址：新画的网段避开占用清单（2026-12-14 第六轮）──
+{
+  const A = T.accessing, nodes = [{id:1, type:'switch'}, {id:2, type:'host'}];
+  const link = {node1_id:1, node2_id:2};
+  const warning = A.assign(link, [], nodes, A.ranges([{subnet:'10.90.0.0/24', kind:'topology'}]));
+  assert(warning === '' && link.iface2.ip4 === '10.90.1.2' && link.iface2.ip4_mask === 24,
+    '新画的网段应避开已被占用的 10.90.0.0/24：' + JSON.stringify(link.iface2));
+  assert(link.iface2?.id === 0, '节点侧接口应建对象并编号');
+  const plain = {node1_id:1, node2_id:2};
+  A.assign(plain, [], nodes);
+  assert(plain.iface2.ip4 === '10.90.0.2', '没有占用清单时维持现状（10.90.0.0/24）');
+  const pool = A.ranges([{subnet:'10.90.0.0/23', kind:'pool'}]);
+  const next = A.free([], pool);
+  assert(next && A.cidr(next) === '10.90.2.0/24', '空闲网段应跳过隧道地址池：' + (next && A.cidr(next)));
+  assert(A.cidr({first:0x0a5a0000, last:0x0a5a00ff}) === '10.90.0.0/24', 'cidr 文本不对');
+  passed++; console.log('✓ 画布缺省编址：避开别的想定的接入网段与隧道地址池');
+}
+
+// ── ⑩ 真机属性面板：接入网段被占用 → 提示 + 「换一个空闲网段」；链路没配地址 → 「自动分配网段」 ──
+{
+  const def = (link, extra = {}) => ({schema_version:2, name:'t6',
+    nodes:[{id:1, name:'s1', type:'switch', x:300, y:300}, {id:2, name:'靶标', type:'docker', image:'target-x:v1', x:500, y:300}],
+    links:[link],
+    real_hosts:[{id:'rh-1', name:'真机A', attach_node:1, address:'106.14.183.121', mode:'routed', x:700, y:300, ...extra}]});
+  const open = async definition => {
+    T.setDefinition(definition, null, 'edit');
+    await settle();
+    findAll(document.getElementById('app'), node => String(node.className).includes('real-host') && node.tag === 'button')[0].dispatch('click');
+    await settle();
+  };
+  const texts = () => byText(document.getElementById('app'), '接入网段').map(node => String(node.textContent));
+  const action = label => findAll(document.getElementById('app'), node => node.tag === 'button' &&
+    (node.children || []).some(child => String(child.textContent).includes(label)))[0];
+  T.setReserved([{subnet:'10.0.11.0/24', kind:'topology', label:'想定「A」', topology_id:'topo-a'},
+                 {subnet:'10.250.0.0/16', kind:'pool', label:'隧道地址池'}]);
+  await open(def({node1_id:1, node2_id:2, iface2:{id:0, ip4:'10.0.11.20', ip4_mask:24}}, {forward_subnet:'10.0.11.0/24'}));
+  const TAKEN = '接入网段 10.0.11.0/24 与想定「A」的真机相同——两个想定同时部署时，后部署的一份会被拒';
+  assert(texts().some(text => text.includes(TAKEN)), '占用提示缺失：' + JSON.stringify(texts()));
+  assert(action('换一个空闲网段'), '缺「换一个空闲网段」按钮');
+  CONFIRM = false;
+  action('换一个空闲网段').click();
+  assert(T.definition().links[0].iface2.ip4 === '10.0.11.20', '用户取消时不得改地址');
+  CONFIRM = true;
+  action('换一个空闲网段').click();
+  await settle();
+  assert(T.definition().links[0].iface2.ip4 === '10.90.0.20',
+    '换网段后节点地址应为 10.90.0.20（主机位保留）：' + T.definition().links[0].iface2.ip4);
+  assert(T.definition().real_hosts[0].forward_subnet === '10.90.0.0/24', '显式 forward_subnet 未同步');
+  assert(CONFIRMS.at(-1).includes('所在网段改为 10.90.0.0/24') && CONFIRMS.at(-1).includes('1 个节点接口'),
+    '确认框应写明新网段与影响的接口数：' + CONFIRMS.at(-1));
+  assert(POOL.includes('接入网段已改为 10.90.0.0/24，请核对引用了旧地址的配置。'), '换网段后的提示缺失');
+  assert(texts().some(text => text.includes('当前接入网段：10.90.0.0/24')),
+    '换完后应显示当前网段且不再报占用：' + JSON.stringify(texts()));
+  T.setReserved([]);
+  await open(def({node1_id:1, node2_id:2, iface1:{id:0}, iface2:{id:0}}));
+  assert(byText(document.getElementById('app'), '接入交换机的链路还没配地址').length > 0,
+    '未配地址的提示缺失');
+  action('自动分配网段').click();
+  await settle();
+  assert(T.definition().links[0].iface2.ip4 === '10.90.0.2' && T.definition().links[0].iface2.id === 0,
+    '自动分配后节点应为 10.90.0.2 且接口编号保留：' + JSON.stringify(T.definition().links[0].iface2));
+  passed++; console.log('✓ 真机属性面板：占用提示 + 换一个空闲网段（带确认）/ 链路没配地址 + 自动分配网段');
+}
+
+// ── ⑪ 保存想定：后端的同网段提醒（非阻断）在页面上提示 ──
+{
+  T.setDefinition({schema_version:2, name:'t7', nodes:[{id:1, name:'s1', type:'switch', x:300, y:300}], links:[],
+    real_hosts:[{id:'rh-1', name:'真机A', attach_node:1, address:'106.14.183.121', mode:'routed', x:700, y:300}]}, null, 'edit');
+  await settle();
+  const WARNING = '接入网段 10.90.0.0/24 与想定「A」的真机相同——两个想定同时部署时，后部署的一份会被拒（可在真机属性里换一个空闲网段）';
+  ROUTES['/topologies'] = {topology_id:'topo-7', revision:1, name:'t7', definition:T.definition(), warnings:[WARNING]};
+  await T.save();
+  await settle();
+  assert(POOL.includes('拓扑已保存。提醒：' + WARNING), '保存提醒未提示；POOL 片段：' + JSON.stringify(POOL.filter(text => /已保存/.test(text))));
+  delete ROUTES['/topologies'];
+  passed++; console.log('✓ 保存想定：同网段提醒随保存提示');
+}
+
+// ── ⑫ 停止会话后已回收状态：画布灰标「未接管」、面板「已停止，真机接入已回收」（非接管失败）──
+{
+  T.setDefinition({schema_version:2, name:'t8', nodes:[{id:1, name:'s1', type:'switch', x:300, y:300}], links:[],
+    real_hosts:[{id:'rh-1', name:'真机A', attach_node:1, address:'106.14.183.121', mode:'routed', x:700, y:300,
+      takeover:{ok:false, step:null, error:null, released:true}}]}, null, 'edit');
+  await settle();
+  const badge = findAll(document.getElementById('app'), node => String(node.className).includes('real-host-badge'))[0];
+  assert(badge && (badge.children || []).some(child => String(child.textContent) === '未接管') && !String(badge.className).includes('fail'),
+    '已回收应显示普通「未接管」而非红标：' + (badge && badge.className));
+  findAll(document.getElementById('app'), node => String(node.className).includes('real-host') && node.tag === 'button')[0].dispatch('click');
+  await settle();
+  const status = byText(document.getElementById('app'), '已停止，真机接入已回收')[0];
+  assert(status && !String(status.className).includes('error'), '面板应显示非错误态的已回收提示');
+  passed++; console.log('✓ 停止会话后已回收状态：画布「未接管」+ 面板「已停止，真机接入已回收」');
 }
 
 console.log('\n全部通过（' + passed + ' 项）');

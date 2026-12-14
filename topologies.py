@@ -191,7 +191,7 @@ def workspace_action(sid: int, action: str, body: dict):
                     run['captured_topology_name'] = record['name']
                     run['captured_topology_revision'] = record['revision']
                     repo.put('deployments', run['deployment_id'], run)
-                return {'ok': True, 'data': record}
+                return {'ok': True, 'data': _with_warnings(record)}
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
         else:
@@ -361,19 +361,28 @@ def import_check(body: dict):
         validate(definition, check_local=True)
     except (ValueError, OSError) as error:
         raise HTTPException(400, str(error)) from error
-    return {
-        'ok': True,
-        'data': {
-            'same_name': any(
-                record['name'] == definition.get('name')
-                for record in repo.read('topologies').values()
-            )
-        },
+    data = {
+        'same_name': any(
+            record['name'] == definition.get('name') for record in repo.read('topologies').values()
+        )
     }
+    import realhost
+
+    if warnings := realhost.access_warnings(definition):
+        data['warnings'] = warnings
+    return {'ok': True, 'data': data}
 
 
 def save(body, topology_id=None):
     definition = validate(body.get('definition') or body)
+    if definition.get('real_hosts'):
+        import realhost
+
+        try:
+            # R9：同网段的两台真机须接在同一广播段（级联算同一段），否则真机会静默通到另一段
+            realhost.validate_segments(definition)
+        except realhost.RealhostError as error:
+            raise ValueError(str(error)) from error
     topology_id = topology_id or repo.identifier('topo')
     existing = repo.read('topologies', topology_id)
     if existing and body.get('revision') != existing['revision']:
@@ -390,6 +399,20 @@ def save(body, topology_id=None):
         return repo.put('topologies', topology_id, record)
 
 
+def _with_warnings(record: dict) -> dict:
+    """保存类响应带上同网段提醒（非空才带）。
+
+    ⚠ 必须在落库之后由端点拼接：save() 返回的就是 repo.put 存进去的那个字典，往里加
+    warnings 会被持久化。只提醒不拦——撞别的想定只在"两个同时部署且都接真机"时才出问题，
+    那是部署时拒；撞宿主网络是接管前预检拒。
+    """
+    import realhost
+
+    if warnings := realhost.access_warnings(record.get('definition') or {}, record['topology_id']):
+        return {**record, 'warnings': warnings}
+    return record
+
+
 @router.get('/topologies')
 def listing():
     return {'ok': True, 'data': list(repo.read('topologies').values())}
@@ -399,7 +422,7 @@ def listing():
 def create(body: dict):
     with mutation_lock:
         try:
-            return {'ok': True, 'data': save(body)}
+            return {'ok': True, 'data': _with_warnings(save(body))}
         except ValueError as e:
             raise HTTPException(400, str(e))
 
@@ -416,7 +439,7 @@ def get(topology_id: str):
 def update(topology_id: str, body: dict):
     with mutation_lock:
         try:
-            return {'ok': True, 'data': save(body, topology_id)}
+            return {'ok': True, 'data': _with_warnings(save(body, topology_id))}
         except ValueError as e:
             raise HTTPException(400, str(e))
 
@@ -586,7 +609,9 @@ def snapshot_session(sid):
         for host in result['real_hosts']:
             state = live.get(host.get('name')) or {}
             host['takeover'] = {
-                k: state.get(k) for k in ('ok', 'step', 'error', 'warnings') if k in state
+                k: state.get(k)
+                for k in ('ok', 'step', 'error', 'warnings', 'released')
+                if k in state
             }
     return result
 
@@ -776,7 +801,7 @@ def export(sid: int):
 
 @router.post('/api/sessions/{sid}/draft', status_code=201)
 def capture(sid: int):
-    return {'ok': True, 'data': save(snapshot_session(sid))}
+    return {'ok': True, 'data': _with_warnings(save(snapshot_session(sid)))}
 
 
 def deploy_definition(definition, topology_id=None, revision=None, start=False):
@@ -788,6 +813,11 @@ def deploy_definition(definition, topology_id=None, revision=None, start=False):
     if normalized.get('real_hosts'):
         import realhost
 
+        try:
+            # R9：同一想定里两台真机的接入网段重叠时须接在同一广播段（想定本身不成立 → 400）
+            realhost.validate_segments(normalized)
+        except realhost.RealhostError as error:
+            raise HTTPException(400, str(error)) from error
         try:
             # 接入网段撞上别的活跃真机部署：建会话之前就拒（宿主网关地址与直连路由必须唯一）
             realhost.check_deploy_conflicts(normalized)
@@ -965,7 +995,7 @@ def draft_from_deployment(deployment_id: str):
             definition = copy.deepcopy(original.get('source') or original.get('snapshot'))
         if not definition:
             raise HTTPException(409, '该旧部署没有可恢复的定义，需从原始文件补录')
-        return {'ok': True, 'data': save(definition)}
+        return {'ok': True, 'data': _with_warnings(save(definition))}
 
 
 @router.post('/topologies/{topology_id}/upgrade')
@@ -1009,7 +1039,9 @@ def upgrade(topology_id: str, body: dict):
             return {'ok': True, 'data': {'changes': changes}}
         return {
             'ok': True,
-            'data': save({'definition': d['definition'], 'revision': d['revision']}, topology_id),
+            'data': _with_warnings(
+                save({'definition': d['definition'], 'revision': d['revision']}, topology_id)
+            ),
         }
 
 
