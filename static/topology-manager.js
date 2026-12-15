@@ -375,7 +375,7 @@
         for (let i = actions.children.length; i < 4; i++) actions.append(el('span', {'aria-hidden':'true', class:'btn topology-card-placeholder'}, '占'));
         card.append(actions); return card;
       }));
-      if (!visible.length) container.append(el('div', {class:'empty'}, entries.length ? '没有匹配的拓扑，请调整筛选。' : '还没有拓扑。点击“新建拓扑”添加节点，或导入已有文件。'));
+      if (!visible.length) container.append(el('div', {class:'empty'}, entries.length ? '没有匹配的拓扑，请调整筛选。' : '点击“新建拓扑”添加节点，或导入已有文件。'));
       P.replace(batchArea, listBatcher.bar(updateCards));
     }
     updateCards();
