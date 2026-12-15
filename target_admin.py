@@ -1884,7 +1884,7 @@ async def standalone_terminal_ws(websocket: WebSocket, name: str):
         import docker_exec
         from buffers import decode_resize_frame
 
-        exec_id = await docker_exec.create_exec(name, ['env', 'TERM=xterm', 'bash'])
+        exec_id = await docker_exec.create_exec(name, docker_exec.INTERACTIVE_SHELL)
         logger.info('standalone_terminal_ws: api exec %s (%s...)', name, exec_id[:12])
         dreader, dwriter = await docker_exec.attach_exec(exec_id)
 

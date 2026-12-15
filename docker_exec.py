@@ -25,6 +25,11 @@ _CLIENT_API = (1, 44)  # 本模块实现的最高 API 版本（docker 29 的最�
 _API_PREFIX = f'/v{_CLIENT_API[0]}.{_CLIENT_API[1]}'  # negotiate() 成功后按 daemon 覆盖
 _negotiated = False
 _negotiate_lock: asyncio.Lock | None = None
+# 交互式 shell 的启动命令（CORE docker 节点终端与独立容器终端共用）。必须显式给 UTF-8 locale：
+# 靶标镜像基本不设 LANG（POSIX locale），readline 把多字节输入当非法字节——中文一敲就响铃并把
+# 整行吞掉（2026-12-15 容器终端实测）。C.UTF-8 是 glibc 内置，不依赖镜像是否生成 locale。
+# 个别老镜像没有 C.UTF-8 时 bash 只会在启动时打一行 setlocale 警告，不影响使用。
+INTERACTIVE_SHELL = ['env', 'TERM=xterm', 'LANG=C.UTF-8', 'LC_ALL=C.UTF-8', 'bash']
 
 
 async def negotiate() -> str:

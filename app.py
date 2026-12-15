@@ -2353,7 +2353,7 @@ async def _run_docker_terminal_session(
     from buffers import decode_resize_frame
 
     _flush_cmd, _on_line, _feed_output = _terminal_audit_hooks(session_id, node_id)
-    exec_id = await docker_exec.create_exec(container, ['env', 'TERM=xterm', 'bash'])
+    exec_id = await docker_exec.create_exec(container, docker_exec.INTERACTIVE_SHELL)
     logger.info('terminal_ws: docker api exec %s (%s...)', container, exec_id[:12])
     dreader, dwriter = await docker_exec.attach_exec(exec_id)
 

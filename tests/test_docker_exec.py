@@ -325,3 +325,21 @@ def test_release_exec_swallows_daemon_errors(monkeypatch):
         de._request = install_fake_request(calls, status, resp, exc)
         asyncio.run(de.release_exec('e' * 32))  # 不抛
     assert sent == []
+
+
+def test_interactive_shell_forces_utf8_locale_and_is_the_only_shell_recipe():
+    """交互式 shell 必须带 UTF-8 locale：靶标镜像多不设 LANG，POSIX locale 下 readline 把中文
+    输入当非法字节（响铃 + 吞整行，2026-12-15 容器终端实测）。两个终端入口都只能用这一份常量。"""
+    from pathlib import Path
+
+    assert 'TERM=xterm' in de.INTERACTIVE_SHELL
+    assert 'LANG=C.UTF-8' in de.INTERACTIVE_SHELL
+    assert 'LC_ALL=C.UTF-8' in de.INTERACTIVE_SHELL
+    assert de.INTERACTIVE_SHELL[-1] == 'bash'
+    root = Path(__file__).resolve().parents[1]
+    for name in ('app.py', 'target_admin.py'):
+        source = (root / name).read_text(encoding='utf-8')
+        assert "'TERM=xterm', 'bash'" not in source, (
+            f'{name} 仍在自行拼 shell 启动命令，应改用 docker_exec.INTERACTIVE_SHELL'
+        )
+        assert 'docker_exec.INTERACTIVE_SHELL' in source
