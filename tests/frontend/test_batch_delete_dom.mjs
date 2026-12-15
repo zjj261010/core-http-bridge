@@ -15,28 +15,42 @@ globalThis.Element = class Element {};
 globalThis.Element.prototype.replaceChildren = function(){};
 globalThis.Element.prototype.append = function(){};
 globalThis.SVGElement = class SVGElement {};
+const detach = list => { for (const c of list) if (c?.parentNode) { const at = c.parentNode.children.indexOf(c); if (at >= 0) c.parentNode.children.splice(at, 1); } };
 const fakeEl = tag => {
   const node = Object.assign(new FakeNode(), {
     tag, children: [], textContent: '', className: '', value: '', disabled: false, title: '', hidden: false,
-    dataset: {}, style: {}, files: [], isConnected: true, open: true,
+    dataset: {}, style: {}, files: [], isConnected: true, open: true, parentNode: null, cells: [],
     classList: {add(){}, remove(){}, toggle(){}, contains(){return false}},
     _attrs: {}, setAttribute(k, v){node._attrs[k] = String(v);}, getAttribute(k){return node._attrs[k] ?? null;}, removeAttribute(k){delete node._attrs[k];},
     innerHTML: '',
     append(...k){node.children.push(...k.flat().filter(Boolean));},
     prepend(...k){node.children.unshift(...k.flat().filter(Boolean));},
-    replaceChildren(...k){node.children = k.flat().filter(Boolean);},
+    // 表体行级操作（容器页就地更新用）：维护 parentNode，模拟浏览器集合语义；rows 只认 <tr>（见下方 defineProperty）
+    replaceChildren(...k){detach(node.children);node.children = k.flat().filter(Boolean);node.children.forEach(c => {c.parentNode = node;});},
+    insertBefore(child, ref){if(child.parentNode)detach([child]);child.parentNode = node;const at = ref ? node.children.indexOf(ref) : -1;if (at < 0) node.children.push(child); else node.children.splice(at, 0, child);return child;},
     hasChildNodes(){return node.children.length > 0;},
     contains(){return false;},
     addEventListener(type, fn){ (node._listeners ??= {})[type] ??= []; node._listeners[type].push(fn); },
     removeEventListener(){},
     dispatch(type, event={}){ event.currentTarget ??= node; event.target ??= node; for(const fn of (node._listeners?.[type]||[]).slice()) fn(event); },
-    remove(){}, scrollIntoView(){}, focus(){}, click(){node.dispatch('click');}, closest(){return null;},
+    remove(){if(this.parentNode){detach([this]);this.parentNode = null;}}, scrollIntoView(){}, focus(){}, click(){node.dispatch('click');}, closest(){return null;},
     querySelector(){return null;}, querySelectorAll(){return [];},
     showModal(){}, close(){}, select(){}, setSelectionRange(){}, reportValidity(){return true},
   });
   node.__isFakeEl = true;
+  Object.defineProperty(node, 'rows', {get: () => node.children.filter(c => c.tag === 'tr')});
   return new Proxy(node, {
-    set(obj, prop, val){ if(prop==='textContent' && typeof val==='string') POOL.push(val); obj[prop]=val; return true; },
+    set(obj, prop, val){
+      // <tr>.innerHTML = "<td>…</td>…"：按浏览器语义拆出 cells（每格一个假 td，innerHTML 取格内片段；
+      // 首格的 <input> 单独建成假节点，querySelector('input') 可取到、checked 可读写）
+      if (prop === 'innerHTML' && obj.tag === 'tr' && typeof val === 'string') {
+        obj.cells = [...val.matchAll(/<td([^>]*)>([\s\S]*?)<\/td>/g)].map(m => {
+          const td = fakeEl('td'); td.innerHTML = m[2];
+          if (/<input\b/.test(m[2])) { const input = Object.assign(new FakeNode(), {checked: /\bchecked\b/.test(m[2])}); td.querySelector = sel => sel === 'input' ? input : null; }
+          return td;
+        });
+      }
+      if(prop==='textContent' && typeof val==='string') POOL.push(val); obj[prop]=val; return true; },
     // esc()（containers 页）读 innerHTML——未显式赋值时回退 textContent，近似浏览器序列化行为
     get(obj, prop){ if(prop==='innerHTML' && obj[prop] === '') return obj.textContent; return obj[prop]; },
   });
@@ -294,6 +308,88 @@ await await check('容器页：确认后逐项执行，失败项列原因', asyn
   const body = els['batchBody'].innerHTML;
   assert(body.includes('成功 1 / 失败 1'), '容器页汇总不对：' + body);
   assert(body.includes('standalone-busy') && body.includes('容器正被占用'), '失败项/原因未展示：' + body);
+});
+
+await check('容器页：轮询刷新就地更新——行节点复用、勾选态保留、状态单元格跟随、消失的容器只删自己那行', async () => {
+  // 2026-12-15 用户报障「有容器时刷新闪烁」：轮询不得重建表体
+  const tb = els['ctList'];
+  const first = tb.rows.slice();
+  assert(first.length === 2, '容器行数不对：' + first.length);
+  assert(first[0].cells.length === 5 && first[0].cells[1].innerHTML === 'standalone-a', '行未按 <td> 拆出单元格：' + first.map(r => r.cells.length));
+  const tick = async () => { for (let i = 0; i < 10; i++) await new Promise(r => setTimeout(r, 0)); };
+  globalThis.ctPick({getAttribute:() => 'standalone-a', checked:true});
+  globalThis.loadContainers();
+  await tick();
+  let rows = tb.rows;
+  assert(rows.length === 2 && rows[0] === first[0] && rows[1] === first[1], '轮询不应重建行节点');
+  assert(rows[0].cells[0].querySelector('input').checked === true, '勾选态应同步到复选框');
+  assert(rows[1].cells[0].querySelector('input').checked === false, '未勾选的行不应被勾上');
+  // 接口顺序变化 + 状态翻转：同一批节点按新顺序就位，只改变化的单元格
+  const listFetch = globalThis.fetch;
+  const withList = items => async (url, init={}) => url.startsWith('/containers/standalone') && init.method !== 'DELETE'
+    ? {ok:true, json: async () => ({ok:true, data:items})} : listFetch(url, init);
+  globalThis.fetch = withList([{name:'standalone-busy', image:'img:b', status:'Exited (0) 5 seconds ago'}, {name:'standalone-a', image:'img:a', status:'Up 2 hours'}]);
+  globalThis.loadContainers();
+  await tick();
+  rows = tb.rows;
+  assert(rows.length === 2 && rows[0] === first[1] && rows[1] === first[0], '顺序变化应移动同一批行节点而非重建');
+  assert(rows[0].cells[3].innerHTML.includes('Exited') && rows[0].cells[3].innerHTML.includes('down'), '状态单元格未跟随：' + rows[0].cells[3].innerHTML);
+  assert(rows[0].cells[4].innerHTML.includes('启动') && !rows[0].cells[4].innerHTML.includes('停止'), '操作列未随运行状态切换');
+  assert(rows[0].cells[0].querySelector('input').checked === false, '状态更新不应改动复选框');
+  // 容器消失：只删那一行；回来时按顺序插回，仍是原节点
+  globalThis.fetch = withList([{name:'standalone-a', image:'img:a', status:'Up 2 hours'}]);
+  globalThis.loadContainers();
+  await tick();
+  rows = tb.rows;
+  assert(rows.length === 1 && rows[0] === first[0], '消失的容器应只删自己那一行');
+  globalThis.fetch = listFetch;
+  globalThis.ctPick({getAttribute:() => 'standalone-a', checked:false});
+  globalThis.loadContainers();
+  await tick();
+  assert(tb.rows.length === 2 && tb.rows[0] === first[0] && tb.rows[1] !== first[1], '回来时应回到两行：未消失的行仍复用、重新出现的是新行');
+});
+
+await check('容器页：停止进行中——不重复发起、状态显示「停止中…」、操作置灰；轮询不解锁；完成后恢复；后端 409 文案进提示', async () => {
+  // 2026-12-15 用户反馈：停止可能要等 docker 10s 宽限期，期间容易重复点停止或点到别的按钮
+  const tb = els['ctList'];
+  const tick = async () => { for (let i = 0; i < 10; i++) await new Promise(r => setTimeout(r, 0)); };
+  let stops = 0, reject = false, release;
+  const gate = new Promise(r => { release = r; });
+  const listFetch = globalThis.fetch;
+  const stopGate = (pending, respond) => async (url, init={}) => {
+    if (init.method === 'POST' && /\/containers\/standalone\/[^/]+\/stop$/.test(url)) { stops++; return pending.then(respond); }
+    return listFetch(url, init);
+  };
+  globalThis.fetch = stopGate(gate, () => reject
+    ? {status:409, json: async () => ({ok:false, error:{code:'CONTAINER_BUSY', message:'容器 standalone-a 正在停止，请等待完成后再操作'}})}
+    : {status:200, json: async () => ({ok:true, data:{name:'standalone-a'}})});
+  POOL.length = 0;
+  const row = tb.rows[0];
+  globalThis.ctStop('standalone-a');
+  globalThis.ctStop('standalone-a');                                   // 第二次点击：不发请求、只提示
+  globalThis.openExec('standalone-a');                                 // 进行中不开 exec
+  assert(stops === 1, '进行中不应重复发起停止：' + stops);
+  assert(row.cells[3].innerHTML.includes('停止中') && row.cells[3].innerHTML.includes('wait'), '状态应显示停止中：' + row.cells[3].innerHTML);
+  assert(row.cells[4].innerHTML.includes('off') && row.cells[4].innerHTML.includes('aria-disabled') && !row.cells[4].innerHTML.includes('onclick'), '操作列应置灰且不可点：' + row.cells[4].innerHTML);
+  assert(POOL.filter(t => String(t).includes('正在停止，请稍候')).length === 2, '重复点击/开 exec 应提示正在进行中：' + POOL.filter(t => String(t).includes('正在')).join('|'));
+  assert(document.getElementById('execBar').style.display !== 'flex', '进行中不应打开 exec 栏');
+  globalThis.loadContainers();
+  await tick();
+  assert(tb.rows[0] === row && row.cells[3].innerHTML.includes('停止中'), '轮询不得解除进行中状态');
+  release();
+  await tick();
+  assert(tb.rows[0] === row && row.cells[3].innerHTML.includes('Up') && row.cells[4].innerHTML.includes('onclick'), '完成后应恢复状态与操作：' + row.cells[3].innerHTML);
+  // 另一页面/接口并发：后端 409 CONTAINER_BUSY → 文案进提示，行恢复
+  reject = true;
+  let release2; const gate2 = new Promise(r => { release2 = r; });
+  globalThis.fetch = stopGate(gate2, () => ({status:409, json: async () => ({ok:false, error:{code:'CONTAINER_BUSY', message:'容器 standalone-a 正在停止，请等待完成后再操作'}})}));
+  POOL.length = 0;
+  globalThis.ctStop('standalone-a');
+  release2();
+  await tick();
+  assert(POOL.some(t => String(t).includes('容器 standalone-a 正在停止，请等待完成后再操作')), '409 文案应进提示：' + POOL.join('|'));
+  assert(row.cells[3].innerHTML.includes('Up') && row.cells[4].innerHTML.includes('onclick'), '409 后行应恢复可操作：' + row.cells[4].innerHTML);
+  globalThis.fetch = listFetch;
 });
 
 await await check('容器页：空列表隐藏批量条，有行时恢复', async () => {

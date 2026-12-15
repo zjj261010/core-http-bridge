@@ -16,6 +16,8 @@ import signal
 import subprocess
 import tarfile
 import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
@@ -1361,6 +1363,50 @@ def _ensure_standalone(name: str):
     return None
 
 
+# 独立容器进行中操作互斥（2026-12-15 用户反馈：停止可能要等 docker 的 10s 宽限期，期间容易重复点停止或点到别的按钮）。
+# 生命周期操作（stop / start / rm）按容器名互斥：进行中时同类操作与 exec 返回 409 CONTAINER_BUSY——
+# 否则 stop 撞上 rm -f 会报 No such container，stop 撞上 start 会把容器又拉起来，前端还会收到含糊的失败。
+# exec / 终端只检查不登记（停止一个正开着终端或跑着命令的容器是合法操作）。条目在 finally 必清，TTL 只兜底防泄漏。
+_container_ops = {}
+_container_ops_lock = threading.RLock()  # 可重入：_container_lifecycle 持锁期间调用 _container_busy
+_CONTAINER_OP_TTL = 90
+_CONTAINER_STOP_TIMEOUT = 3  # docker stop -t N：独立验证容器的停止宽限期（秒），之后 SIGKILL
+
+
+def _container_op_in_progress(name):
+    """返回该容器进行中的生命周期操作名（没有/已过期返回 None）。"""
+    with _container_ops_lock:
+        entry = _container_ops.get(name)
+    if entry and time.monotonic() - entry['at'] < _CONTAINER_OP_TTL:
+        return entry['op']
+    return None
+
+
+def _container_busy(name):
+    """exec / 终端前的只读检查：有生命周期操作进行中就返回 409 响应，否则 None。"""
+    op = _container_op_in_progress(name)
+    if op:
+        return _err('CONTAINER_BUSY', f'容器 {name} 正在{op}，请等待完成后再操作', status=409)
+    return None
+
+
+@contextmanager
+def _container_lifecycle(name, op):
+    """生命周期操作互斥：拿到执行权 yield None；已有操作进行中 yield 409 响应（调用方直接返回）。"""
+    entry = {'op': op, 'at': time.monotonic()}
+    with _container_ops_lock:
+        denied = _container_busy(name)
+        if denied is None:
+            _container_ops[name] = entry
+    try:
+        yield denied
+    finally:
+        if denied is None:
+            with _container_ops_lock:
+                if _container_ops.get(name) is entry:
+                    del _container_ops[name]
+
+
 @router.get('/containers/standalone')
 def standalone_containers_list():
     """独立容器列表（standalone- 前缀，普通隔离，验证用；CORE 拓扑容器不在此列）"""
@@ -1421,9 +1467,16 @@ def standalone_container_stop(name: str):
     denied = _ensure_standalone(name)
     if denied:
         return denied
-    out, code = _docker(f'stop {name}', 60)
+    # 宽限期 3s（-t 3，2026-12-15 用户定稿）：独立容器是验证用途，PID 1 不理 SIGTERM 的镜像没必要等满 docker 默认的 10s；
+    # 期间同一容器的 start/rm/exec 一律 409（见 _container_lifecycle）
+    with _container_lifecycle(name, '停止') as denied:
+        if denied:
+            return denied
+        out, code = _docker(f'stop -t {_CONTAINER_STOP_TIMEOUT} {name}', 60)
     _audit('container.stop', name=name, ok=code == 0)
-    return JSONResponse({'ok': code == 0, 'data': {'name': name, 'output': out}})
+    if code != 0:
+        return _err('STOP_FAILED', out.strip() or f'docker stop 失败（退出码 {code}）', status=500)
+    return JSONResponse({'ok': True, 'data': {'name': name, 'output': out}})
 
 
 @router.post('/containers/standalone/{name}/start')
@@ -1431,9 +1484,16 @@ def standalone_container_start(name: str):
     denied = _ensure_standalone(name)
     if denied:
         return denied
-    out, code = _docker(f'start {name}', 60)
+    with _container_lifecycle(name, '启动') as denied:
+        if denied:
+            return denied
+        out, code = _docker(f'start {name}', 60)
     _audit('container.start', name=name, ok=code == 0)
-    return JSONResponse({'ok': code == 0, 'data': {'name': name, 'output': out}})
+    if code != 0:
+        return _err(
+            'START_FAILED', out.strip() or f'docker start 失败（退出码 {code}）', status=500
+        )
+    return JSONResponse({'ok': True, 'data': {'name': name, 'output': out}})
 
 
 @router.delete('/containers/standalone/{name}')
@@ -1441,15 +1501,25 @@ def standalone_container_delete(name: str):
     denied = _ensure_standalone(name)
     if denied:
         return denied
-    out, code = _docker(f'rm -f {name}', 60)
+    with _container_lifecycle(name, '删除') as denied:
+        if denied:
+            return denied
+        out, code = _docker(f'rm -f {name}', 60)
     _audit('container.delete', name=name, ok=code == 0)
-    return JSONResponse({'ok': code == 0, 'data': {'name': name, 'output': out}})
+    if code != 0:
+        return _err('DELETE_FAILED', out.strip() or f'docker rm 失败（退出码 {code}）', status=500)
+    return JSONResponse({'ok': True, 'data': {'name': name, 'output': out}})
 
 
 @router.post('/containers/standalone/{name}/exec')
 def standalone_container_exec(name: str, body: dict):
     """容器内执行命令（审计留痕）。body: {cmd}"""
     denied = _ensure_standalone(name)
+    if denied:
+        return denied
+    denied = _container_busy(
+        name
+    )  # 停止/启动/删除进行中不进容器执行命令（只检查，不登记：stop 不该被 exec 挡住）
     if denied:
         return denied
     cmd = (body.get('cmd') or '').strip()
@@ -1899,6 +1969,13 @@ async def standalone_terminal_ws(websocket: WebSocket, name: str):
     if not name.startswith(STANDALONE_PREFIX):
         await websocket.accept()
         await websocket.send_json({'error': f'仅允许进入 {STANDALONE_PREFIX}* 独立容器终端'})
+        await websocket.close(code=1008)
+        return
+    busy = _container_busy(name)  # 容器正在停止/启动/删除时不挂终端（exec 会连到正在退出的容器）
+    if busy:
+        message = json.loads(busy.body)['error']['message']
+        await websocket.accept()
+        await websocket.send_json({'error': message})
         await websocket.close(code=1008)
         return
 

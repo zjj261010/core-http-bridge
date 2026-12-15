@@ -31,6 +31,8 @@ td{padding:10px 12px;border-top:1px solid var(--bg3);font-size:13px;vertical-ali
 .st{display:inline-block;padding:1px 8px;border-radius:8px;font-size:11px;font-weight:600}
 .st.up{background:#052e16;color:#4ade80;border:1px solid #14532d}
 .st.down{background:#3b2f05;color:var(--warn);border:1px solid #713f12}
+.st.wait{background:#0c2a3d;color:#7dd3fc;border:1px solid #0e7490}
+.actions a.off{opacity:.45}
 .toast{position:fixed;top:60px;right:20px;padding:12px 20px;border-radius:8px;color:#fff;font-size:13px;z-index:300;display:none;max-width:420px}
 .modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:200;display:none}
 .modal-bg .modal-box{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:480px;max-height:calc(100dvh - 24px);padding:0;margin:0;overflow:hidden;display:flex;flex-direction:column}
@@ -154,42 +156,86 @@ async function api(method, path, body) {
 }
 
 // ── 列表 ──
+// 2026-12-15 用户报障「有容器时刷新闪烁」：此前每次 5s 轮询都先把表体换成「加载中…」、再整表 innerHTML 重建，
+// 表格每 5 秒空一下，复选框焦点与链接 hover 也跟着丢。现在占位只在首载出现；行按容器名复用，只改内容变化的单元格；
+// 消失的容器删行、新容器按接口顺序插入；轮询失败保留旧行，只在错误变化时提示一次。
+let ctRows = 0;             // 当前行数（空列表时隐藏批量条）
+let ctShown = false;        // 表体是否已渲染过（决定是否显示「加载中…」占位）
+let ctListError = '';       // 上次轮询失败的文案（同一错误不重复提示）
+let ctItems = [];           // 最近一次接口列表（行级操作开始时就地重绘当前行用）
+let ctBusy = {};            // name -> 停止/启动/删除（进行中的行级操作：该行操作置灰、状态显示「停止中…」）
+const ctRowEls = new Map(); // 容器名 -> <tr>
+const CT_CELL_ATTR = ['', ' class="mono"', ' class="mono"', '', ' class="actions"'];
+function ctRowCells(c) {
+  let busy = ctBusy[c.name];
+  let up = c.status.indexOf('Up') === 0;
+  let n = esc(c.name);
+  // 操作列：进行中的操作期间整行置灰（保留位置、不可点），避免重复点停止或与正在退出的容器打架
+  let links = [
+    up ? ['openTerm', '终端', ''] : null,
+    up ? ['openExec', 'exec', ''] : null,
+    up ? ['ctStop', '停止', ''] : ['ctStart', '启动', ''],
+    ['ctDelete', '删除', 'danger'],
+  ].filter(Boolean).map(function(l) {
+    return '<a' + (l[2] || busy ? ' class="' + l[2] + (busy ? ' off' : '') + '"' : '')
+      + (busy ? ' aria-disabled="true"' : ' href="javascript:void(0)" onclick="' + l[0] + '(\'' + n + '\')"') + '>' + l[1] + '</a>';
+  }).join('');
+  return [
+    '<input type="checkbox" data-name="' + esc(c.name) + '" aria-label="选中 ' + n + '" title="勾选加入批量删除"'
+      + (ctPicked[c.name] ? ' checked' : '') + ' onclick="ctPick(this)">',
+    n,
+    esc(c.image),
+    busy ? '<span class="st wait">' + esc(busy) + '中…</span>'
+         : '<span class="st ' + (up ? 'up' : 'down') + '">' + esc(c.status) + '</span>',
+    links,
+  ];
+}
+function renderCtRows(items) {
+  let tb = $('ctList');
+  if (!ctRowEls.size && tb.children.length) tb.replaceChildren();   // 清掉占位 / 空态 / 错误态行
+  let seen = new Set();
+  items.forEach(function(c, i) {
+    seen.add(c.name);
+    let cells = ctRowCells(c), tr = ctRowEls.get(c.name);
+    if (!tr) {
+      tr = document.createElement('tr');
+      tr.innerHTML = cells.map(function(h, k) { return '<td' + CT_CELL_ATTR[k] + '>' + h + '</td>'; }).join('');
+      ctRowEls.set(c.name, tr);
+    } else {
+      // 复选框只同步勾选属性、不重建节点（保住焦点）；其余单元格内容变了才写
+      let box = tr.cells[0].querySelector('input');
+      if (box) box.checked = !!ctPicked[c.name];
+      for (let k = 1; k < cells.length; k++) if (tr.cells[k].innerHTML !== cells[k]) tr.cells[k].innerHTML = cells[k];
+    }
+    if (tb.rows[i] !== tr) tb.insertBefore(tr, tb.rows[i] || null);   // 按接口顺序就位
+  });
+  ctRowEls.forEach(function(tr, name) { if (!seen.has(name)) { tr.remove(); ctRowEls.delete(name); } });
+  $('ctAll').checked = items.length > 0 && items.every(function(c) { return ctPicked[c.name]; });
+}
 async function loadContainers() {
   let tb = $('ctList');
-  tb.innerHTML = '<tr><td colspan="5" class="empty">加载中…</td></tr>';
+  if (!ctShown) tb.innerHTML = '<tr><td colspan="5" class="empty">加载中…</td></tr>';
   try {
     let items = await api('GET', '/containers/standalone');
+    ctShown = true; ctListError = '';
+    ctItems = items;
     ctRows = items.length;
-    if (!items.length) { tb.innerHTML = '<tr><td colspan="5" class="empty">暂无独立容器，点右上角「新建容器」</td></tr>'; renderCtBar(); return; }
-    tb.innerHTML = items.map(function(c) {
-      let up = c.status.indexOf('Up') === 0;
-      let n = esc(c.name);
-      return '<tr>'
-        + '<td><input type="checkbox" data-name="' + esc(c.name) + '" aria-label="选中 ' + n + '" title="勾选加入批量删除"'
-        + (ctPicked[c.name] ? ' checked' : '') + ' onclick="ctPick(this)"></td>'
-        + '<td class="mono">' + n + '</td>'
-        + '<td class="mono">' + esc(c.image) + '</td>'
-        + '<td><span class="st ' + (up ? 'up' : 'down') + '">' + esc(c.status) + '</span></td>'
-        + '<td class="actions">'
-        + (up ? '<a href="javascript:void(0)" onclick="openTerm(\'' + n + '\')">终端</a>' : '')
-        + (up ? '<a href="javascript:void(0)" onclick="openExec(\'' + n + '\')">exec</a>' : '')
-        + (up
-          ? '<a href="javascript:void(0)" onclick="ctStop(\'' + n + '\')">停止</a>'
-          : '<a href="javascript:void(0)" onclick="ctStart(\'' + n + '\')">启动</a>')
-        + '<a class="danger" href="javascript:void(0)" onclick="ctDelete(\'' + n + '\')">删除</a>'
-        + '</td></tr>';
-    }).join('');
+    if (items.length) renderCtRows(items);
+    else { ctRowEls.clear(); tb.innerHTML = '<tr><td colspan="5" class="empty">暂无独立容器，点右上角「新建容器」</td></tr>'; }
     renderCtBar();
   } catch (e) {
     console.error(e);
-    tb.innerHTML = '<tr><td colspan="5" class="empty" style="color:#ef4444">✗ 加载失败: ' + esc(e.message) + '</td></tr>';
+    if (ctListError !== e.message) {
+      ctListError = e.message;
+      if (ctShown) toast('容器列表刷新失败：' + e.message, false);   // 轮询失败保留旧行，只提示一次
+      else { tb.innerHTML = '<tr><td colspan="5" class="empty" style="color:#ef4444">✗ 加载失败: ' + esc(e.message) + '</td></tr>'; ctShown = true; }
+    }
   }
 }
 
 // ── 批量删除（2026-12-08）：勾选 + 浮条 + 每次必须确认 + 逐项执行 + 结果汇总 ──
-let ctPicked = {};        // name -> true
+let ctPicked = {};        // name -> true（ctRows 行数计数在「列表」段）
 let ctDeleting = false;
-let ctRows = 0;           // 当前列表行数（空列表时隐藏批量条）
 function ctPick(box) {
   let n = box.getAttribute('data-name');
   if (box.checked) ctPicked[n] = true; else delete ctPicked[n];
@@ -203,13 +249,17 @@ function ctAll(master) {
   });
   renderCtBar();
 }
+let ctBarHtml = '';        // 上次渲染的批量条（轮询时不重建按钮，保住 hover / 焦点）
 function renderCtBar() {
   // 固化按钮（2026-12-08 用户定稿）：删除选中常驻，未勾选置灰；无「取消选择」——反选走复选框/全选框
   // 列表为空（没有任何可勾选行）时整条隐藏，与其他页的批量条口径一致
   let names = Object.keys(ctPicked), bar = $('ctBatchBar');
   bar.style.display = (ctRows || names.length) ? 'flex' : 'none';
-  bar.innerHTML = '<button class="btn danger"' + (names.length && !ctDeleting ? '' : ' disabled') + ' onclick="ctBatchAsk()">删除选中' + (names.length ? '（' + names.length + '）' : '') + '</button>'
+  let html = '<button class="btn danger"' + (names.length && !ctDeleting ? '' : ' disabled') + ' onclick="ctBatchAsk()">删除选中' + (names.length ? '（' + names.length + '）' : '') + '</button>'
     + '<span class="batch-hint">' + (ctDeleting ? '正在删除…' : names.length ? '已选 ' + names.length + ' 项' : '勾选要删除的容器后批量删除') + '</span>';
+  if (html === ctBarHtml) return;
+  ctBarHtml = html;
+  bar.innerHTML = html;
 }
 function ctBatchAsk() {
   if (ctDeleting) return;
@@ -239,17 +289,34 @@ async function ctBatchGo() {
   loadContainers();
 }
 
-function ctStop(n)   { api('POST', '/containers/standalone/' + encodeURIComponent(n) + '/stop').then(function(){ toast('已停止 ✓', true); loadContainers(); }).catch(function(e){ toast(e.message, false); }); }
-function ctStart(n)  { api('POST', '/containers/standalone/' + encodeURIComponent(n) + '/start').then(function(){ toast('已启动 ✓', true); loadContainers(); }).catch(function(e){ toast(e.message, false); }); }
-function ctDelete(n) {
-  if (!confirm('确认删除容器 ' + n + ' ？')) return;
-  api('DELETE', '/containers/standalone/' + encodeURIComponent(n)).then(function(){ toast('已删除 ✓', true); loadContainers(); }).catch(function(e){ toast(e.message, false); });
+// 行级操作统一入口（2026-12-15 用户反馈：停止可能要等 docker 的 10s 宽限期，期间容易重复点停止或点到别的按钮）。
+// 进行中：不重复发起；该行状态显示「停止中…」、操作全部置灰；完成（成功或失败）后刷新列表。
+// 后端同样按容器名互斥（另一页面/接口并发 → 409 CONTAINER_BUSY，文案直接进 toast）。
+function ctRun(n, verb, request, okMsg) {
+  if (ctBusy[n]) return ctGuard(n);
+  ctBusy[n] = verb;
+  renderCtRows(ctItems);
+  request().then(function() { toast(okMsg, true); }, function(e) { toast(e.message, false); })
+    .then(function() { delete ctBusy[n]; loadContainers(); });
 }
-function openTerm(n) { window.open('/static/cterm.html?name=' + encodeURIComponent(n), '_blank', 'width=820,height=560'); }
+function ctGuard(n) {
+  if (!ctBusy[n]) return false;
+  toast('容器 ' + n + ' 正在' + ctBusy[n] + '，请稍候', false);
+  return true;
+}
+function ctStop(n)   { ctRun(n, '停止', function() { return api('POST', '/containers/standalone/' + encodeURIComponent(n) + '/stop'); }, '已停止 ✓'); }
+function ctStart(n)  { ctRun(n, '启动', function() { return api('POST', '/containers/standalone/' + encodeURIComponent(n) + '/start'); }, '已启动 ✓'); }
+function ctDelete(n) {
+  if (ctGuard(n)) return;
+  if (!confirm('确认删除容器 ' + n + ' ？')) return;
+  ctRun(n, '删除', function() { return api('DELETE', '/containers/standalone/' + encodeURIComponent(n)); }, '已删除 ✓');
+}
+function openTerm(n) { if (ctGuard(n)) return; window.open('/static/cterm.html?name=' + encodeURIComponent(n), '_blank', 'width=820,height=560'); }
 
 // ── exec ──
 let execTarget = null;
 function openExec(n) {
+  if (ctGuard(n)) return;
   execTarget = n;
   $('execCt').textContent = n + ' $';
   $('execCmd').value = '';

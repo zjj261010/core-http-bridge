@@ -77,3 +77,31 @@ python3 scripts/dev-tools.py browser --run-dir "$CORE_BRIDGE_RUN_DIR" --url http
 ```
 
 本用例抓到过容器终端中文输入被 readline 吞行的缺陷（镜像无 LANG → POSIX locale），修复为 `docker_exec.INTERACTIVE_SHELL` 统一带 `LANG/LC_ALL=C.UTF-8`，由 `tests/test_docker_exec.py` 守住。同目录的 `pages_audit.cjs`（全页面只读体检：错误/溢出/无名控件/截图）与 `pages_consistency_probe.cjs`（全站一致性**断言**：主按钮深色、删除选中红字描边、空列表批量条隐藏、眉题中文与标题后缀、审计列不折行、监测页占位与主机卡列数、概览链接点击区、模板计数同行；失败置退出码）不需要夹具。
+
+## 容器列表轮询刷新（只读观察，2026-12-15）
+
+`container_list_refresh.cjs` 针对用户报障「容器管理里有容器时刷新会闪烁」。页面每 5 秒轮询列表，脚本在首屏渲染后观察 11.5 秒（≥ 2 个周期）：表体新增节点含「加载中」的次数、`<tr>` 增删、首屏行打标记后是否仍是同一批节点、预先聚焦的复选框是否保持焦点、行集合与状态首词是否与 `/containers/standalone` 一致。修复前实测每轮表体被整体重建（占位闪现、焦点丢失），修复后行节点复用、只改内容变化的单元格。页面只允许 GET；需要列表至少两行，由夹具 `container_list_fixtures.py` 建三个 `standalone-list-check-*` 保活容器（`ubuntu:22.04`），`--toggle <名>` 可翻转其中一个的运行状态以观察就地更新，`--cleanup` 按名精确删除。
+
+```bash
+CORE_BRIDGE_RUN_DIR=$(python3 scripts/dev-tools.py new-run container-list-refresh) && mkdir -p "$CORE_BRIDGE_RUN_DIR"
+/opt/core/venv/bin/python tests/integration/container_list_fixtures.py
+python3 scripts/dev-tools.py browser --run-dir "$CORE_BRIDGE_RUN_DIR" --url http://127.0.0.1:8080 tests/e2e/container_list_refresh.cjs
+/opt/core/venv/bin/python tests/integration/container_list_fixtures.py --cleanup
+```
+
+就地更新的单元格级行为（顺序变化移动节点、状态翻转只改两格、消失的容器只删自己那行）另由 `tests/frontend/test_batch_delete_dom.mjs` 的假 DOM 用例守住。
+
+## 容器行级操作进行中状态（2026-12-15）
+
+`docker stop` 对不理 SIGTERM 的镜像要等满宽限期，期间重复点停止或点到启动/删除/终端会互相打架。宽限期已由 docker 默认 10s 缩短为 `stop -t 3`（`_CONTAINER_STOP_TIMEOUT`，2026-12-15 用户定稿：独立容器是验证用途，没必要等 10s）。前端把行级操作统一走 `ctRun`：进行中该行状态显示「停止中…」、操作全部置灰、不重复发起；后端 `target_admin._container_lifecycle` 按容器名互斥（stop/start/rm 互斥、exec 与终端只检查不登记），并发操作返回 409 `CONTAINER_BUSY`，docker 失败返回带原因的 `STOP_FAILED` 等错误（`tests/test_standalone_container_ops.py`，含列表路由注册守卫）。
+
+- `container_actions_busy.cjs`：真实浏览器检查前端状态机。停止请求在浏览器层拦截并延迟 6s（模拟慢停止），**不落到后端**，其余请求只允许 GET：点停止后状态变「停止中…」且四个操作置灰无 `href`；再点停止位置 / 调 `ctStop` / `openExec` / `openTerm` 不发第二个请求只提示；6s 内必经一次 5s 轮询仍保持；响应回来后恢复；模拟后端 409 时文案进提示、行恢复。需要列表至少一行（同上夹具）。
+- `container_busy_probe.py`：真实慢停止实测。起一个 PID 1 忽略 SIGTERM 的 `standalone-busy-probe` 容器，停止进行中并发 start / exec / 删除 → 全部 409 `CONTAINER_BUSY`；停止耗时 2–8s 证明确实在 3s 宽限期里等待（缩短前实测 10.3s）；结束后 `Exited (137)`、互斥释放可再启动；容器随后删除，只动这一个名字。会真实调用 docker，按授权批次执行。
+
+```bash
+CORE_BRIDGE_RUN_DIR=$(python3 scripts/dev-tools.py new-run container-busy) && mkdir -p "$CORE_BRIDGE_RUN_DIR"
+/opt/core/venv/bin/python tests/integration/container_list_fixtures.py
+python3 scripts/dev-tools.py browser --run-dir "$CORE_BRIDGE_RUN_DIR" --url http://127.0.0.1:8080 tests/e2e/container_actions_busy.cjs
+/opt/core/venv/bin/python tests/integration/container_list_fixtures.py --cleanup
+/opt/core/venv/bin/python tests/integration/container_busy_probe.py
+```
