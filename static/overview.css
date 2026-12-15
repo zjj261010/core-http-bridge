@@ -99,10 +99,20 @@
   font-size: 15px;
 }
 
+/* 文字链接扩大点击区（视觉不变）：此前行盒只有约 20px 高，难点的「查看全部 / 镜像管理 */
 .overview-panel-heading a,
 .overview-run-link {
+  display: inline-block;
+  padding: 6px 10px;
+  margin: -6px -10px;
+  border-radius: 8px;
   font-size: 12px;
   font-weight: 600;
+}
+
+.overview-panel-heading a:hover,
+.overview-run-link:hover {
+  background: var(--muted);
 }
 
 .overview-panel a:hover {

@@ -41,11 +41,14 @@ const mockFetch = async url => {
   return {
     json: async () => ({
       data: {
-        total: 3,
+        total: 4,
         entries: [
           {ts: '2026-12-14 15:59:00', action: 'term.node', target: 'node1', session_id: 1, ok: true, detail: {input: 'touch /tmp/a', output: ''}},
           {ts: '2026-12-14 15:58:58', action: 'realhost.takeover', target: 'rh1', session_id: 1, ok: false, detail: {step: 'preflight'}},
-          {ts: '2026-12-14 15:50:00', action: 'custom.future', target: 'x', session_id: null, detail: {}},
+          {ts: '2026-12-14 15:50:00', action: 'custom.future', target: 'x', session_id: null, detail: {custom_key: '原样'}},
+          {ts: '2026-12-14 15:49:00', action: 'topology.delete', target: '新拓扑', session_id: null, detail: {
+            topology_id: 'topo-07f26bf43f72418fb71ae37fa0d3d620', stop_sessions: true, delete_history: true,
+            removed_history: ['deploy-1', 'deploy-2', 'deploy-3', 'deploy-4'], kept_history: []}},
         ],
       },
     }),
@@ -72,7 +75,10 @@ const doc = {
 const win = {};
 win.self = win;
 win.top = win;
-const Platform = {describe: v => String(v)};
+// 与 platform-ui.js 的 describe 同语义（数组/对象展开为「；」分隔文本），title 全称断言才有意义
+const describe = v => v === null || v === undefined ? '无' : Array.isArray(v) ? v.map(describe).join('；')
+  : typeof v === 'object' ? Object.entries(v).map(([k, item]) => k + '：' + describe(item)).join('；') : String(v);
+const Platform = {describe};
 
 const run = new Function(
   'window', 'document', 'fetch', 'Platform', 'console',
@@ -137,6 +143,43 @@ assert.ok(
   els.audList.innerHTML.includes('<td title="custom.future">custom.future</td>'),
   '未知动作应平滑回退显示原码',
 );
+
+// 5b. 对象列 detail 键值芯片：键名中文化、布尔→是/否、数组→n 项、带前缀长 ID 折叠并保留 title 全称、行内零内联样式
+assert.ok(
+  els.audList.innerHTML.includes('<span class="audit-kv"><span class="audit-k">阶段</span>preflight</span>'),
+  'detail 键名应中文化为「阶段」: ' + els.audList.innerHTML,
+);
+assert.ok(
+  els.audList.innerHTML.includes('<span class="audit-kv"><span class="audit-k">停止会话</span>是</span>')
+    && els.audList.innerHTML.includes('<span class="audit-kv"><span class="audit-k">清理历史</span>是</span>'),
+  '布尔值应显示为「是」',
+);
+assert.ok(
+  els.audList.innerHTML.includes('<span class="audit-k">已清历史</span>4 项</span>')
+    && els.audList.innerHTML.includes('<span class="audit-k">保留历史</span>0 项</span>')
+    && els.audList.innerHTML.includes('title="deploy-1；deploy-2；deploy-3；deploy-4"><span class="audit-k">已清历史</span>'),
+  '数组应显示为「n 项」并在 title 保留完整列表',
+);
+assert.ok(
+  els.audList.innerHTML.includes('title="topo-07f26bf43f72418fb71ae37fa0d3d620"><span class="audit-k">拓扑</span>topo-07f26bf4…</span>'),
+  '带前缀的长 ID 应折叠为前缀 + 前 8 位并在 title 保留全称: ' + els.audList.innerHTML,
+);
+assert.ok(
+  els.audList.innerHTML.includes('<span class="audit-kv"><span class="audit-k">未收录键</span>') === false
+    && els.audList.innerHTML.includes('<span class="audit-k">custom_key</span>原样'),
+  '字典未收录的键应回退原键名',
+);
+assert.ok(!/ style="/.test(els.audList.innerHTML), '审计行不得再带内联样式（样式走 workbench 类）');
+assert.ok(
+  els.audList.innerHTML.includes('<div class="audit-output">$ touch /tmp/a</div>'),
+  '终端输出块应使用 audit-output 类',
+);
+const auditCss = readFileSync(join(ROOT, 'static/workbench.css'), 'utf8');
+assert.ok(
+  /\.audit-table td:nth-child\(1\), \.audit-table td:nth-child\(2\), \.audit-table td:nth-child\(4\) \{ white-space: nowrap; \}/.test(auditCss),
+  '时间/动作/结果列必须 nowrap（此前折成 3 行）',
+);
+assert.ok(readFileSync(join(ROOT, 'static/audit.html'), 'utf8').includes('<table class="audit-table">'), '审计表必须带 audit-table 类');
 
 // 6. 筛选传参保持英文码
 els.actionSel.value = 'realhost.takeover';

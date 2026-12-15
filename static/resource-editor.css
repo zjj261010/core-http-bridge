@@ -20,7 +20,10 @@
 .data-table-preview th:first-child,.data-table-preview th:last-child{width:28%}
 .data-table-fields th:first-child{width:26%}
 .resource-page button,.resource-dialog button{cursor:pointer}.resource-page .btn,.resource-dialog .btn{background:var(--bg2);border:1px solid var(--bg3);border-radius:20px;color:var(--fg);padding:7px 13px;font:inherit;white-space:nowrap}
-.resource-page .btn.primary,.resource-dialog .btn.primary{background:var(--accent);color:var(--accent-contrast,#fff)}
+/* 主按钮全站统一深色 --primary（2026-12-15 定稿）：此前这里覆盖成青色 --accent，与概览/容器/监测页两套主色并存，
+   且 hover 被 workbench 的 .btn.primary:hover 接管成深色产生跳变。基础规则 .resource-page .btn 与 .btn.primary 同特异性
+   且更晚加载，所以这条覆盖不能删，只能改成 --primary。 */
+.resource-page .btn.primary,.resource-dialog .btn.primary{background:var(--primary);color:#fff;border-color:var(--primary)}
 .resource-page button:disabled,.resource-dialog button:disabled{opacity:.45;cursor:not-allowed}
 .resource-page{--control-height:38px}
 .resource-page :is(input:not([type=checkbox],[type=radio]),select,textarea){font:inherit;background:var(--bg);color:var(--fg);border:1px solid var(--input-border);border-radius:7px;padding:7px 10px;max-width:100%;min-width:0}
@@ -74,9 +77,8 @@
 .template-tab[aria-selected=true]{background:#e6f3f7;border-bottom-color:var(--accent);color:var(--accent)}
 .template-section{min-width:0;margin:16px 0;border:1px solid #b9c7d6;border-radius:12px;background:var(--bg2)}
 .template-toolbar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px 14px;padding:11px 14px;border-bottom:1px solid #b9c7d6;border-radius:11px 11px 0 0;background:#e9eff6}
-.template-search{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;min-width:0}
+.template-search{display:flex;align-items:center;flex-wrap:nowrap;gap:6px 12px;min-width:0}
 .template-search input{width:min(100%,260px)}
-.template-result-count{margin:0;font-size:12px}
 .template-section-body{min-width:0;padding:12px 14px}
 .template-section-body .data-table-wrap,.template-empty{margin:0}
 .template-migration{display:block;margin-top:4px}

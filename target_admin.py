@@ -370,6 +370,23 @@ def _docker_images() -> tuple[list, int]:
     return rows, code
 
 
+def _import_time(manifest_time, registered_time, created_raw):
+    """列表「导入时间」三级兜底：清单 imported_at → 导入登记 → docker CreatedAt。
+
+    返回 (时间字符串, 口径)。docker 的 CreatedAt 形如 "2026-12-02 17:54:21 +0800 CST"，
+    规范化为 "YYYY-MM-DD HH:MM"；三处都没有时返回 (None, 'unknown')。
+    """
+    for value, kind in ((manifest_time, 'imported'), (registered_time, 'registered')):
+        if value:
+            return str(value), kind
+    if created_raw:
+        match = re.match(r'^(\d{4}-\d{2}-\d{2} \d{2}:\d{2})', str(created_raw))
+        if match:
+            return match.group(1), 'created'
+        return str(created_raw), 'created'
+    return None, 'unknown'
+
+
 def _managed_refs(mindex: dict | None = None) -> set:
     """镜像登记口径（2026-11-26 用户定稿）：清单编目 ∪ 导入目录记录 ∪ 导入登记。不调 docker"""
     managed = set(_manifest_index() if mindex is None else mindex)
@@ -532,16 +549,25 @@ def targets_list():
     mindex = _manifest_index()
     managed = _managed_refs(mindex)
     docker_rows, _code = _docker_images()
+    # 导入时间三级兜底（2026-12-15）：清单 imported_at → 导入登记 image_imports（导入接口已登记却从未被列表读取）
+    # → docker CreatedAt。此前只读清单，没有清单的镜像一律显示「未记录」，排序也退化成空串。
+    registered = repository.read('image_imports')
     by_id = {}
     for ref, o in docker_rows:
         if ref not in managed:
             continue
         iid = ref  # 键取 ref：同一镜像 ID 的多个 tag 均可选（历史行为，别名不折叠）
         pc = _pieces(ref, mindex)
+        import_time, time_kind = _import_time(
+            (pc.get('manifest_data') or {}).get('imported_at'),
+            (registered.get(ref) or {}).get('imported_at'),
+            o.get('CreatedAt'),
+        )
         by_id[iid] = {
             'ref': ref,
             'size': o.get('Size', ''),
-            'import_time': (pc.get('manifest_data') or {}).get('imported_at'),
+            'import_time': import_time,
+            'import_time_kind': time_kind,
             'created_at': o.get('CreatedAt'),
             'aliases': [],
             'pieces': {k: pc[k] for k in ('image', 'services', 'manifest', 'complete')},

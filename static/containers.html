@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>容器管理 - 独立容器</title>
+<title>容器管理 · CORE Bridge</title>
 <style>
 :root{--bg:#0f172a;--bg2:#1e293b;--bg3:#334155;--fg:#e2e8f0;--fg2:#94a3b8;--accent:#3b82f6;--ok:#22c55e;--err:#ef4444;--warn:#facc15}
 *{margin:0;padding:0;box-sizing:border-box}
@@ -49,22 +49,22 @@ input[type=text],select{width:100%;padding:7px 10px;background:var(--bg);color:v
 .empty{color:var(--fg2);text-align:center;padding:28px}
 .note{padding:0 24px 8px;color:var(--fg2);font-size:12px}
 </style>
-<link rel="stylesheet" href="/static/workbench.css?v=20261210-1">
+<link rel="stylesheet" href="/static/workbench.css?v=20261215-1">
 <script>if(window.self!==window.top)document.documentElement.classList.add('embedded');</script>
 <script defer src="/static/workbench.js?v=20261201-1"></script>
 </head>
 <body class="bridge-page">
 <div class="header">
   <div style="display:flex;align-items:baseline">
-    <div class="eyebrow">CONTAINER RESOURCES</div><h1>容器管理</h1><span class="sub">管理独立容器的启动、停止、终端与命令操作。</span>
+    <div class="eyebrow">资源管理</div><h1>容器管理</h1><span class="sub">管理独立容器的启动、停止、终端与命令操作。</span>
   </div>
   <div class="btns">
     <button class="btn primary" onclick="showModal('runModal')">新建容器</button>
   </div>
 </div>
 <nav class="nav" aria-label="工作区导航"><a class="nav-home" href="/">CORE BRIDGE</a><a href="/static/target-admin.html">镜像管理</a><a class="on" aria-current="page" href="/static/containers.html">容器管理</a><a href="/static/instances.html">节点模板</a><a href="/static/topologies.html">拓扑管理</a><a href="/static/monitor.html">数据监测</a><a href="/static/audit.html">审计日志</a></nav>
-<div id="ctBatchBar" class="batch-bar" style="margin:10px 24px 0" role="status"></div>
 <div class="table-wrap">
+<div id="ctBatchBar" class="batch-bar" role="status"></div>
 <table>
 <thead><tr><th style="width:36px"><input type="checkbox" id="ctAll" aria-label="全选本列表" title="全选 / 清空本列表" onclick="ctAll(this)"></th><th>容器名</th><th>镜像</th><th>状态</th><th>操作</th></tr></thead>
 <tbody id="ctList"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody>
@@ -159,6 +159,7 @@ async function loadContainers() {
   tb.innerHTML = '<tr><td colspan="5" class="empty">加载中…</td></tr>';
   try {
     let items = await api('GET', '/containers/standalone');
+    ctRows = items.length;
     if (!items.length) { tb.innerHTML = '<tr><td colspan="5" class="empty">暂无独立容器，点右上角「新建容器」</td></tr>'; renderCtBar(); return; }
     tb.innerHTML = items.map(function(c) {
       let up = c.status.indexOf('Up') === 0;
@@ -188,6 +189,7 @@ async function loadContainers() {
 // ── 批量删除（2026-12-08）：勾选 + 浮条 + 每次必须确认 + 逐项执行 + 结果汇总 ──
 let ctPicked = {};        // name -> true
 let ctDeleting = false;
+let ctRows = 0;           // 当前列表行数（空列表时隐藏批量条）
 function ctPick(box) {
   let n = box.getAttribute('data-name');
   if (box.checked) ctPicked[n] = true; else delete ctPicked[n];
@@ -203,10 +205,11 @@ function ctAll(master) {
 }
 function renderCtBar() {
   // 固化按钮（2026-12-08 用户定稿）：删除选中常驻，未勾选置灰；无「取消选择」——反选走复选框/全选框
+  // 列表为空（没有任何可勾选行）时整条隐藏，与其他页的批量条口径一致
   let names = Object.keys(ctPicked), bar = $('ctBatchBar');
-  bar.style.display = 'flex';
+  bar.style.display = (ctRows || names.length) ? 'flex' : 'none';
   bar.innerHTML = '<button class="btn danger"' + (names.length && !ctDeleting ? '' : ' disabled') + ' onclick="ctBatchAsk()">删除选中' + (names.length ? '（' + names.length + '）' : '') + '</button>'
-    + '<span style="color:var(--fg2)">' + (ctDeleting ? '正在删除…' : names.length ? '已选 ' + names.length + ' 项' : '勾选要删除的容器后批量删除') + '</span>';
+    + '<span class="batch-hint">' + (ctDeleting ? '正在删除…' : names.length ? '已选 ' + names.length + ' 项' : '勾选要删除的容器后批量删除') + '</span>';
 }
 function ctBatchAsk() {
   if (ctDeleting) return;

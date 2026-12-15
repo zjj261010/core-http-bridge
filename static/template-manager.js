@@ -16,7 +16,9 @@
     registry = registrations;
     try {native = await NativeServices.readCatalog();} catch {native = [];}
     const legacy = templates.filter(t => !Object.hasOwn(typeNames, t.runtime_type));
-    P.replace(app, el('header', {class:'page-heading'}, el('h1', {}, '节点模板')), templateTabs(templates),
+    P.replace(app, el('header', {class:'page-heading'}, el('div', {},
+      el('div', {class:'eyebrow'}, '资源管理'), el('h1', {}, '节点模板'),
+      el('p', {class:'muted'}, '管理 Docker 与原生节点模板，供拓扑编排引用。'))), templateTabs(templates),
       legacy.length ? el('details', {class:'template-section template-legacy'},
         el('summary', {}, '待修正的旧模板（' + legacy.length + '）'),
         el('div', {class:'template-section-body'}, templateList(legacy, '运行时', t => t.runtime_type || '未声明'))) : null);
@@ -26,7 +28,7 @@
   // batcher 在列表容器级别创建（搜索/重渲不清空勾选）；返回带批量条的容器。
   function templateList(templates, configLabel, configSummary) {
     const batcher = P.batchDeleter({keyOf:t => t.name, labelOf:t => t.name,
-      deleteOne:t => api('/instances/' + encodeURIComponent(t.name), 'DELETE'), done:load,
+      deleteOne:t => api('/instances/' + encodeURIComponent(t.name), 'DELETE'), done:load, rowCount:() => templates.length,
       hint:'有历史或拓扑引用的模板会被拒绝并保留，其余照常删除。'});
     const area = el('div');
     const rerender = () => P.replace(area, templateTable(templates, configLabel, configSummary, batcher, rerender),
@@ -68,16 +70,17 @@
 
   function renderTemplatePanel(panel, type, templates) {
     const body = el('div', {class:'template-section-body'});
-    const status = el('p', {class:'muted template-result-count', role:'status'});
+    // 工具条只放搜索框与新建按钮（2026-12-15 用户定稿：去掉搜索框右侧的「N 个模板」计数；
+    // 搜索无命中时表格区有「没有匹配的模板」空态，不需要额外计数）
     const search = input(queries[type], value => {queries[type] = value; updateResults();}, 'search');
     search.placeholder = '按模板名称搜索';
     search.setAttribute('aria-label', '搜索模板');
     const batcher = P.batchDeleter({keyOf:t => t.name, labelOf:t => t.name,
-      deleteOne:t => api('/instances/' + encodeURIComponent(t.name), 'DELETE'), done:load,
+      deleteOne:t => api('/instances/' + encodeURIComponent(t.name), 'DELETE'), done:load, rowCount:() => templates.length,
       hint:'有历史或拓扑引用的模板会被拒绝并保留，其余照常删除。'});
     const batchArea = el('div');
     panel.append(el('div', {class:'template-toolbar'},
-      el('div', {class:'template-search'}, search, status),
+      el('div', {class:'template-search'}, search),
       button(createNames[type], () => edit(null, type), true)), batchArea, body);
     const configLabel = type === 'docker' ? '镜像' : '节点型号';
     const configSummary = type === 'docker' ? t => t.image_tag || '—' : t => {
@@ -87,7 +90,6 @@
     function updateResults() {
       const keyword = queries[type].trim().toLowerCase();
       const matches = keyword ? templates.filter(t => t.name.toLowerCase().includes(keyword)) : templates;
-      status.textContent = keyword ? matches.length + ' 条匹配 / 共 ' + templates.length + ' 个模板' : templates.length + ' 个模板';
       P.replace(body, matches.length ? templateTable(matches, configLabel, configSummary, batcher, updateResults)
         : el('p', {class:'muted template-empty'}, keyword ? '没有匹配的模板' : '暂无' + typeNames[type]));
       P.replace(batchArea, batcher.bar(updateResults));

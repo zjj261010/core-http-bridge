@@ -50,7 +50,8 @@ button:hover, .btn:hover { background: #f1f5f9; filter: none; }
 .btn.mini, .btn-sm, .mini { padding: 4px 11px; font-size: 12px; }
 .btn-icon { background: transparent; border: 0; border-radius: 999px; color: #64748b; }
 .btn-icon:hover { background: #f1f5f9; color: var(--fg); }
-.eyebrow { margin-bottom: 5px; color: var(--accent); font: 10px/1.5 var(--mono); letter-spacing: 1.7px; text-transform: uppercase; font-weight: 600; }
+/* 页头眉题：中文分组小标签（与壳面包屑分组同名），不再是英文大写装饰字 */
+.eyebrow { margin-bottom: 5px; color: var(--fg2); font: 600 12px/1.5 var(--font); }
 .bridge-page > .header, .page-header { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-end; justify-content: space-between; padding: 28px 28px 22px; background: transparent; border: 0; }
 .bridge-page > .header > div:first-child { display: block !important; min-width: 0; }
 .bridge-page h1, .page-header h1 { margin: 0; color: var(--primary); font-size: 22px; font-weight: 700; letter-spacing: -.5px; line-height: 1.4; }
@@ -234,6 +235,8 @@ td.empty::before { content: '◇'; display: block; margin-bottom: 9px; color: #9
 .terminal-page #connBtn { background: #0e7490; color: #fff; border: 0; border-radius: 999px; padding: 8px 16px; }
 .terminal-page #connBtn.disconnect { background: #9f1239; }
 .terminal-page #status { color: #94a3b8; font-size: 11px; }
+.terminal-page #status.status-on { color: #4ade80; }
+.terminal-page #status.status-off { color: #94a3b8; }
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: #c6cdd8; border-radius: 4px; }
@@ -291,8 +294,24 @@ td.empty::before { content: '◇'; display: block; margin-bottom: 9px; color: #9
 
 /* ── 批量删除（2026-12-08）：浮条 + 结果汇总 ── */
 .batch-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 8px 14px; margin: 8px 0; border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: 8px; background: var(--bg2); }
-.batch-bar > span:first-child { font-weight: 600; }
+/* 状态文案是 bar 的最后一个子节点（旧选择器 :first-child 永不命中） */
+.batch-bar > span:last-child, .batch-bar .batch-hint { font-weight: 400; color: var(--fg2); font-size: 12px; }
 .batch-preview { font-size: 12px; word-break: break-all; background: var(--muted); padding: 6px 10px; border-radius: 6px; }
 .batch-failures { max-height: 240px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px; }
+
+/* ── 审计日志表（2026-12-15）：时间 / 动作 / 结果列不折行，对象列承载 detail 键值芯片与终端输出块 ──
+   此前表格 table-layout:auto 把宽度让给对象列，时间被压成 3 行、动作 3 行、「记录」2 行。 */
+.audit-filter-label { color: var(--fg2); font-size: 12px; }
+.audit-table td:nth-child(1), .audit-table td:nth-child(2), .audit-table td:nth-child(4) { white-space: nowrap; }
+.audit-table td:nth-child(1) { min-width: 150px; }
+.audit-table td:nth-child(2) { min-width: 110px; }
+.audit-table td:nth-child(4) { width: 1%; }
+.audit-table .tag { white-space: nowrap; }
+.audit-target { word-break: break-all; }
+.audit-chips { margin-top: 4px; }
+.audit-kv { display: inline-block; margin: 2px 8px 2px 0; padding: 1px 8px; border-radius: 999px; background: var(--muted); font-size: 11.5px; color: var(--fg2); }
+.audit-k { color: var(--fg); font-weight: 600; margin-right: 4px; }
+.audit-output { white-space: pre-wrap; word-break: break-all; background: var(--console); color: var(--console-fg); padding: 6px; border-radius: 4px; margin-top: 4px; font-size: 11.5px; max-height: 140px; overflow: auto; }
+.audit-table td.audit-error { color: var(--err); }
 .batch-failures p { color: var(--err); margin: 4px 0; font-size: 13px; }
 .notice.ok { color: var(--ok); }

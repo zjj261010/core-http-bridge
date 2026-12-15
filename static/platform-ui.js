@@ -161,11 +161,14 @@ window.Platform = (() => {
   /* ── 批量删除通用件（2026-12-08，用户定稿：每处批量删除都必须过确认弹窗）──
      config: {keyOf(item), labelOf(item), deletable(item)->''|不可删原因, deleteOne(item)->Promise,
               done() 刷新回调, hint 确认弹窗附加提示,
-              extra? {label(n)->string, run(items, rerender)} 非破坏性附加动作（2026-12-10 镜像类别）}
+              extra? {label(n)->string, run(items, rerender)} 非破坏性附加动作（2026-12-10 镜像类别）
+              rowCount? () -> number 列表总行数：为 0（列表根本没有任何可勾选行）时整条隐藏；
+                        不传则始终显示。勾选后仍常驻，不随勾选显隐（2026-12-08 定稿不变）}
      返回 {cell(item,rerender) 行选择框, headCell(items,rerender) 全选框, bar(rerender) 批量浮条,
            clear() 清空选中, isEmpty()}。
      执行语义：逐项调用 deleteOne（复用单删守卫与审计），部分成功——失败项汇总弹窗逐条列原因。
-     extra 只是浮条上多一个按钮：拿到的是与删除同一份选中快照（含被筛选隐藏的已勾选项）。 */
+     extra 只是浮条上多一个按钮：拿到的是与删除同一份选中快照（含被筛选隐藏的已勾选项）。
+     视觉（2026-12-15 定稿）：「删除选中」全站统一为红字描边（.btn.danger），破坏性动作不与主按钮同色。 */
   function batchDeleter(config) {
     const picked = new Map();                    // key -> item 快照（含删除所需字段，列表刷新后仍可执行）
     let running = false;
@@ -191,8 +194,11 @@ window.Platform = (() => {
     }
     function bar(rerender) {
       // 固化按钮（2026-12-08 用户定稿）：删除选中常驻工具条，未勾选时置灰；无「取消选择」——反选走复选框/全选框
+      // 列表为空（没有任何可勾选行）时整条隐藏，不给空表配一条批量操作
+      if (config.rowCount && config.rowCount() === 0 && !picked.size) return el('div', {hidden:true});
       const n = picked.size;
-      const del = button('删除选中' + (n ? '（' + n + '）' : ''), () => run(rerender), true);
+      const del = button('删除选中' + (n ? '（' + n + '）' : ''), () => run(rerender));
+      del.className = 'btn danger';
       if (!n || running) del.disabled = true;
       const extra = config.extra
         ? button(config.extra.label(n), () => config.extra.run([...picked.values()], rerender)) : null;

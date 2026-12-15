@@ -42,6 +42,8 @@
   const listBatcher = P.batchDeleter({
     keyOf:item => item.kind + ':' + (item.kind === 'history' ? (topologyRef(item.run) || item.run?.deployment_id) : item.record?.topology_id),
     labelOf:item => item.name + (item.kind === 'history' ? '（历史）' : ''),
+    // 列表里只有"未保存的活动会话"时同样没有可勾选行——按可删项计数（配置 + 历史卡片）
+    rowCount:() => cards().filter(item => item.kind !== 'session').length,
     deletable:item => item.kind === 'session' ? '未保存的活动会话请直接点卡片上的「停止并移除」' : '',
     deleteOne:item => item.kind === 'history'
       ? deleteHistoryGroup(item.run)
@@ -187,7 +189,9 @@
   }
   function render() {
     optionsToken++;
-    const heading = el('header', {class:'page-heading'}, el('h1', {}, '拓扑管理'),
+    const heading = el('header', {class:'page-heading'}, el('div', {},
+      el('div', {class:'eyebrow'}, '环境构建'), el('h1', {}, '拓扑管理'),
+      el('p', {class:'muted'}, '编排拓扑、启动运行并回看运行记录。')),
       el('div', {class:'actions'}, button('刷新状态', async () => {
         const [workspace, services] = await Promise.allSettled([refresh(false), NativeServices.readCatalog()]);
         if (workspace.status === 'rejected') throw workspace.reason;

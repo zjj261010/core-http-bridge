@@ -64,3 +64,16 @@ python3 scripts/dev-tools.py browser --run-dir "$CORE_BRIDGE_RUN_DIR" --url http
 ```
 
 夹具脚本只建两个裸原生节点加一条链路（无 Docker 容器），量测完必须清理。浏览器依赖（Playwright 1.65.1、Chromium、私有运行库 libgbm1、文泉驿字体）已于 2026-12-15 安装在本机 `~/.local/share/core-http-bridge/tools/`，入口仍是 `scripts/dev-tools.py browser`；主机内存 1.6 GB，一次只跑一个浏览器脚本。
+
+## 终端页体检（节点终端 / 独立容器终端，2026-12-15）
+
+`terminal_pages_check.cjs` 打开 `term.html`（CORE 节点终端）与 `cterm.html`（独立容器终端）：自动连接 → 等 PTY 提示符 → 中文 echo → `stty size` 与 xterm 网格比对 → 改视口验证 PTY 跟随重排 → Ctrl+C 打断 sleep 后提示符恢复 → 断开。页面 HTTP 仍只允许 GET；键盘输入经 WS 进入 PTY，是被测对象（节点终端会留 term.node 审计）。夹具 `terminal_check_fixtures.py` 建一个两裸节点会话 + 一个 `ubuntu:22.04` 保活独立容器，`--cleanup` 全部清理。
+
+```bash
+CORE_BRIDGE_RUN_DIR=$(python3 scripts/dev-tools.py new-run terminal-check) && mkdir -p "$CORE_BRIDGE_RUN_DIR"
+/opt/core/venv/bin/python tests/integration/terminal_check_fixtures.py > "$CORE_BRIDGE_RUN_DIR/fixture.json"
+python3 scripts/dev-tools.py browser --run-dir "$CORE_BRIDGE_RUN_DIR" --url http://127.0.0.1:8080 tests/e2e/terminal_pages_check.cjs "$CORE_BRIDGE_RUN_DIR/fixture.json"
+/opt/core/venv/bin/python tests/integration/terminal_check_fixtures.py --cleanup
+```
+
+本用例抓到过容器终端中文输入被 readline 吞行的缺陷（镜像无 LANG → POSIX locale），修复为 `docker_exec.INTERACTIVE_SHELL` 统一带 `LANG/LC_ALL=C.UTF-8`，由 `tests/test_docker_exec.py` 守住。同目录的 `pages_audit.cjs`（全页面只读体检：错误/溢出/无名控件/截图）与 `pages_consistency_probe.cjs`（全站一致性**断言**：主按钮深色、删除选中红字描边、空列表批量条隐藏、眉题中文与标题后缀、审计列不折行、监测页占位与主机卡列数、概览链接点击区、模板计数同行；失败置退出码）不需要夹具。

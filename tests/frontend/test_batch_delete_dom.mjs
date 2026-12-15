@@ -116,6 +116,8 @@ await check('bar：固化按钮——未选中禁用无计数，勾选后启用�
   const emptyBtn = findBtn(empty, '删除选中');
   assert(emptyBtn.disabled === true, '未勾选时按钮应置灰');
   assert(textOf(empty).includes('勾选要删除的行'), '空态提示缺失');
+  // 2026-12-15 定稿：删除选中全站统一红字描边，不再与主按钮同色
+  assert(String(emptyBtn.className).includes('danger') && !String(emptyBtn.className).includes('primary'), '删除选中应为 danger 描边：' + emptyBtn.className);
   const cell = b.cell(rows[0], () => {});
   cell.dispatch('change', {target:{checked:true}});
   const bar = b.bar(() => {});
@@ -123,6 +125,18 @@ await check('bar：固化按钮——未选中禁用无计数，勾选后启用�
   assert(btn.disabled === false && textOf(bar).includes('已选 1 项'), '勾选后应启用并计数');
   assert(!textOf(bar).includes('取消选择'), '不应再有「取消选择」按钮');
   b.clear();
+});
+
+await check('bar：列表没有任何可勾选行时整条隐藏（rowCount），有行时常驻', () => {
+  let count = 0;
+  const sparse = P.batchDeleter({keyOf:r => r.id, labelOf:r => r.name, rowCount:() => count, deleteOne:() => Promise.resolve()});
+  const hidden = sparse.bar(() => {});
+  assert(hidden.hidden === true, 'rowCount=0 时批量条应隐藏');
+  count = 2;
+  const shown = sparse.bar(() => {});
+  assert(!shown.hidden && findBtn(shown, '删除选中'), '有行时批量条应恢复');
+  const always = P.batchDeleter({keyOf:r => r.id, labelOf:r => r.name, deleteOne:() => Promise.resolve()});
+  assert(!always.bar(() => {}).hidden, '未传 rowCount 的调用处保持原行为（始终显示）');
 });
 
 await check('headCell 全选：跳过锁定行、全选态正确', () => {
@@ -280,6 +294,17 @@ await await check('容器页：确认后逐项执行，失败项列原因', asyn
   const body = els['batchBody'].innerHTML;
   assert(body.includes('成功 1 / 失败 1'), '容器页汇总不对：' + body);
   assert(body.includes('standalone-busy') && body.includes('容器正被占用'), '失败项/原因未展示：' + body);
+});
+
+await await check('容器页：空列表隐藏批量条，有行时恢复', async () => {
+  assert(els['ctBatchBar'].style.display === 'flex', '有容器时批量条应显示');
+  const listFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init={}) => url.startsWith('/containers/standalone') && init.method !== 'DELETE'
+    ? {ok:true, json: async () => ({ok:true, data:[]})} : listFetch(url, init);
+  globalThis.loadContainers();
+  for (let i = 0; i < 10; i++) await new Promise(r => setTimeout(r, 0));
+  assert(els['ctBatchBar'].style.display === 'none', '空列表时批量条应隐藏');
+  globalThis.fetch = listFetch;
 });
 
 console.log('\n全部通过（' + passed + ' 项）');

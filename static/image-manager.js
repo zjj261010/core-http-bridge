@@ -1,7 +1,7 @@
 (() => {
   'use strict';
   const P=Platform,{el,button,field,input,select,checkbox,table,api}=P;
-  const app=document.getElementById('app');let images=[],manifests={},jobTimer;
+  const app=document.getElementById('app');let images=[],manifests={},jobTimer,jobCount=0;
   P.navigation('target-admin.html');
   const uid=prefix=>prefix+'-'+(crypto.randomUUID?crypto.randomUUID():[...crypto.getRandomValues(new Uint8Array(16))].map(b=>b.toString(16).padStart(2,'0')).join(''));  // randomUUID 仅安全上下文(HTTPS/localhost)可用, HTTP+IP 访问走 getRandomValues 回退
   const stateName=value=>({applied:'已生效',pending:'已保存待生效',unconfigured:'未配置服务',incomplete:'已保存待完善',failed:'生效失败'})[value]||value;
@@ -71,12 +71,12 @@
   }
   // 批量删除（2026-12-08）：镜像 / 导入任务记录——逐项走单删接口，占用中的镜像失败并保留
   const imageBatch=P.batchDeleter({keyOf:im=>im.ref,labelOf:im=>im.ref,
-    deleteOne:im=>api('/targets/image/delete','POST',{ref:im.ref}),done:load,
+    deleteOne:im=>api('/targets/image/delete','POST',{ref:im.ref}),done:load,rowCount:()=>images.length,
     hint:'已被容器或部署使用的镜像会被拒绝并保留，其余照常删除。',
     extra:{label:n=>'设置类别'+(n?'（'+n+'）':''),run:items=>batchCategoryDialog(items.map(im=>im.ref))}});
   const jobBatch=P.batchDeleter({keyOf:job=>job.job_id,labelOf:job=>(job.created_at||'')+' · '+String(job.job_id||'').slice(0,12),
     deletable:job=>['succeeded','failed','partial','interrupted'].includes(job.status)?'':'任务进行中，完成后才能删除',
-    deleteOne:job=>api('/jobs/'+job.job_id,'DELETE'),done:loadJobs,
+    deleteOne:job=>api('/jobs/'+job.job_id,'DELETE'),done:loadJobs,rowCount:()=>jobCount,
     hint:'只删除任务记录，不影响已导入的镜像；进行中的任务不可删。'});
   function renderInventory(){
     const area=document.getElementById('imageInventory');if(!area)return;
@@ -101,7 +101,7 @@
         if(value===NEW)categoryCreateDialog(null);else categoryManageDialog();return;}
       categoryFilter=value;renderInventory();});
     categorySelect.dataset.signature=JSON.stringify(filterOptions(categoryCounts()));
-    app.replaceChildren(el('header',{class:'page-heading'},el('div',{},el('h1',{},'镜像管理'),el('p',{class:'muted'},'声明镜像提供的完整服务，在模板与节点中选择实际启用项。')),button('导入',importImage,true)),
+    app.replaceChildren(el('header',{class:'page-heading'},el('div',{},el('div',{class:'eyebrow'},'资源管理'),el('h1',{},'镜像管理'),el('p',{class:'muted'},'声明镜像提供的完整服务，在模板与节点中选择实际启用项。')),button('导入',importImage,true)),
       el('div',{class:'form-grid'},field('搜索镜像（名称 / 标签）',search),field('类别',categorySelect)),
       el('div',{id:'imageInventory'}),el('section',{id:'jobs',class:'surface'}));
     renderInventory();
@@ -110,7 +110,9 @@
   function imageTable(items){
     return table([imageBatch.headCell(items,renderInventory),'镜像 / 标签','类别','本地大小','导入时间','操作'],items.map(image=>[
       imageBatch.cell(image,renderInventory),
-      image.ref,categoryCell(image),P.bytes(image.size_bytes),image.import_time||'未记录',
+      image.ref,categoryCell(image),P.bytes(image.size_bytes),
+      // 导入时间三级兜底（后端 import_time_kind）：清单/登记时间直接显示；只剩 docker 创建时间的标明「创建于」
+      image.import_time?(image.import_time_kind==='created'?'创建于 ':'')+image.import_time:'—',
       el('div',{class:'actions'},button('详情',()=>openImage(image.ref),true),button('导出',()=>exportImage(image.ref)),
         button('删除镜像',()=>removeImage(image.ref)))
     ]));
@@ -186,6 +188,7 @@
   async function loadJobs(){
     clearTimeout(jobTimer);const area=document.getElementById('jobs');if(!area)return;
     const [jobs,exports]=await Promise.all([api('/jobs'),api('/image-services/exports')]);if(!area.isConnected)return;
+    jobCount=jobs.length;
     const finished=jobs.filter(job=>['succeeded','failed','partial','interrupted'].includes(job.status));
     const renderJobs=()=>{                    // 批量勾选的就地重渲（不重新拉数据，轮询才拉）
       const imports=table([jobBatch.headCell(finished,renderJobs),'时间','状态 / 阶段','结果','操作'],jobs.slice().reverse().map(job=>{

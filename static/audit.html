@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>审计日志</title>
+<title>审计日志 · CORE Bridge</title>
 <style>
 :root{--bg:#0f172a;--bg2:#1e293b;--bg3:#334155;--fg:#e2e8f0;--fg2:#94a3b8;--accent:#3b82f6;--err:#ef4444;--warn:#facc15}
 *{margin:0;padding:0;box-sizing:border-box}
@@ -28,32 +28,32 @@ td{padding:9px 12px;border-top:1px solid var(--bg3);font-size:13px}
 .empty{color:var(--fg2);text-align:center;padding:28px}
 .count{color:var(--fg2);font-size:12px;margin-left:auto}
 </style>
-<link rel="stylesheet" href="/static/workbench.css?v=20261210-1">
+<link rel="stylesheet" href="/static/workbench.css?v=20261215-1">
 <script>if(window.self!==window.top)document.documentElement.classList.add('embedded');</script>
-<script src="/static/platform-ui.js?v=20261210-3"></script>
+<script src="/static/platform-ui.js?v=20261215-1"></script>
 <script defer src="/static/workbench.js?v=20261201-1"></script>
 </head>
 <body class="bridge-page">
 <div class="header">
   <div style="display:flex;align-items:baseline">
-    <div class="eyebrow">ACTIVITY & AUDIT</div><h1>审计日志</h1><span class="sub">查询平台操作、运行节点命令与演练记录。</span>
+    <div class="eyebrow">运行与复盘</div><h1>审计日志</h1><span class="sub">查询平台操作、运行节点命令与演练记录。</span>
   </div>
 </div>
 <nav class="nav" aria-label="工作区导航"><a class="nav-home" href="/">CORE BRIDGE</a><a href="/static/target-admin.html">镜像管理</a><a href="/static/containers.html">容器管理</a><a href="/static/instances.html">节点模板</a><a href="/static/topologies.html">拓扑管理</a><a href="/static/monitor.html">数据监测</a><a class="on" aria-current="page" href="/static/audit.html">审计日志</a></nav>
 <div class="controls">
-  <label style="color:var(--fg2);font-size:12px">动作</label>
+  <label class="audit-filter-label">动作</label>
   <select id="actionSel" onchange="loadAudit()">
     <option value="">全部</option>
   </select>
-  <label style="color:var(--fg2);font-size:12px">会话</label>
+  <label class="audit-filter-label">会话</label>
   <select id="drillSel" onchange="loadAudit()"><option value="">全部</option></select>
-  <label style="color:var(--fg2);font-size:12px">条数</label>
+  <label class="audit-filter-label">条数</label>
   <select id="limitSel" onchange="loadAudit()"><option>50</option><option selected>100</option><option>500</option></select>
   <button onclick="loadAudit()">查询</button>
   <span class="count" id="total"></span>
 </div>
 <div class="table-wrap">
-<table>
+<table class="audit-table">
 <thead><tr><th>时间</th><th>动作</th><th>对象</th><th>结果</th></tr></thead>
 <tbody id="audList"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody>
 </table>
@@ -151,6 +151,40 @@ async function loadDrills() {
   } catch (e) { console.error(e); }
 }
 
+// 对象列的 detail 键名中文化（2026-12-15）：后端各动作写入的 kw 键是英文，表格里按字典显示中文；
+// 未收录的键回退原键名（后续按需补）。真机 Plan 展开的字段一并收录。
+var DETAIL_LABELS = {
+  count:'数量', size:'大小', path:'路径', image:'镜像', cmd:'命令', input:'命令', output:'输出', revision:'修订',
+  old:'原值', new:'新值', ref:'镜像', package:'包', pieces:'组件', verdict:'结论', topology_id:'拓扑', deployment_id:'部署',
+  stop_sessions:'停止会话', delete_history:'清理历史', stopped_sessions:'已停会话', removed_history:'已清历史',
+  kept_history:'保留历史', kept:'保留', category_id:'类别', target:'对象', rel_path:'文件', runtime_type:'运行时',
+  error:'错误', errors:'错误', step:'阶段', address:'地址', user:'用户', created:'新建', total:'总数', failed:'失败',
+  mode:'模式', attach_node:'接入交换机', forward_subnet:'转发网段', tunnel_net:'隧道网段', tunnel_remote:'隧道对端',
+  tunnel_local:'隧道本端', credential:'凭据', ssh_user:'SSH 用户', unit:'单元', key:'密钥', bridge:'网桥',
+  veth_host:'宿主 veth', veth_bridge:'网桥 veth', tun:'隧道接口', route_table:'路由表', core_sid:'会话号',
+  node_routes:'节点路由', forward_ip:'网关地址', forward_mac:'网关 MAC', script:'脚本',
+};
+// 值的紧凑展示：布尔→是/否，数组→n 项（短数组列值），嵌套对象→字段数，长 ID/长文本截断（完整值放 title）
+function formatValue(v) {
+  if (v === true) return '是';
+  if (v === false) return '否';
+  if (Array.isArray(v)) return v.length + ' 项' + (v.length && v.length <= 3 ? '：' + v.map(formatValue).join('、') : '');
+  if (v && typeof v === 'object') return Object.keys(v).length + ' 个字段';
+  var s = String(v);
+  // 长 ID 折叠：裸十六进制或带前缀的（topo-07f2…、deploy-598a…），保留前缀 + 前 8 位
+  var id = /^([a-z]+-)?([0-9a-f]{20,})$/i.exec(s);
+  if (id) return (id[1] || '') + id[2].slice(0, 8) + '…';
+  return s.length > 60 ? s.slice(0, 60) + '…' : s;
+}
+function detailChips(det) {
+  return Object.keys(det).filter(function(k) { return !['ok','input','output'].includes(k); }).map(function(k) {
+    var v = det[k], full = Platform.describe(v), shown = formatValue(v);
+    // 只有被折叠/截断/归并的值（长 ID、长文本、数组、对象）才挂 title 给完整值；布尔与数字原样展示不挂
+    var folded = (typeof v === 'string' && shown !== v) || (v && typeof v === 'object');
+    return '<span class="audit-kv"' + (folded ? ' title="' + esc(full) + '"' : '') + '><span class="audit-k">'
+      + esc(DETAIL_LABELS[k] || k) + '</span>' + esc(shown) + '</span>';
+  }).join('');
+}
 async function loadAudit() {
   var tb = $('audList');
   tb.innerHTML = '<tr><td colspan="4" class="empty">加载中…</td></tr>';
@@ -169,21 +203,20 @@ async function loadAudit() {
       var det = e.detail || {};
       var outHtml = '';
       if (det.input || det.output) {
-        outHtml = '<div class="mono" style="white-space:pre-wrap;background:var(--console);color:var(--console-fg);padding:6px;border-radius:4px;margin-top:4px;font-size:11.5px;max-height:140px;overflow:auto">$ ' + esc(det.input || '') + (det.output ? '\n' + esc(det.output) : '') + '</div>';
+        outHtml = '<div class="audit-output">$ ' + esc(det.input || '') + (det.output ? '\n' + esc(det.output) : '') + '</div>';
       }
-      var extra = Object.keys(det).filter(function(k) { return !['ok','input','output'].includes(k); })
-        .map(function(k) { return k + '：' + Platform.describe(det[k]); }).join(' ');
+      var chips = detailChips(det);
       var sess = e.session_id !== null && e.session_id !== undefined ? ' <span class="tag ok">会话' + e.session_id + '</span>' : '';
       return '<tr>'
         + '<td class="mono">' + esc(e.ts) + '</td>'
         + '<td title="' + esc(e.action) + '">' + esc(actionLabel(e.action)) + sess + '</td>'
-        + '<td class="mono">' + esc(detail) + (extra ? ' <span style="color:var(--fg2)">' + esc(extra) + '</span>' : '') + outHtml + '</td>'
+        + '<td><span class="mono audit-target">' + esc(detail) + '</span>' + (chips ? '<div class="audit-chips">' + chips + '</div>' : '') + outHtml + '</td>'
         + '<td>' + (e.ok === undefined ? '<span class="tag ok">记录</span>'
                     : e.ok ? '<span class="tag ok">成功</span>' : '<span class="tag fail">失败</span>') + '</td>'
         + '</tr>';
     }).join('');
   } catch (e) {
-    tb.innerHTML = '<tr><td colspan="4" class="empty" style="color:#ef4444">加载失败：' + esc(String(e)) + '</td></tr>';
+    tb.innerHTML = '<tr><td colspan="4" class="empty audit-error">加载失败：' + esc(String(e)) + '</td></tr>';
   }
 }
 renderActionOptions();

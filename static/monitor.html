@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>数据监测</title>
+<title>数据监测 · CORE Bridge</title>
 <style>
 :root{--bg:#0f172a;--bg2:#1e293b;--bg3:#334155;--fg:#e2e8f0;--fg2:#94a3b8;--accent:#3b82f6;--ok:#22c55e;--err:#ef4444;--warn:#facc15}
 *{margin:0;padding:0;box-sizing:border-box}
@@ -16,7 +16,9 @@ body{background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,"S
 .nav a.on{color:var(--fg);border-bottom-color:var(--accent)}
 .nav a:hover{color:var(--fg)}
 .wrap{padding:16px 24px;display:flex;flex-direction:column;gap:14px}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px}
+/* 四张主机卡固定 4 列，窄屏整体折成 2×2——auto-fit 会在中等宽度排出 3+1 的残行（2026-12-15 实测） */
+.cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
+@media (max-width:900px){.cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .card{background:var(--bg2);border:1px solid var(--bg3);border-radius:8px;padding:14px}
 .card h4{font-size:12px;color:var(--fg2);margin-bottom:8px;font-weight:600}
 .card .big{font-size:24px;font-weight:700;font-family:Consolas,monospace}
@@ -43,14 +45,16 @@ td{padding:8px 10px;border-top:1px solid var(--bg3);font-size:12.5px}
 .empty{color:var(--fg2);text-align:center;padding:14px;font-size:12.5px}
 .streams{display:grid;grid-template-columns:1fr 1fr;gap:14px}
 .logbox{background:var(--console);color:var(--console-fg);font-family:Consolas,monospace;font-size:12px;padding:10px;border-radius:6px;height:180px;overflow:auto;white-space:pre-wrap}
+/* 未订阅时不摆两块 180px 的黑屏占位：收成一行浅色提示，订阅后恢复成控制台 */
+.logbox.idle{height:auto;min-height:0;padding:8px 12px;background:var(--muted);color:var(--fg2)}
 .controls select,.controls button{padding:5px 10px;background:var(--bg);color:var(--fg);border:1px solid var(--bg3);border-radius:6px;font-size:12.5px;cursor:pointer}
 .controls{display:flex;gap:8px;align-items:center}
 .controls button.on{background:var(--accent);color:#fff;border-color:var(--accent)}
 </style>
-<link rel="stylesheet" href="/static/workbench.css?v=20261210-1">
-<link rel="stylesheet" href="/static/resource-editor.css?v=20261201-1">
+<link rel="stylesheet" href="/static/workbench.css?v=20261215-1">
+<link rel="stylesheet" href="/static/resource-editor.css?v=20261215-2">
 <script>if(window.self!==window.top)document.documentElement.classList.add('embedded');</script>
-<script src="/static/platform-ui.js?v=20261210-3"></script>
+<script src="/static/platform-ui.js?v=20261215-1"></script>
 <script src="/static/monitor-context.js?v=20261201-1"></script>
 <script src="/static/network-activity.js?v=20261201-1"></script>
 <script defer src="/static/workbench.js?v=20261201-1"></script>
@@ -58,7 +62,7 @@ td{padding:8px 10px;border-top:1px solid var(--bg3);font-size:12.5px}
 <body class="bridge-page">
 <div class="header">
   <div style="display:flex;align-items:baseline">
-    <div class="eyebrow">RUNTIME OBSERVABILITY</div><h1>数据监测</h1><span class="sub">查看宿主资源、容器运行指标和演练事件。</span>
+    <div class="eyebrow">运行与复盘</div><h1>数据监测</h1><span class="sub">查看宿主资源、容器运行指标和演练事件。</span>
   </div>
   <div class="controls">
     <span style="color:var(--fg2);font-size:12px">刷新间隔 3s</span>
@@ -98,10 +102,10 @@ td{padding:8px 10px;border-top:1px solid var(--bg3);font-size:12.5px}
       </span>
     </h3>
     <div class="streams">
-      <div><div class="hint" style="color:var(--fg2);font-size:11px;margin-bottom:4px">守护进程宿主 CPU 使用率</div><div class="logbox" id="cpuLog">未订阅</div></div>
-      <div><div class="hint" style="color:var(--fg2);font-size:11px;margin-bottom:4px">节点接口流量（收发合计；无数据时表示暂无流量）</div><div class="logbox" id="tpLog">未订阅</div></div>
+      <div><div class="hint" style="color:var(--fg2);font-size:11px;margin-bottom:4px">守护进程宿主 CPU 使用率</div><div class="logbox idle" id="cpuLog">未订阅 · 选择会话后点「订阅」</div></div>
+      <div><div class="hint" style="color:var(--fg2);font-size:11px;margin-bottom:4px">节点接口流量（收发合计；无数据时表示暂无流量）</div><div class="logbox idle" id="tpLog">未订阅 · 选择会话后点「订阅」</div></div>
     </div>
-    <div style="margin-top:12px"><div class="hint" style="color:var(--fg2);font-size:11px;margin-bottom:4px">会话动作时间线（Events 流持续版：节点/链路增删改、告警、会话事件）</div><div class="logbox" id="evLog" style="height:220px">未订阅</div></div>
+    <div style="margin-top:12px"><div class="hint" style="color:var(--fg2);font-size:11px;margin-bottom:4px">会话动作时间线（Events 流持续版：节点/链路增删改、告警、会话事件）</div><div class="logbox idle" id="evLog">未订阅 · 选择会话后点「订阅」</div></div>
   </div>
 
   <!-- 历史指标（落库） -->
@@ -281,6 +285,7 @@ async function refreshWorkspace(inherit=false){
     await MonitorContext.refresh();await Promise.all([loadSessions(),loadDrillOptions()]);
     if(inherit){const current=MonitorContext.inherit();if(current){$('sessSel').value=String(current.id);if(current.drill_id)$('histDrill').value=current.drill_id;$('contextMessage').textContent='当前拓扑：'+current.display_name;}}
     await loadNetworkDeployments(networkOffset, inherit);
+    if(inherit) autoSubscribeOnce();
   }catch(error){$('contextMessage').textContent='暂时无法读取会话状态：'+error.message;}
 }
 async function loadNetworkDeployments(offset, inherit=false) {
@@ -321,17 +326,40 @@ function closeStreams() {
   $('subBtn').classList.remove('on');
 }
 function logLine(el, msg, cap) {
-  if (el.textContent === '未订阅') el.textContent = '';
+  if (el.classList.contains('idle')) { el.classList.remove('idle'); el.textContent = ''; }
   el.textContent += msg + '\n';
   if (el.textContent.length > cap) el.textContent = el.textContent.slice(-cap);
   el.scrollTop = el.scrollHeight;
+}
+// 未订阅占位：三块日志收成一行浅色提示（不摆黑屏），订阅/来数据后恢复控制台形态
+function markIdle() {
+  ['evLog','tpLog','cpuLog'].forEach(id=>{const el=$(id);el.classList.add('idle');el.textContent='未订阅 · 选择会话后点「订阅」';});
+}
+// 首屏自动订阅一次：已预选会话（从拓扑页带来的上下文）或存在运行中的会话时直接开流；
+// 之后 30s 轮询刷新不再触发，退订后保持手动
+let autoSubscribed=false;
+function autoSubscribeOnce() {
+  if (autoSubscribed) return;
+  autoSubscribed=true;
+  let sid=$('sessSel').value;
+  const picked=sid?MonitorContext.session(sid):null;
+  // 预选的会话不在运行就不自动开流（停着的会话订阅只会刷"流断开"）；有运行中的会话则改选它
+  if (!picked || picked.state!==4) {
+    const running=MonitorContext.sessions.find(s=>s.state===4);
+    if (!running) return;
+    sid=String(running.id);
+    $('sessSel').value=sid;
+    MonitorContext.select(sid);
+    $('contextMessage').textContent='当前拓扑：'+MonitorContext.sessionLabel(running);
+  }
+  toggleStreams();
 }
 function toggleStreams() {
   if (esCpu || esTp) { closeStreams(); return; }
   var sid = $('sessSel').value;
   if (!sid) { alert('先选择会话'); return; }
   const generation=++streamGeneration;
-  ['evLog','tpLog','cpuLog'].forEach(id=>$(id).textContent='');
+  ['evLog','tpLog','cpuLog'].forEach(id=>{const el=$(id);el.classList.remove('idle');el.textContent='';});
   var proto = location.protocol === 'https:' ? 'https://' : 'http://';
   esCpu = new EventSource(proto + location.host + '/api/cpu-usage/stream?delay=1');
   esCpu.onmessage = function(e) {
@@ -387,7 +415,7 @@ function toggleStreams() {
   $('subBtn').classList.add('on');
 }
 
-$('sessSel').addEventListener('change',()=>{MonitorContext.select($('sessSel').value);const current=MonitorContext.session($('sessSel').value);$('contextMessage').textContent=current?'当前拓扑：'+current.display_name:'';closeStreams();['evLog','tpLog','cpuLog'].forEach(id=>$(id).textContent='未订阅');});
+$('sessSel').addEventListener('change',()=>{MonitorContext.select($('sessSel').value);const current=MonitorContext.session($('sessSel').value);$('contextMessage').textContent=current?'当前拓扑：'+current.display_name:'';closeStreams();markIdle();});
 $('networkDeployment').addEventListener('change',openNetworkRuntime);
 $('networkPrevious').addEventListener('click',() => loadNetworkDeployments(Math.max(0,networkOffset-25)));
 $('networkNext').addEventListener('click',() => loadNetworkDeployments(networkOffset+25));

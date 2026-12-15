@@ -252,3 +252,53 @@ def test_category_assign_touches_neither_catalogs_nor_revisions(client, images):
     assert repo.read('image_catalogs') == catalogs_before
     assert repo.history('target', 'fixture-a') == history_before
     assert repo.revision('target', 'fixture-a')['version'] == published['version']
+
+
+def test_import_time_helper_prefers_manifest_then_registration_then_docker_created():
+    assert ta._import_time(
+        '2026-12-10 08:00:00', '2026-12-09 08:00:00', '2026-12-01 10:00:00 +0800 CST'
+    ) == (
+        '2026-12-10 08:00:00',
+        'imported',
+    )
+    assert ta._import_time(None, '2026-12-09 08:00:00', '2026-12-01 10:00:00 +0800 CST') == (
+        '2026-12-09 08:00:00',
+        'registered',
+    )
+    assert ta._import_time(None, None, '2026-12-01 10:00:00 +0800 CST') == (
+        '2026-12-01 10:00',
+        'created',
+    )
+    assert ta._import_time(None, None, 'not-a-docker-time') == ('not-a-docker-time', 'created')
+    assert ta._import_time(None, None, None) == (None, 'unknown')
+
+
+def test_targets_rows_use_registration_then_docker_created_for_import_time(
+    client, images, monkeypatch
+):
+    """此前只读清单 imported_at：没清单的镜像一律「未记录」且排序退化；现按 登记 → docker 创建时间 兜底。"""
+    rows = [
+        (
+            r,
+            {
+                'Repository': r.rsplit(':', 1)[0],
+                'Tag': r.rsplit(':', 1)[1],
+                'Size': '1MB',
+                'CreatedAt': '2026-12-01 10:20:30 +0800 CST',
+            },
+        )
+        for r in REFS
+    ]
+    monkeypatch.setattr(ta, '_docker_images', lambda: (rows, 0))
+    imports = repo.read('image_imports')
+    imports['fixture-b:v1'] = {'ref': 'fixture-b:v1', 'imported_at': '2026-12-05 09:00:00'}
+    repo.replace_collection('image_imports', imports)
+    listed = client.get('/targets').json()['data']['images']
+    by_ref = {row['ref']: row for row in listed}
+    assert by_ref['fixture-a:v1']['import_time'] == '2026-12-01 10:20'
+    assert by_ref['fixture-a:v1']['import_time_kind'] == 'created'
+    assert by_ref['fixture-b:v1']['import_time'] == '2026-12-05 09:00:00'
+    assert by_ref['fixture-b:v1']['import_time_kind'] == 'registered'
+    assert [row['ref'] for row in listed] == ['fixture-b:v1', 'fixture-a:v1'], (
+        '有登记时间的应排在只有创建时间的前面'
+    )
