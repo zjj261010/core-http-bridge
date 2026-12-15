@@ -238,5 +238,26 @@ window.Platform = (() => {
     }
     return {cell, headCell, bar, clear:() => picked.clear(), isEmpty:() => !picked.size};
   }
-  return {clone,el,api,button,field,input,select,checkbox,table,notice,localMessage,modal,fields,download,downloadConfig,ports,keyValues,navigation,errorText,describe,describeText,guardNavigation,workspaceContext,replace,bytes,batchDeleter};
+  // 「更多」菜单（2026-12-15）：页头的低频操作收进 details.menu（零框架：summary 当按钮）。菜单项复用 button()，
+  // 点击后先收起再执行。点外部 / Esc 关闭走模块级委托——页面 render() 会反复重建页头，监听只在模块加载时挂一次。
+  function menu(items, label = '更多') {
+    const root = el('details', {class:'menu'},
+      el('summary', {class:'btn', 'aria-haspopup':'menu', title:label}, label),
+      el('div', {class:'menu-list', role:'menu'}, items.map(([text, run]) => button(text, async event => {
+        root.open = false;
+        await run(event);
+      }))));
+    return root;
+  }
+  document.addEventListener('click', event => {
+    document.querySelectorAll('details.menu[open]').forEach(box => { if (!box.contains(event.target)) box.open = false; });
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'Escape') return;
+    const open = [...document.querySelectorAll('details.menu[open]')];
+    if (!open.length) return;
+    open.forEach(box => { box.open = false; });
+    open[0].querySelector('summary')?.focus();   // 键盘用户关掉菜单后焦点回到触发按钮
+  });
+  return {clone,el,api,button,field,input,select,checkbox,table,notice,localMessage,modal,fields,download,downloadConfig,ports,keyValues,navigation,errorText,describe,describeText,guardNavigation,workspaceContext,replace,bytes,batchDeleter,menu};
 })();

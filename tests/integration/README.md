@@ -76,7 +76,9 @@ python3 scripts/dev-tools.py browser --run-dir "$CORE_BRIDGE_RUN_DIR" --url http
 /opt/core/venv/bin/python tests/integration/terminal_check_fixtures.py --cleanup
 ```
 
-本用例抓到过容器终端中文输入被 readline 吞行的缺陷（镜像无 LANG → POSIX locale），修复为 `docker_exec.INTERACTIVE_SHELL` 统一带 `LANG/LC_ALL=C.UTF-8`，由 `tests/test_docker_exec.py` 守住。同目录的 `pages_audit.cjs`（全页面只读体检：错误/溢出/无名控件/截图）与 `pages_consistency_probe.cjs`（全站一致性**断言**：主按钮深色、删除选中红字描边、空列表批量条隐藏、眉题中文与标题后缀、审计列不折行、监测页占位与主机卡列数、概览链接点击区、模板计数同行；失败置退出码）不需要夹具。
+本用例抓到过容器终端中文输入被 readline 吞行的缺陷（镜像无 LANG → POSIX locale），修复为 `docker_exec.INTERACTIVE_SHELL` 统一带 `LANG/LC_ALL=C.UTF-8`，由 `tests/test_docker_exec.py` 守住。2026-12-15 起还断言终端主题跟随 workbench 控制台色板（X4）：`termTheme.background` 等于 `--console`、`.xterm-viewport` 底色与页面底色同为 `rgb(18, 20, 31)`，不再是黑客绿；主题不跟随直接判失败。
+
+同目录的 `pages_audit.cjs`（全页面只读体检：错误/溢出/无名控件/截图）与 `pages_consistency_probe.cjs`（全站一致性**断言**：主按钮深色、删除选中红字描边、空列表批量条隐藏、眉题中文与标题后缀、审计列不折行、监测页占位与主机卡列数、概览链接点击区、模板计数同行；审计页终端输出默认折叠且「展开输出 / 收起输出」生效（A5）；拓扑页头部只平铺 导入 / 新建拓扑、「更多」菜单含 刷新状态 / 动作映射、Esc 与点外部关闭（T3）；失败置退出码）不需要夹具。A5 / T3 的假 DOM 用例分别在 `test_audit_dom.mjs` 与 `test_topology_lifecycle_dom.mjs`。
 
 ## 容器列表轮询刷新（只读观察，2026-12-15）
 

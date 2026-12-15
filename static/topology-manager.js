@@ -1,7 +1,7 @@
 /* A topology stays in one workspace from composition through execution. */
 (() => {
   'use strict';
-  const P = Platform, {el, api, button, field, input, select, checkbox, table} = P;
+  const P = Platform, {el, api, button, field, input, select, checkbox, table, menu} = P;
   const app = document.getElementById('app');
   const stateNames = {1:'未启动', 2:'配置中', 3:'启动中', 4:'运行中', 5:'停止中', 6:'已关闭'};
   const historyNames = {defined:'未启动', running:'曾运行', stopped:'已停止', closed:'已结束', interrupted:'已中断', superseded:'已被新运行替代', failed:'启动失败'};
@@ -189,19 +189,21 @@
   }
   function render() {
     optionsToken++;
+    // 页头只留两个高频入口（导入 / 新建拓扑），刷新状态与动作映射收进「更多」（2026-12-15 定稿，低频操作不再平铺）
     const heading = el('header', {class:'page-heading'}, el('div', {},
       el('div', {class:'eyebrow'}, '环境构建'), el('h1', {}, '拓扑管理'),
       el('p', {class:'muted'}, '编排拓扑、启动运行并回看运行记录。')),
-      el('div', {class:'actions'}, button('刷新状态', async () => {
-        const [workspace, services] = await Promise.allSettled([refresh(false), NativeServices.readCatalog()]);
-        if (workspace.status === 'rejected') throw workspace.reason;
-        if (services.status === 'fulfilled') nativeCatalog = services.value;
-        if (view === 'live' && contextSession()) {
-          const def = await api('/topology-workspace/sessions/' + context.sid + '?identity=' + encodeURIComponent(context.identity));
-          definition = normalize(def);
-        }
-        render();
-      }), button('动作映射', showActionMappings), button('导入', importFile), button('新建拓扑', () => open(), true)));
+      el('div', {class:'actions'}, button('导入', importFile), button('新建拓扑', () => open(), true),
+        menu([['刷新状态', async () => {
+          const [workspace, services] = await Promise.allSettled([refresh(false), NativeServices.readCatalog()]);
+          if (workspace.status === 'rejected') throw workspace.reason;
+          if (services.status === 'fulfilled') nativeCatalog = services.value;
+          if (view === 'live' && contextSession()) {
+            const def = await api('/topology-workspace/sessions/' + context.sid + '?identity=' + encodeURIComponent(context.identity));
+            definition = normalize(def);
+          }
+          render();
+        }], ['动作映射', showActionMappings]])));
     app.replaceChildren(heading);
     if (data.runtime_error) app.append(el('p', {class:'notice error'}, data.runtime_error));
     if (!definition) renderList(); else renderWorkspace();

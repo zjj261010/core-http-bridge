@@ -46,6 +46,18 @@ async function exercise(page,label,report){
   const afterInterrupt='打断恢复-'+label;
   steps.ctrlC=(await runAndSettle(page,'echo '+afterInterrupt)).includes(afterInterrupt);
   steps.title=await page.title();
+  // X4（2026-12-15）：主题跟随 workbench 控制台色板——xterm 底色 = --console 且与页面底色无缝，不再是黑客绿 #33ff33 on #0a0a0a
+  steps.theme=await page.evaluate(()=>{
+    const cssVar=getComputedStyle(document.documentElement).getPropertyValue('--console').trim();
+    const probe=document.createElement('div');probe.style.backgroundColor=cssVar;document.body.append(probe);
+    const consoleRgb=getComputedStyle(probe).backgroundColor;probe.remove();
+    // xterm 把 theme.background 画在 .xterm-viewport（.xterm 容器本身透明）
+    return {themeBg:termTheme.background,themeFg:termTheme.foreground,consoleVar:cssVar,consoleRgb,
+      xtermBg:getComputedStyle(document.querySelector('.xterm-viewport')||document.querySelector('.xterm')).backgroundColor,
+      bodyBg:getComputedStyle(document.body).backgroundColor,headerBg:getComputedStyle(document.querySelector('.header')).backgroundColor};
+  });
+  steps.themeFollowsPalette=steps.theme.themeBg===steps.theme.consoleVar&&steps.theme.themeFg==='#dbe4ef'
+    &&steps.theme.xtermBg===steps.theme.consoleRgb&&steps.theme.bodyBg===steps.theme.consoleRgb;
   await page.screenshot({path:path.join(root,'screenshots',label+'.png')});
   report[label]=steps;
   await page.locator('#connBtn').click();
@@ -69,6 +81,8 @@ async function exercise(page,label,report){
    await page.goto(base+'/static/cterm.html?name='+encodeURIComponent(fixture.container),{waitUntil:'load'});
    await exercise(page,'cterm',report);
    report.verdict='passed';
+   // 主题断言（X4）：两个终端页的 xterm 底色都必须等于 --console 且与页面底色无缝
+   for(const label of ['term','cterm']) if(!report[label]?.themeFollowsPalette){report.verdict='failed';report.message=label+' 终端主题未跟随控制台色板：'+JSON.stringify(report[label]?.theme);process.exitCode=1;}
  }catch(e){report.verdict='failed';report.message=e.message;process.exitCode=1;try{await page.screenshot({path:path.join(root,'screenshots','terminal-failure.png')});}catch{}}
  finally{fs.writeFileSync(path.join(root,'terminal-check.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

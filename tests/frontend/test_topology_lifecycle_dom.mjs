@@ -228,6 +228,27 @@ const app = document.getElementById('app');
   console.log('✓ ① 列表卡片就地按钮与历史计数渲染完整');
 }
 
+// ①b 页头只留高频入口（2026-12-15 定稿）：「导入 / 新建拓扑」平铺，「刷新状态 / 动作映射」收进「更多」菜单，点菜单项后收起
+{
+  const heading = app.children.find(n => String(n.className).includes('page-heading'));
+  const actions = heading.children.find(n => String(n.className) === 'actions');
+  const flat = actions.children.filter(n => n.tag === 'button').map(textOf);
+  assert.deepStrictEqual(flat, ['导入', '新建拓扑'], '页头平铺按钮应只剩导入与新建拓扑：' + flat);
+  const box = actions.children.find(n => n.tag === 'details');
+  assert(box && String(box.className).includes('menu'), '低频操作应收进 details.menu');
+  const summary = box.children.find(n => n.tag === 'summary');
+  assert(textOf(summary) === '更多' && summary._attrs?.['aria-haspopup'] === 'menu', '菜单触发器应为「更多」并声明 aria-haspopup');
+  const items = box.children.find(n => String(n.className).includes('menu-list')).children.filter(n => n.tag === 'button');
+  assert.deepStrictEqual(items.map(textOf), ['刷新状态', '动作映射'], '菜单项应为刷新状态与动作映射');
+  box.open = true;
+  items[1].click();            // 动作映射：执行前先收起菜单
+  await settle();
+  assert(box.open === false, '点击菜单项后应收起菜单');
+  const css = readFileSync(ROOT + '/static/workbench.css', 'utf8');
+  assert(/details\.menu > summary \{ list-style: none;/.test(css) && /\.menu-list \{ position: absolute; right: 0;/.test(css), '「更多」菜单样式契约缺失');
+  console.log('✓ ①b 页头低频操作收进「更多」菜单');
+}
+
 // ② 运行态点「停止运行」→ 一步停止并直接回到编辑画布（含关联配置）
 {
   const cards = findAll(app, n => n.tag === 'article');

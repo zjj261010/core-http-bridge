@@ -22,6 +22,7 @@ const els = {
   limitSel: {value: '100'},
   total: {textContent: ''},
   audList: {innerHTML: ''},
+  outputToggle: {textContent: '展开输出', attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }},
 };
 const fetches = [];
 const mockFetch = async url => {
@@ -41,9 +42,10 @@ const mockFetch = async url => {
   return {
     json: async () => ({
       data: {
-        total: 4,
+        total: 5,
         entries: [
           {ts: '2026-12-14 15:59:00', action: 'term.node', target: 'node1', session_id: 1, ok: true, detail: {input: 'touch /tmp/a', output: ''}},
+          {ts: '2026-12-14 15:59:30', action: 'term.node', target: 'node1', session_id: 1, ok: true, detail: {input: 'echo <b>x</b>', output: 'x\nroot@node1:~# '}},
           {ts: '2026-12-14 15:58:58', action: 'realhost.takeover', target: 'rh1', session_id: 1, ok: false, detail: {step: 'preflight'}},
           {ts: '2026-12-14 15:50:00', action: 'custom.future', target: 'x', session_id: null, detail: {custom_key: '原样'}},
           {ts: '2026-12-14 15:49:00', action: 'topology.delete', target: '新拓扑', session_id: null, detail: {
@@ -58,6 +60,7 @@ const mockFetch = async url => {
 const doc = {
   getElementById: id => els[id] || null,
   querySelector: () => null,
+  querySelectorAll: () => [],
   createElement: () => {
     let text = '';
     return {
@@ -82,7 +85,7 @@ const Platform = {describe};
 
 const run = new Function(
   'window', 'document', 'fetch', 'Platform', 'console',
-  mainScript + '\nreturn {ACTION_LABELS, DRILL_STATUS_LABELS, loadAudit, loadDrills, formatDrillLabel};',
+  mainScript + '\nreturn {ACTION_LABELS, DRILL_STATUS_LABELS, loadAudit, loadDrills, formatDrillLabel, toggleOutput};',
 );
 const api = run(win, doc, mockFetch, Platform, console);
 
@@ -170,14 +173,30 @@ assert.ok(
   '字典未收录的键应回退原键名',
 );
 assert.ok(!/ style="/.test(els.audList.innerHTML), '审计行不得再带内联样式（样式走 workbench 类）');
+// 5c. 终端输出默认折叠（2026-12-15）：有输出走 details/summary（不带 open）、命令与输出都转义；无输出走 .audit-cmd 不可展开
 assert.ok(
-  els.audList.innerHTML.includes('<div class="audit-output">$ touch /tmp/a</div>'),
-  '终端输出块应使用 audit-output 类',
+  els.audList.innerHTML.includes('<div class="audit-output audit-cmd" title="$ touch /tmp/a">$ touch /tmp/a</div>'),
+  '无输出的命令应渲染为不可展开的 audit-cmd: ' + els.audList.innerHTML,
 );
+assert.ok(
+  els.audList.innerHTML.includes('<details class="audit-output"><summary title="$ echo &lt;b&gt;x&lt;/b&gt;">$ echo &lt;b&gt;x&lt;/b&gt;</summary><pre>x\nroot@node1:~# </pre></details>'),
+  '有输出的命令应默认折叠为 details，命令转义、输出放 pre: ' + els.audList.innerHTML,
+);
+assert.ok(!/<details class="audit-output" open>/.test(els.audList.innerHTML), '默认不得展开输出');
 const auditCss = readFileSync(join(ROOT, 'static/workbench.css'), 'utf8');
 assert.ok(
   /\.audit-table td:nth-child\(1\), \.audit-table td:nth-child\(2\), \.audit-table td:nth-child\(4\) \{ white-space: nowrap; \}/.test(auditCss),
   '时间/动作/结果列必须 nowrap（此前折成 3 行）',
+);
+assert.ok(
+  /\.audit-output summary \{[^}]*white-space: nowrap; overflow: hidden; text-overflow: ellipsis;/.test(auditCss)
+    && /\.audit-output pre \{[^}]*max-height: 140px; overflow: auto;/.test(auditCss)
+    && /\.audit-output summary \{[^}]*list-style-position: inside;/.test(auditCss),
+  '折叠块样式契约：summary 单行省略 + 三角不被裁、pre 限高滚动',
+);
+assert.ok(
+  readFileSync(join(ROOT, 'static/audit.html'), 'utf8').includes('<button type="button" id="outputToggle" aria-pressed="false"'),
+  '审计页应有「展开输出」页级开关（aria-pressed 语义）',
 );
 assert.ok(readFileSync(join(ROOT, 'static/audit.html'), 'utf8').includes('<table class="audit-table">'), '审计表必须带 audit-table 类');
 
@@ -190,5 +209,22 @@ assert.strictEqual(
   '/audit?limit=100&action=realhost.takeover&drill_id=d-20261214-aaa',
   '筛选参数应保持英文动作码与 drill_id',
 );
+
+// 7. 「展开输出 / 收起输出」页级开关：切换文案与 aria-pressed，新渲染行跟随当前状态；纯前端不发请求
+assert.strictEqual(els.outputToggle.textContent, '展开输出', '初始应为「展开输出」');
+const fetchCount = fetches.length;
+api.toggleOutput();
+assert.strictEqual(els.outputToggle.textContent, '收起输出', '展开后文案应为「收起输出」');
+assert.strictEqual(els.outputToggle.attrs['aria-pressed'], 'true', 'aria-pressed 应随状态切换');
+await api.loadAudit();
+assert.ok(
+  els.audList.innerHTML.includes('<details class="audit-output" open><summary title="$ echo &lt;b&gt;x&lt;/b&gt;">'),
+  '展开态下新渲染的输出块应带 open: ' + els.audList.innerHTML,
+);
+api.toggleOutput();
+assert.strictEqual(els.outputToggle.textContent, '展开输出', '再点应恢复「展开输出」');
+await api.loadAudit();
+assert.ok(!/<details class="audit-output" open>/.test(els.audList.innerHTML), '收起态下新渲染的输出块不得带 open');
+assert.strictEqual(fetches.length, fetchCount + 2, '开关本身不得发请求（只有两次显式 loadAudit）');
 
 console.log(`PASS test_audit_dom (${Object.keys(api.ACTION_LABELS).length} actions, ${codeActions.size} backend literals covered)`);

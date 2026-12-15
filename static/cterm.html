@@ -6,24 +6,25 @@
 <title>容器终端 · CORE Bridge</title>
 <style>
 * { margin:0; padding:0; box-sizing:border-box; }
-body { background:#0a0a0a; color:#0f0; font-family:monospace; height:100vh; display:flex; flex-direction:column; }
-.header { padding:8px 16px; background:#111; border-bottom:1px solid #222; display:flex; align-items:center; gap:16px; flex-wrap:wrap; }
-.header .title { color:#0f0; font-size:14px; font-weight:bold; }
-.header .label { color:#888; font-size:12px; }
+/* 深色统一用 workbench 控制台色板（2026-12-15）：页面底 --console #12141f，框架 #191d2b / 边线 #2b3347，与审计页输出块同源 */
+body { background:#12141f; color:#dbe4ef; font-family:monospace; height:100vh; display:flex; flex-direction:column; }
+.header { padding:8px 16px; background:#191d2b; border-bottom:1px solid #2b3347; display:flex; align-items:center; gap:16px; flex-wrap:wrap; }
+.header .title { color:#e2e8f0; font-size:14px; font-weight:bold; }
+.header .label { color:#94a3b8; font-size:12px; }
 #termBox { flex:1; padding:12px; overflow:auto; }
 #term { height:100%; }
-.conn-bar { display:flex; padding:8px 12px; gap:8px; background:#111; border-top:1px solid #222; align-items:center; }
+.conn-bar { display:flex; padding:8px 12px; gap:8px; background:#191d2b; border-top:1px solid #2b3347; align-items:center; }
 #connBtn { padding:6px 16px; border-radius:4px; border:none; cursor:pointer; font-size:13px; font-weight:500; background:#22c55e; color:#000; }
 #connBtn:hover { background:#16a34a; }
 #connBtn.disconnect { background:#ef4444; color:#fff; }
 #connBtn.disconnect:hover { background:#dc2626; }
-#status { font-size:12px; color:#666; min-width:60px; }
+#status { font-size:12px; color:#8190a9; min-width:60px; }
 ::-webkit-scrollbar { width:6px; }
-::-webkit-scrollbar-track { background:#111; }
-::-webkit-scrollbar-thumb { background:#333; border-radius:3px; }
+::-webkit-scrollbar-track { background:#191d2b; }
+::-webkit-scrollbar-thumb { background:#334155; border-radius:3px; }
 </style>
 <link rel="stylesheet" href="/static/vendor/xterm/xterm.css">
-<link rel="stylesheet" href="/static/workbench.css?v=20261215-1">
+<link rel="stylesheet" href="/static/workbench.css?v=20261215-3">
 <script>if(window.self!==window.top)document.documentElement.classList.add('embedded');</script>
 <script defer src="/static/workbench.js?v=20261201-1"></script>
 </head>
@@ -56,13 +57,23 @@ var ws = null;
 var sts = document.getElementById('status');
 var btn = document.getElementById('connBtn');
 
+// 主题跟随 workbench 控制台色板（2026-12-15，取代黑客绿 #33ff33 on #0a0a0a）：运行时读 --console / --console-fg，
+// 与审计页输出块同源；光标用青色便于在浅灰正文里辨认，选区石板蓝；ANSI 16 色沿用 xterm 默认（已按深底调过）
+var rootStyle = getComputedStyle(document.documentElement);
+var consoleBg = rootStyle.getPropertyValue('--console').trim() || '#12141f';
+var termTheme = {
+  background: consoleBg,
+  foreground: rootStyle.getPropertyValue('--console-fg').trim() || '#dbe4ef',
+  cursor: '#7dd3fc', cursorAccent: consoleBg,
+  selectionBackground: '#334155'
+};
 var term = new Terminal({
   cols: 80, rows: 24,
   fontFamily: 'Consolas, "Cascadia Mono", Menlo, "DejaVu Sans Mono", monospace',   // 纯 monospace 在 Windows 会落到 Courier New
   fontSize: 14,
   cursorBlink: true,
   scrollback: 2000,
-  theme: { background: '#0a0a0a', foreground: '#33ff33', cursor: '#33ff33', selectionBackground: '#234f23' }
+  theme: termTheme
 });
 var fitAddon = new FitAddon.FitAddon();
 term.loadAddon(fitAddon);

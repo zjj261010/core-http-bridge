@@ -50,6 +50,18 @@ button:hover, .btn:hover { background: #f1f5f9; filter: none; }
 .btn.mini, .btn-sm, .mini { padding: 4px 11px; font-size: 12px; }
 .btn-icon { background: transparent; border: 0; border-radius: 999px; color: #64748b; }
 .btn-icon:hover { background: #f1f5f9; color: var(--fg); }
+/* 「更多」菜单（2026-12-15，platform-ui.menu）：details.menu 的 summary 当按钮，菜单列表是右对齐浮层；
+   小三角用 border 画（不用 ▾ 字符，避开页面 emoji 扫描范围 U+2600–27BF）。 */
+details.menu { position: relative; }
+details.menu > summary { list-style: none; cursor: pointer; user-select: none; }
+details.menu > summary::-webkit-details-marker { display: none; }
+details.menu > summary::after { content: ''; width: 0; height: 0; margin-left: 2px; border-left: 4px solid transparent; border-right: 4px solid transparent; border-top: 5px solid currentColor; }
+details.menu[open] > summary { background: var(--muted); }
+details.menu[open] > summary::after { border-top: 0; border-bottom: 5px solid currentColor; }
+.menu-list { position: absolute; right: 0; top: calc(100% + 6px); z-index: 30; min-width: 160px; padding: 6px; display: flex; flex-direction: column; background: #fff; border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 10px 30px rgb(15 23 42 / .14); }
+/* 菜单项要压过 resource-editor.css 后加载的 .resource-page .btn（同特异性、更晚加载），选择器多带一层 details.menu */
+details.menu .menu-list .btn { justify-content: flex-start; border: 0; background: transparent; border-radius: 8px; }
+details.menu .menu-list .btn:hover { background: var(--muted); }
 /* 页头眉题：中文分组小标签（与壳面包屑分组同名），不再是英文大写装饰字 */
 .eyebrow { margin-bottom: 5px; color: var(--fg2); font: 600 12px/1.5 var(--font); }
 .bridge-page > .header, .page-header { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-end; justify-content: space-between; padding: 28px 28px 22px; background: transparent; border: 0; }
@@ -311,7 +323,13 @@ td.empty::before { content: '◇'; display: block; margin-bottom: 9px; color: #9
 .audit-chips { margin-top: 4px; }
 .audit-kv { display: inline-block; margin: 2px 8px 2px 0; padding: 1px 8px; border-radius: 999px; background: var(--muted); font-size: 11.5px; color: var(--fg2); }
 .audit-k { color: var(--fg); font-weight: 600; margin-right: 4px; }
-.audit-output { white-space: pre-wrap; word-break: break-all; background: var(--console); color: var(--console-fg); padding: 6px; border-radius: 4px; margin-top: 4px; font-size: 11.5px; max-height: 140px; overflow: auto; }
+/* 终端输出默认折叠（2026-12-15）：summary 只露一行命令（原生 disclosure 三角，list-style-position:inside 否则被 overflow 裁掉），
+   输出在 pre 里；无输出的命令用 .audit-cmd（同样外观、不可点）。表格 auto 布局下百分比 max-width 约束不住列宽，用固定上限 */
+.audit-output { max-width: 480px; margin-top: 4px; font-size: 11.5px; }
+.audit-output summary { display: list-item; list-style-position: inside; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 5px 10px; background: var(--console); color: var(--console-fg); border-radius: 4px; cursor: pointer; font-family: var(--mono); }
+.audit-output[open] summary { border-radius: 4px 4px 0 0; }
+.audit-output pre { margin: 0; padding: 8px 10px; background: var(--console); color: var(--console-fg); border-radius: 0 0 4px 4px; white-space: pre-wrap; word-break: break-all; max-height: 140px; overflow: auto; font-family: var(--mono); }
+.audit-cmd { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 5px 10px; background: var(--console); color: var(--console-fg); border-radius: 4px; font-family: var(--mono); }
 .audit-table td.audit-error { color: var(--err); }
 .batch-failures p { color: var(--err); margin: 4px 0; font-size: 13px; }
 .notice.ok { color: var(--ok); }

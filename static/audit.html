@@ -28,9 +28,9 @@ td{padding:9px 12px;border-top:1px solid var(--bg3);font-size:13px}
 .empty{color:var(--fg2);text-align:center;padding:28px}
 .count{color:var(--fg2);font-size:12px;margin-left:auto}
 </style>
-<link rel="stylesheet" href="/static/workbench.css?v=20261215-1">
+<link rel="stylesheet" href="/static/workbench.css?v=20261215-3">
 <script>if(window.self!==window.top)document.documentElement.classList.add('embedded');</script>
-<script src="/static/platform-ui.js?v=20261215-1"></script>
+<script src="/static/platform-ui.js?v=20261215-2"></script>
 <script defer src="/static/workbench.js?v=20261201-1"></script>
 </head>
 <body class="bridge-page">
@@ -50,6 +50,7 @@ td{padding:9px 12px;border-top:1px solid var(--bg3);font-size:13px}
   <label class="audit-filter-label">条数</label>
   <select id="limitSel" onchange="loadAudit()"><option>50</option><option selected>100</option><option>500</option></select>
   <button onclick="loadAudit()">查询</button>
+  <button type="button" id="outputToggle" aria-pressed="false" title="展开或收起全部终端命令的输出" onclick="toggleOutput()">展开输出</button>
   <span class="count" id="total"></span>
 </div>
 <div class="table-wrap">
@@ -185,6 +186,15 @@ function detailChips(det) {
       + esc(DETAIL_LABELS[k] || k) + '</span>' + esc(shown) + '</span>';
   }).join('');
 }
+// 页级「展开输出 / 收起输出」：切换后新渲染的行沿用当前状态，已渲染的行就地同步；纯前端，不发请求
+var outputOpen = false;
+function toggleOutput() {
+  outputOpen = !outputOpen;
+  var b = $('outputToggle');
+  b.textContent = outputOpen ? '收起输出' : '展开输出';
+  b.setAttribute('aria-pressed', String(outputOpen));
+  document.querySelectorAll('#audList details.audit-output').forEach(function(d) { d.open = outputOpen; });
+}
 async function loadAudit() {
   var tb = $('audList');
   tb.innerHTML = '<tr><td colspan="4" class="empty">加载中…</td></tr>';
@@ -203,7 +213,11 @@ async function loadAudit() {
       var det = e.detail || {};
       var outHtml = '';
       if (det.input || det.output) {
-        outHtml = '<div class="audit-output">$ ' + esc(det.input || '') + (det.output ? '\n' + esc(det.output) : '') + '</div>';
+        // 终端输出默认折叠（2026-12-15）：100 条全展开页面近 9000px，默认只露命令行、点开看输出；无输出的命令不可展开
+        var cmd = '$ ' + (det.input || '');
+        outHtml = det.output
+          ? '<details class="audit-output"' + (outputOpen ? ' open' : '') + '><summary title="' + esc(cmd) + '">' + esc(cmd) + '</summary><pre>' + esc(det.output) + '</pre></details>'
+          : '<div class="audit-output audit-cmd" title="' + esc(cmd) + '">' + esc(cmd) + '</div>';
       }
       var chips = detailChips(det);
       var sess = e.session_id !== null && e.session_id !== undefined ? ' <span class="tag ok">会话' + e.session_id + '</span>' : '';
