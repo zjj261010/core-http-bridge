@@ -42,28 +42,13 @@ td{padding:9px 12px;border-top:1px solid var(--bg3);font-size:13px}
 <nav class="nav" aria-label="工作区导航"><a class="nav-home" href="/">CORE BRIDGE</a><a href="/static/target-admin.html">镜像管理</a><a href="/static/containers.html">容器管理</a><a href="/static/instances.html">节点模板</a><a href="/static/topologies.html">拓扑管理</a><a href="/static/monitor.html">数据监测</a><a class="on" aria-current="page" href="/static/audit.html">审计日志</a></nav>
 <div class="controls">
   <label style="color:var(--fg2);font-size:12px">动作</label>
-  <select id="actionSel">
+  <select id="actionSel" onchange="loadAudit()">
     <option value="">全部</option>
-    <option value="image.import">image.import</option>
-    <option value="image.delete">image.delete</option>
-    <option value="services.import">services.import</option>
-    <option value="manifest.save">manifest.save</option>
-    <option value="manifest.edit">manifest.edit</option>
-    <option value="container.run">container.run</option>
-    <option value="container.stop">container.stop</option>
-    <option value="container.start">container.start</option>
-    <option value="container.delete">container.delete</option>
-    <option value="container.exec">container.exec</option>
-    <option value="term.node">term.node（CORE 节点终端命令）</option>
-    <option value="instance.create">instance.create</option>
-    <option value="instance.update">instance.update</option>
-    <option value="instance.delete">instance.delete</option>
-    <option value="instance.clone">instance.clone</option>
   </select>
   <label style="color:var(--fg2);font-size:12px">会话</label>
-  <select id="drillSel"><option value="">全部</option></select>
+  <select id="drillSel" onchange="loadAudit()"><option value="">全部</option></select>
   <label style="color:var(--fg2);font-size:12px">条数</label>
-  <select id="limitSel"><option>50</option><option selected>100</option><option>500</option></select>
+  <select id="limitSel" onchange="loadAudit()"><option>50</option><option selected>100</option><option>500</option></select>
   <button onclick="loadAudit()">查询</button>
   <span class="count" id="total"></span>
 </div>
@@ -79,12 +64,89 @@ if (window.self !== window.top) { var _sn = document.querySelector('.nav'); if (
 function $(id) { return document.getElementById(id); }
 function esc(s) { var d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
 
+var ACTION_GROUPS = [
+  ['运行与节点', [
+    ['term.node', '节点终端命令'],
+    ['precheck', '环境预检'],
+    ['deploy.ref', '部署引用登记'],
+    ['topology.delete', '删除拓扑'],
+    ['deployment.history.delete', '删除运行历史'],
+    ['deployment.history.prune', '清空运行历史'],
+  ]],
+  ['真机接入', [
+    ['realhost.takeover', '真机接管'],
+    ['realhost.takeover.summary', '真机接管汇总'],
+    ['realhost.teardown', '真机回收'],
+    ['realhost.settings', '修改隧道地址池'],
+    ['realhost.credential.create', '生成真机凭据'],
+    ['realhost.credential.bootstrap', '密码安装真机公钥'],
+    ['realhost.credential.delete', '删除真机凭据'],
+  ]],
+  ['镜像与靶标包', [
+    ['image.import', '导入镜像'],
+    ['image.delete', '删除镜像'],
+    ['image.services.apply', '生效镜像服务配置'],
+    ['image.category.set', '设置镜像类别'],
+    ['category.create', '新增镜像类别'],
+    ['category.rename', '重命名镜像类别'],
+    ['category.delete', '删除镜像类别'],
+    ['delivery.import', '导入靶标交付包'],
+    ['bundle.upload', '上传整合包'],
+    ['bundle.import', '导入整合包'],
+    ['bundle.confirm', '确认整合包导入'],
+    ['pieces.import', '分件导入'],
+    ['services.import', '导入服务定义'],
+    ['manifest.save', '保存能力清单'],
+    ['manifest.edit', '编辑能力清单'],
+    ['upload', '上传导入文件'],
+  ]],
+  ['节点模板', [
+    ['instance.create', '新建节点模板'],
+    ['instance.update', '更新节点模板'],
+    ['instance.clone', '复制节点模板'],
+    ['instance.delete', '删除节点模板'],
+  ]],
+  ['独立验证容器', [
+    ['container.run', '启动独立容器'],
+    ['container.start', '恢复独立容器'],
+    ['container.stop', '停止独立容器'],
+    ['container.delete', '删除独立容器'],
+    ['container.exec', '独立容器执行命令'],
+  ]],
+];
+var ACTION_LABELS = {};
+ACTION_GROUPS.forEach(function(g) {
+  g[1].forEach(function(item) { ACTION_LABELS[item[0]] = item[1]; });
+});
+var DRILL_STATUS_LABELS = {
+  active: '运行中',
+  closed: '已关闭',
+  interrupted: '已中断',
+  superseded: '已替换',
+};
+function actionLabel(code) { return ACTION_LABELS[code] || code || ''; }
+function drillStatusLabel(st) { return DRILL_STATUS_LABELS[st] || st || '未知'; }
+function formatDrillLabel(d) {
+  var head = '会话 ' + d.core_sid;
+  var parts = [head];
+  if (d.display_name && d.display_name !== head) parts.push(d.display_name);
+  if (d.created_at) parts.push(String(d.created_at).slice(5, 16));
+  return parts.join(' · ') + '（' + drillStatusLabel(d.status) + '）';
+}
+function renderActionOptions() {
+  $('actionSel').innerHTML = '<option value="">全部</option>' + ACTION_GROUPS.map(function(g) {
+    return '<optgroup label="' + esc(g[0]) + '">' + g[1].map(function(item) {
+      return '<option value="' + esc(item[0]) + '">' + esc(item[1]) + '</option>';
+    }).join('') + '</optgroup>';
+  }).join('');
+}
+
 async function loadDrills() {
   try {
-    var r = await fetch('/drills');
+    var r = await fetch('/drills?display_names=true');
     var drills = (await r.json()).data || [];
     $('drillSel').innerHTML = '<option value="">全部</option>' + drills.map(function(d) {
-      return '<option value="' + esc(d.drill_id) + '">会话 ' + d.core_sid + ' · ' + esc(d.drill_id) + ' (' + d.status + ')</option>';
+      return '<option value="' + esc(d.drill_id) + '" title="' + esc(d.drill_id) + '">' + esc(formatDrillLabel(d)) + '</option>';
     }).join('');
   } catch (e) { console.error(e); }
 }
@@ -96,8 +158,8 @@ async function loadAudit() {
     var action = $('actionSel').value;
     var limit = $('limitSel').value;
     var sid = $('drillSel').value;
-    var r = await fetch('/audit?limit=' + limit
-      + (action ? '&action=' + action : '')
+    var r = await fetch('/audit?limit=' + encodeURIComponent(limit)
+      + (action ? '&action=' + encodeURIComponent(action) : '')
       + (sid ? '&drill_id=' + encodeURIComponent(sid) : ''));
     var d = (await r.json()).data;
     $('total').textContent = '共 ' + d.total + ' 条（显示最近 ' + d.entries.length + ' 条）';
@@ -114,16 +176,17 @@ async function loadAudit() {
       var sess = e.session_id !== null && e.session_id !== undefined ? ' <span class="tag ok">会话' + e.session_id + '</span>' : '';
       return '<tr>'
         + '<td class="mono">' + esc(e.ts) + '</td>'
-        + '<td class="mono">' + esc(e.action) + sess + '</td>'
+        + '<td title="' + esc(e.action) + '">' + esc(actionLabel(e.action)) + sess + '</td>'
         + '<td class="mono">' + esc(detail) + (extra ? ' <span style="color:var(--fg2)">' + esc(extra) + '</span>' : '') + outHtml + '</td>'
         + '<td>' + (e.ok === undefined ? '<span class="tag ok">记录</span>'
                     : e.ok ? '<span class="tag ok">成功</span>' : '<span class="tag fail">失败</span>') + '</td>'
         + '</tr>';
     }).join('');
   } catch (e) {
-    tb.innerHTML = '<tr><td colspan="4" class="empty" style="color:#ef4444">✗ 加载失败: ' + esc(String(e)) + '</td></tr>';
+    tb.innerHTML = '<tr><td colspan="4" class="empty" style="color:#ef4444">加载失败：' + esc(String(e)) + '</td></tr>';
   }
 }
+renderActionOptions();
 loadDrills();
 loadAudit();
 </script>
