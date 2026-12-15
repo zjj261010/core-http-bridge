@@ -222,3 +222,216 @@ def test_link_edit_round_trip_retains_extensions_and_zero_mask(client):
     assert loaded['links'][0]['extension'] == {'vendor': 'keep'}
     assert loaded['links'][0]['iface1']['ip4_mask'] == 0
     assert loaded['links'][0]['options']['unidirectional'] is True
+
+
+def test_workspace_summary_includes_accurate_history_counts(client, mock_bridge):
+    mock_bridge.get_sessions.return_value = [summary(sid=11, state=4)]
+    topo_a = client.post('/topologies', json={'definition': definition()}).json()['data']
+    topo_b_def = definition()
+    topo_b_def['name'] = '拓扑B'
+    topo_b = client.post('/topologies', json={'definition': topo_b_def}).json()['data']
+    active_drill = db.issue_drill(11, identity='test-identity:11')
+    # 1 条活跃部署（不应计入已结束历史），2 条 topo_a 已结束历史，1 条 captured topo_b 历史
+    repo.put(
+        'deployments',
+        'dep-live',
+        {
+            'deployment_id': 'dep-live',
+            'topology_id': topo_a['topology_id'],
+            'core_sid': 11,
+            'drill_id': active_drill,
+            'status': 'running',
+            'created_at': '2026-12-14 10:00:00',
+        },
+    )
+    for i in range(2):
+        repo.put(
+            'deployments',
+            f'dep-a-{i}',
+            {
+                'deployment_id': f'dep-a-{i}',
+                'topology_id': topo_a['topology_id'],
+                'drill_id': f'd-closed-a-{i}',
+                'status': 'closed',
+                'created_at': f'2026-12-14 09:00:0{i}',
+            },
+        )
+    repo.put(
+        'deployments',
+        'dep-b-cap',
+        {
+            'deployment_id': 'dep-b-cap',
+            'captured_topology_id': topo_b['topology_id'],
+            'drill_id': 'd-closed-b',
+            'status': 'closed',
+            'created_at': '2026-12-14 08:00:00',
+        },
+    )
+    ws = client.get('/topology-workspace', params={'summary': True}).json()['data']
+    assert ws['history_counts'][topo_a['topology_id']] == 2
+    assert ws['history_counts'][topo_b['topology_id']] == 1
+
+
+def test_prune_deployments_supports_topology_id_scope(client):
+    for dep_id, tid in [('d1', 'topo-a'), ('d2', 'topo-a'), ('d3', 'topo-b'), ('d4', None)]:
+        repo.put(
+            'deployments',
+            dep_id,
+            {
+                'deployment_id': dep_id,
+                'topology_id': tid,
+                'drill_id': f'drill-{dep_id}',
+                'status': 'closed',
+                'created_at': '2026-12-14 10:00:00',
+            },
+        )
+    scoped = client.post('/deployments/prune', json={'topology_id': 'topo-a'}).json()['data']
+    assert set(scoped['removed']) == {'d1', 'd2'}
+    assert scoped['kept'] == 2
+    assert set(repo.read('deployments').keys()) == {'d3', 'd4'}
+
+    global_res = client.post('/deployments/prune').json()['data']
+    assert set(global_res['removed']) == {'d3', 'd4'}
+    assert global_res['kept'] == 0
+
+
+def test_delete_topology_optional_history_cleanup_and_realhost_guard(client, monkeypatch):
+    import realhost as rh
+
+    topo_a = client.post('/topologies', json={'definition': definition()}).json()['data']
+    topo_b_def = definition()
+    topo_b_def['name'] = '保留拓扑B'
+    topo_b = client.post('/topologies', json={'definition': topo_b_def}).json()['data']
+    repo.put(
+        'deployments',
+        'dep-a-ok',
+        {
+            'deployment_id': 'dep-a-ok',
+            'topology_id': topo_a['topology_id'],
+            'drill_id': 'd-a-ok',
+            'status': 'closed',
+        },
+    )
+    repo.put(
+        'deployments',
+        'dep-a-stuck',
+        {
+            'deployment_id': 'dep-a-stuck',
+            'topology_id': topo_a['topology_id'],
+            'core_sid': 5,
+            'drill_id': 'd-a-stuck',
+            'status': 'closed',
+            'realhost_state': [{'name': 'rh1', 'veth_host': 'veth_rh1', 'released': False}],
+        },
+    )
+    repo.put(
+        'deployments',
+        'dep-b-keep',
+        {
+            'deployment_id': 'dep-b-keep',
+            'topology_id': topo_b['topology_id'],
+            'drill_id': 'd-b-keep',
+            'status': 'closed',
+        },
+    )
+
+    # 默认不传参数：向后兼容，保留历史
+    default_topo_def = definition()
+    default_topo_def['name'] = '默认删配置'
+    topo_c = client.post('/topologies', json={'definition': default_topo_def}).json()['data']
+    repo.put(
+        'deployments',
+        'dep-c-keep',
+        {
+            'deployment_id': 'dep-c-keep',
+            'topology_id': topo_c['topology_id'],
+            'drill_id': 'd-c-keep',
+            'status': 'closed',
+        },
+    )
+    res_default = client.delete('/topologies/' + topo_c['topology_id']).json()['data']
+    assert res_default['removed_history'] == []
+    assert repo.read('deployments', 'dep-c-keep') is not None
+
+    # delete_history=true：清理 topo_a 终态历史，真机回收失败项保留在 kept_history，不动 topo_b
+    monkeypatch.setattr(
+        rh, 'teardown', lambda states, sid=None: [{'name': 'rh1', 'ok': False, 'errors': ['busy']}]
+    )
+    res = client.delete(
+        '/topologies/' + topo_a['topology_id'], params={'delete_history': 'true'}
+    ).json()['data']
+    assert res['removed_history'] == ['dep-a-ok']
+    assert res['kept_history'] == ['dep-a-stuck']
+    assert repo.read('topologies', topo_a['topology_id']) is None
+    assert repo.read('deployments', 'dep-a-ok') is None
+    assert repo.read('deployments', 'dep-a-stuck') is not None
+    assert repo.read('deployments', 'dep-b-keep') is not None
+    audits = db.query_audit(action='topology.delete', limit=10)
+    assert any(a['target'] == '原生拓扑' for a in audits)
+
+
+def test_delete_topology_stop_sessions_and_delete_history_cleans_all(client, mock_bridge):
+    topo = client.post('/topologies', json={'definition': definition()}).json()['data']
+    drill_id = db.issue_drill(15, identity='test-identity:15')
+    tpl = repo.publish('template', 'tpl-demo', {'runtime_type': 'netns', 'services': []})
+    db.register_deploy_ref(drill_id, 15, 1, 'tpl-demo', tpl['version'])
+    repo.put(
+        'deployments',
+        'dep-live-15',
+        {
+            'deployment_id': 'dep-live-15',
+            'topology_id': topo['topology_id'],
+            'core_sid': 15,
+            'drill_id': drill_id,
+            'status': 'running',
+        },
+    )
+    mock_bridge.get_sessions.return_value = [summary(sid=15, state=4)]
+    mock_bridge.get_session.side_effect = [
+        SimpleNamespace(state=4),
+        SimpleNamespace(state=1),
+    ]
+    mock_bridge.stop_session.return_value = True
+    mock_bridge.delete_session.return_value = True
+
+    resp = client.delete(
+        '/topologies/' + topo['topology_id'],
+        params={'stop_sessions': 'true', 'delete_history': 'true'},
+    )
+    assert resp.status_code == 200, resp.text
+    payload = resp.json()['data']
+    assert payload['stopped_sessions'] == [15]
+    assert payload['removed_history'] == ['dep-live-15']
+    assert payload['kept_history'] == []
+    assert repo.read('topologies', topo['topology_id']) is None
+    assert repo.read('deployments', 'dep-live-15') is None
+    assert db.drill_status(drill_id) == 'closed'
+    assert db.query_deploy_refs('tpl-demo') == []
+
+
+def test_delete_topology_stop_session_failure_preserves_topology(client, mock_bridge):
+    topo = client.post('/topologies', json={'definition': definition()}).json()['data']
+    drill_id = db.issue_drill(16, identity='test-identity:16')
+    repo.put(
+        'deployments',
+        'dep-live-16',
+        {
+            'deployment_id': 'dep-live-16',
+            'topology_id': topo['topology_id'],
+            'core_sid': 16,
+            'drill_id': drill_id,
+            'status': 'running',
+        },
+    )
+    mock_bridge.get_sessions.return_value = [summary(sid=16, state=4)]
+    mock_bridge.get_session.return_value = SimpleNamespace(state=1)
+    mock_bridge.delete_session.return_value = False
+
+    resp = client.delete(
+        '/topologies/' + topo['topology_id'],
+        params={'stop_sessions': 'true', 'delete_history': 'true'},
+    )
+    assert resp.status_code == 502
+    assert '已保留拓扑配置' in resp.text
+    assert repo.read('topologies', topo['topology_id']) is not None
+    assert repo.read('deployments', 'dep-live-16') is not None

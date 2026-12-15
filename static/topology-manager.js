@@ -5,24 +5,49 @@
   const app = document.getElementById('app');
   const stateNames = {1:'未启动', 2:'配置中', 3:'启动中', 4:'运行中', 5:'停止中', 6:'已关闭'};
   const historyNames = {defined:'未启动', running:'曾运行', stopped:'已停止', closed:'已结束', interrupted:'已中断', superseded:'已被新运行替代', failed:'启动失败'};
-  let data = {topologies:[], deployments:[], sessions:[], native_models:{}}, templates = [], nativeCatalog = [];
+  let data = {topologies:[], deployments:[], sessions:[], history_counts:{}, native_models:{}}, templates = [], nativeCatalog = [];
   let current = null, definition = null, dirty = false, selected = null, selectedLink = null;
   let view = 'edit', context = null, connect = false, firstEndpoint = null, optionsToken = 0;
   let query = '', filter = 'all', paletteQuery = '', auxiliary = false, opening = 0;
   // 接入网段占用清单（GET /realhosts/settings 的 reserved）：画布给新画的网段选缺省地址时避开。
   // 异步加载，失败或没加载完按空清单处理——退回"从 10.90.0.0/24 起"的现状，不阻断画图。
   let reservedEntries = [];
-  // 拓扑列表批量删除（2026-12-08）：已保存配置 + 历史记录可勾选；活动会话不可（详情里停止后删）。
+  const historyCountFor = tid => {
+    if (!tid) return 0;
+    if (data.history_counts && Object.hasOwn(data.history_counts, tid)) return data.history_counts[tid];
+    return data.deployments.filter(r => !r.live && topologyRef(r) === tid).length;
+  };
+  function liveSessionsForTopology(tid) {
+    const matched = new Map();
+    for (const run of data.deployments) {
+      if (!run.live || topologyRef(run) !== tid) continue;
+      const session = data.sessions.find(s => s.id === run.core_sid && s.drill_id === run.drill_id);
+      if (session && !matched.has(session.id)) matched.set(session.id, {session, run});
+    }
+    return [...matched.values()];
+  }
+  async function deleteHistoryGroup(run) {
+    const tid = topologyRef(run);
+    if (tid) {
+      const r = await api('/deployments/prune', 'POST', {topology_id:tid});
+      if (r.kept_ids?.length) {
+        throw Error('已清理 ' + (r.removed || []).length + ' 条历史，另有 ' + r.kept_ids.length + ' 条因真机宿主资源未回收被保留');
+      }
+      return r;
+    }
+    return api('/deployments/' + encodeURIComponent(run.deployment_id), 'DELETE');
+  }
+  // 拓扑列表批量删除（2026-12-08）：已保存配置 + 历史记录可勾选；活动会话请直接点卡片「停止并移除」。
   // batcher 在模块级创建——列表刷新/筛选重渲不清空勾选；逐项走单删接口，活跃部署 409 失败并保留。
   const listBatcher = P.batchDeleter({
-    keyOf:item => item.kind + ':' + (item.kind === 'history' ? item.run?.deployment_id : item.record?.topology_id),
+    keyOf:item => item.kind + ':' + (item.kind === 'history' ? (topologyRef(item.run) || item.run?.deployment_id) : item.record?.topology_id),
     labelOf:item => item.name + (item.kind === 'history' ? '（历史）' : ''),
-    deletable:item => item.kind === 'session' ? '活动会话请打开后在详情里停止并删除' : '',
+    deletable:item => item.kind === 'session' ? '未保存的活动会话请直接点卡片上的「停止并移除」' : '',
     deleteOne:item => item.kind === 'history'
-      ? api('/deployments/' + encodeURIComponent(item.run.deployment_id), 'DELETE')
-      : api('/topologies/' + encodeURIComponent(item.record.topology_id), 'DELETE'),
+      ? deleteHistoryGroup(item.run)
+      : api('/topologies/' + encodeURIComponent(item.record.topology_id) + '?delete_history=true', 'DELETE'),
     done:refresh,
-    hint:'历史记录里的活跃部署会被拒绝并保留；删除已保存配置后，现有会话与运行历史继续保留。'});
+    hint:'删除已保存拓扑时会同时清理该拓扑已结束的运行历史（关联活动会话不受影响，需先停止或在单删弹窗勾选一并停止）；历史卡片会清空该拓扑名下全部已结束历史。'});
   const paletteGroups = [
     {kind:'docker', label:'Docker 模板', state:{open:true, scrollTop:0}},
     {kind:'netns', label:'原生模板', state:{open:true, scrollTop:0}},
@@ -51,31 +76,45 @@
     return el('section', {class:'topology-group'}, el('h3', {}, title),
       el('div', {class:'topology-group-body'}, ...contents));
   }
-  function historyPanel(title, scope = {}) {
+  function historyPanel(title, scope = {}, onMutated = null) {
     const body = el('div', {class:'topology-panel-body'});
     const panel = el('details', {class:'topology-panel topology-history'}, el('summary', {}, title), body);
+    const scopedTid = scope.topology_id || null;
     let offset = 0, loading = false;
     async function show(page) {
       if (loading) return;
       loading = true;
-      const params = new URLSearchParams({...scope,limit:'25',offset:String(page)});
+      const targetPage = Math.max(0, page);
+      const params = new URLSearchParams({...scope,limit:'25',offset:String(targetPage)});
       try {
         const history = await api('/deployment-history?' + params);
-        offset = page;
+        offset = targetPage;
         const previous = button('上一页', () => show(offset - 25));
         const next = button('下一页', () => show(offset + 25));
         previous.disabled = !offset;
         next.disabled = !history.has_more;
-        const prune = button('清空已结束历史', async () => {
-          if (!confirm('清理全部已结束（终态）的历史部署记录？活跃部署与已保存拓扑不受影响。')) return;
-          try { const r = await api('/deployments/prune', 'POST', {});
-            P.notice('已清理 ' + (r.removed || []).length + ' 条历史'); show(offset); refresh(); }
-          catch (error) { P.notice(error.message, true); }
+        const pruneLabel = scopedTid ? '清空本拓扑已结束历史' : '清空全部已结束历史';
+        const pruneConfirm = scopedTid
+          ? '清理当前拓扑全部已结束（终态）的运行历史？活跃部署与拓扑配置不受影响。'
+          : '清理全部已结束（终态）的历史部署记录？活跃部署与已保存拓扑不受影响。';
+        const prune = button(pruneLabel, async () => {
+          if (!confirm(pruneConfirm)) return;
+          try {
+            const r = await api('/deployments/prune', 'POST', scopedTid ? {topology_id:scopedTid} : {});
+            const kept = r.kept_ids?.length || 0;
+            P.notice('已清理 ' + (r.removed || []).length + ' 条历史' + (kept ? '，另有 ' + kept + ' 条因真机宿主资源未回收被保留' : ''), !!kept);
+            await refresh(false);
+            if (typeof onMutated === 'function') onMutated();
+            show(0);
+          } catch (error) { P.notice(error.message, true); }
         });
-        body.replaceChildren(runTable(history.items), el('div', {class:'actions'},
+        body.replaceChildren(runTable(history.items, () => {
+          if (typeof onMutated === 'function') onMutated();
+          return show(offset);
+        }), el('div', {class:'actions'},
           prune, previous, el('span', {}, '第 ' + (offset / 25 + 1) + ' 页'), next));
       } catch (error) {
-        body.replaceChildren(el('p', {class:'notice error'}, error.message), button('重试', () => show(page)));
+        body.replaceChildren(el('p', {class:'notice error'}, error.message), button('重试', () => show(targetPage)));
       } finally {loading = false;}
     }
     panel.addEventListener('toggle', () => {if (panel.open && !loading && !body.hasChildNodes()) show(0);});
@@ -163,12 +202,95 @@
     if (data.runtime_error) app.append(el('p', {class:'notice error'}, data.runtime_error));
     if (!definition) renderList(); else renderWorkspace();
   }
+  async function stopSessionInPlace(session, label) {
+    if (!session?.identity) throw Error('会话身份暂不可用，请刷新状态。');
+    if (!confirm('停止“' + label + '”的运行并清理会话？容器与真机资源将回收，拓扑配置与运行历史继续保留。')) return false;
+    await api('/topology-workspace/sessions/' + session.id + '/delete', 'POST', {identity:session.identity});
+    await refresh();
+    P.notice('已停止“' + label + '”的运行。');
+    return true;
+  }
+  function confirmDeleteTopology(record, {fromWorkspace = false} = {}) {
+    const tid = record.topology_id;
+    const liveList = liveSessionsForTopology(tid);
+    const historyCount = historyCountFor(tid);
+    let stopSessions = liveList.length > 0;
+    let deleteHistory = true;
+    const content = [el('p', {}, '确认删除拓扑配置“' + record.name + '”？')];
+    if (liveList.length) {
+      const sids = liveList.map(x => '会话 ' + x.session.id + '（' + stateLabel(x.session) + '）').join('、');
+      content.push(el('p', {class:'notice'}, '当前存在 ' + liveList.length + ' 个关联活动会话：' + sids));
+      content.push(checkbox(stopSessions, value => { stopSessions = value; }, '同时停止并删除关联会话（回收容器与真机资源）'));
+    }
+    const historyLabel = historyCount
+      ? '同时清理该拓扑的运行历史（当前已有 ' + historyCount + ' 条）'
+      : '同时清理停止会话后生成的运行历史';
+    if (historyCount || liveList.length) {
+      content.push(checkbox(deleteHistory, value => { deleteHistory = value; }, historyLabel));
+    }
+    const feedback = el('div', {role:'status'});
+    content.push(feedback);
+    const popup = P.modal('删除拓扑', el('div', {}, ...content));
+    popup.footer.append(button('取消', popup.close), button('确认删除', async () => {
+      try {
+        const qs = new URLSearchParams();
+        if (stopSessions) qs.set('stop_sessions', 'true');
+        if (deleteHistory) qs.set('delete_history', 'true');
+        const result = await api('/topologies/' + encodeURIComponent(tid) + (qs.toString() ? '?' + qs : ''), 'DELETE');
+        popup.finish();
+        if (fromWorkspace) {
+          definition = null; current = null; context = null; dirty = false;
+          P.workspaceContext(null);
+        }
+        await refresh();
+        const parts = ['已删除拓扑“' + record.name + '”'];
+        if (result.stopped_sessions?.length) parts.push('停止会话 ' + result.stopped_sessions.length + ' 个');
+        if (result.removed_history?.length) parts.push('清理历史 ' + result.removed_history.length + ' 条');
+        if (result.kept_history?.length) parts.push('另有 ' + result.kept_history.length + ' 条历史因真机宿主资源未回收被保留');
+        P.notice(parts.join('，') + '。', !!(result.kept_history?.length));
+      } catch (error) {
+        P.localMessage(feedback, error.message, true);
+      }
+    }, true));
+  }
+  async function stopAndEdit(session, run) {
+    if (!confirm('停止当前拓扑运行并回到编辑模式？容器与真机资源将回收，本次运行记录保留在下方历史中。')) return;
+    let fallbackDef = null;
+    if (!current) {
+      const detail = run?.has_native_xml ? await api('/deployments/' + encodeURIComponent(run.deployment_id)) : run;
+      fallbackDef = detail?.native_xml
+        ? {schema_version:2, format:'core-xml', name:definition.name || '会话拓扑', xml_text:detail.native_xml}
+        : normalize(definition);
+      if (fallbackDef.real_hosts) {
+        for (const host of fallbackDef.real_hosts) delete host.takeover;
+      }
+    }
+    await sessionAction('delete');
+    const savedId = current?.topology_id || context?.topology_id || null;
+    const lastDrill = session.drill_id || context?.drill_id || null;
+    await refresh(false);
+    const latestRecord = savedId ? data.topologies.find(r => r.topology_id === savedId) : null;
+    if (latestRecord) {
+      setDefinition(latestRecord.definition, P.clone(latestRecord), 'edit', null);
+      P.notice('运行已停止，已回到编辑模式；本次运行记录保留在下方历史中。');
+    } else if (fallbackDef) {
+      setDefinition(fallbackDef, null, 'edit', lastDrill ? {drill_id:lastDrill} : null);
+      changed();
+      P.notice('运行已停止，已转为可编辑配置；修改后可保存或直接启动。');
+    } else {
+      definition = null; current = null; context = null; dirty = false;
+      P.workspaceContext(null);
+      render();
+      P.notice('运行已停止。');
+    }
+  }
   function cards() {
     const items = data.topologies.map(record => {
       const running = data.deployments.filter(r => topologyRef(r) === record.topology_id && r.live);
       const live = running.find(r => r.current_state === 4) || running[0];
       const sessions = live && data.sessions.find(s => s.id === live.core_sid && s.drill_id === live.drill_id);
       return {name:record.name, kind:'saved', record, session:sessions, run:live,
+        historyCount:historyCountFor(record.topology_id),
         status:data.runtime_error ? '运行状态待确认' : live ? live.current_status : '未运行',
         nodes:record.definition?.nodes?.length + (record.definition?.wlans?.length || 0) || 0,
         time:record.updated_at};
@@ -182,55 +304,76 @@
     // A historical topology must remain discoverable even when its session and saved definition are gone.
     const archived = new Set();
     for (const run of data.deployments.slice().reverse()) {
-      const key = topologyRef(run) || run.deployment_id;
-      if (archived.has(key) || run.live || data.topologies.some(r => r.topology_id === topologyRef(run))) continue;
+      const tid = topologyRef(run);
+      const key = tid || run.deployment_id;
+      if (archived.has(key) || run.live || data.topologies.some(r => r.topology_id === tid)) continue;
       archived.add(key);
-      items.push({name:runName(run), kind:'history', run, status:'历史记录 · 会话已结束',
-        nodes:run.node_count ?? 0, time:run.created_at});
+      items.push({name:runName(run), kind:'history', run, historyCount:tid ? historyCountFor(tid) : 1,
+        status:'历史记录 · 会话已结束', nodes:run.node_count ?? 0, time:run.created_at});
     }
     return items;
   }
   function renderList() {
-    const entries = cards();
     const search = input(query, value => { query = value; updateCards(); }); search.placeholder = '按名称搜索';
     const choice = select([['all','全部拓扑'],['saved','已保存配置'],['session','未保存的活动会话'],['history','历史拓扑']], filter, value => {filter = value; updateCards();});
     const container = el('div', {class:'topology-cards'});
     const batchArea = el('div');
+    const summaryCount = el('span', {class:'muted'});
     app.append(el('section', {class:'topology-panel'},
-      panelHeader('拓扑列表', el('span', {class:'muted'}, data.topologies.length + ' 个保存配置 · ' + data.sessions.length + ' 个活动会话')),
+      panelHeader('拓扑列表', summaryCount),
       el('div', {class:'topology-list-controls'},
         el('div', {class:'form-grid topology-list-filters'}, field('搜索拓扑', search), field('显示范围', choice)),
         el('small', {class:'muted'}, '状态更新 ' + stamp(data.updated_at)),
         batchArea),
       el('div', {class:'topology-panel-body'}, container)));
     function updateCards() {
+      const entries = cards();
+      summaryCount.textContent = data.topologies.length + ' 个保存配置 · ' + data.sessions.length + ' 个活动会话';
       const visible = entries.filter(item => (filter === 'all' || item.kind === filter) && item.name.toLowerCase().includes(query.toLowerCase()));
       container.replaceChildren(...visible.map(item => {
         const pickable = item.kind !== 'session';
+        const meta = item.kind === 'saved'
+          ? '已保存配置 · ' + item.nodes + ' 个节点' + (item.historyCount ? ' · ' + item.historyCount + ' 条历史' : '')
+          : item.kind === 'session'
+            ? '未保存配置 · 会话 ' + item.session.id + ' · ' + item.nodes + ' 个节点'
+            : '历史配置 · ' + item.nodes + ' 个节点' + (item.historyCount > 1 ? ' · 共 ' + item.historyCount + ' 条运行记录' : '');
+        // 卡片分区固定（标题行 / 两行说明 / 两列按钮）：内容长短只影响省略号，不影响卡片长宽与按钮位置
         const card = el('article', {class:'topology-card'}, el('div', {class:'page-heading'},
           pickable ? listBatcher.cell(item, updateCards) : null,
-          el('h3', {}, item.name),
-          el('span', {class:'tag ' + (item.session?.state === 4 ? 'ok' : 'ot')}, item.status)),
-          el('p', {class:'muted'}, (item.kind === 'saved' ? '已保存配置' : item.kind === 'session' ? '未保存配置 · 会话 ' + item.session.id : '历史配置') + ' · ' + item.nodes + ' 个节点'),
-          el('p', {class:'muted'}, '更新于 ' + stamp(item.time)));
+          el('h3', {title:item.name}, item.name),
+          el('span', {class:'tag ' + (item.session?.state === 4 ? 'ok' : 'ot'),
+            title:item.kind === 'session' ? '当前会话尚未归入保存的拓扑。打开后可另存配置，或直接停止并移除。' : undefined}, item.status)),
+          el('div', {class:'topology-card-meta'},
+            el('p', {class:'muted', title:meta}, meta),
+            el('p', {class:'muted'}, '更新于 ' + stamp(item.time))));
         const actions = el('div', {class:'actions'});
         if (item.record) actions.append(button('打开配置', () => open(item.record), true));
-        if (item.session) actions.append(button('查看' + (item.session.state === 4 ? '运行' : '会话'), () => openSession(item.session, item.run), !item.record));
+        if (item.session) {
+          actions.append(button('查看' + (item.session.state === 4 ? '运行' : '会话'), () => openSession(item.session, item.run), !item.record));
+          actions.append(button(item.kind === 'session' ? '停止并移除' : (item.session.state === 4 ? '停止运行' : '清理会话'),
+            () => stopSessionInPlace(item.session, item.name)));
+        }
+        if (item.record) actions.append(button('删除', () => confirmDeleteTopology(item.record, {fromWorkspace:false})));
         if (item.kind === 'history') actions.append(
           button('查看历史配置', () => openHistory(item.run), true),
           button('删除历史', async () => {
-            if (!confirm('删除该条历史记录？活跃部署会被拒绝，不影响已保存的拓扑。')) return;
-            try { await api('/deployments/' + encodeURIComponent(item.run.deployment_id), 'DELETE'); await refresh(); }
+            const tid = topologyRef(item.run);
+            const prompt = tid && item.historyCount > 1
+              ? '删除“' + item.name + '”的全部 ' + item.historyCount + ' 条已结束运行历史？'
+              : '删除该条历史记录？活跃部署会被拒绝，不影响已保存的拓扑。';
+            if (!confirm(prompt)) return;
+            try { await deleteHistoryGroup(item.run); await refresh(); P.notice('历史记录已清理。'); }
             catch (error) { P.notice(error.message, true); }
           }));
-        if (item.kind === 'session') card.append(el('p', {class:'muted'}, '当前会话尚未归入保存的拓扑。打开后可另存配置。'));
+        // 按钮区补齐到两行四格：隐藏占位与真按钮同尺寸，按钮少的卡片空行高度与有按钮的卡片一致（首行按钮 y 不漂移）
+        for (let i = actions.children.length; i < 4; i++) actions.append(el('span', {'aria-hidden':'true', class:'btn topology-card-placeholder'}, '占'));
         card.append(actions); return card;
       }));
       if (!visible.length) container.append(el('div', {class:'empty'}, entries.length ? '没有匹配的拓扑，请调整筛选。' : '还没有拓扑。点击“新建拓扑”添加节点，或导入已有文件。'));
       P.replace(batchArea, listBatcher.bar(updateCards));
     }
     updateCards();
-    const history = historyPanel('全部运行历史');
+    const history = historyPanel('全部运行历史', {}, updateCards);
     history.open = new URLSearchParams(location.search).get('history') === '1';
     app.append(history);
   }
@@ -246,43 +389,49 @@
     if (view === 'edit') {
       actions.append(button('保存', save, true), button('导出', exportFile),
         allNodes().length || definition.format === 'core-xml' ? button('启动', start) : disabled(button('启动', start), '请先添加节点'));
-      if (current) actions.append(button('删除拓扑', async () => {
-        if (!confirm('删除保存的拓扑配置？现有会话和运行历史继续保留。')) return;
-        await api('/topologies/' + current.topology_id, 'DELETE');
-        definition = null; current = null; dirty = false; await refresh();
-      }));
+      if (current) actions.append(button('删除拓扑', () => confirmDeleteTopology(current, {fromWorkspace:true})));
     } else {
-      actions.append(button('导出', exportFile), button(view === 'live' && !current ? '保存为拓扑' : '复制为可编辑拓扑', async () => {
+      const toEditable = async () => {
         const run = data.deployments.find(r => r.deployment_id === context?.deployment_id);
         const detail = run?.has_native_xml ? await api('/deployments/' + encodeURIComponent(run.deployment_id)) : run;
         const def = detail?.native_xml ? {schema_version:2, format:'core-xml', xml_text:detail.native_xml} : normalize(definition);
         def.name = current?.name || definition.name || '会话拓扑';
         const capture = view === 'live' && !current && contextSession() ? {...context, capture:true} : null;
         setDefinition(def, null, 'edit', capture); changed(); P.notice('已转为可编辑配置。保存后出现在拓扑列表，原会话不变。');
-      }, true));
-      if (current) actions.append(button('编辑下次运行配置', () => open(current)));
+      };
+      actions.append(button('导出', exportFile));
+      if (view === 'live' && !session && current) {
+        actions.append(button('回到编辑模式', () => open(current), true));
+      } else if (view === 'history' || !current) {
+        actions.append(button(view === 'live' && !current ? '保存为拓扑' : '复制为可编辑拓扑', toEditable, true));
+      }
+      if (current && !(view === 'live' && !session)) {
+        actions.append(button(view === 'history' ? '打开当前配置' : '编辑配置', () => open(current)));
+      }
       if ((run || context?.deployment_id) && definition.network_activity) actions.append(
         button('网络任务与 Snort 告警', () => NetworkActivity.show(run?.deployment_id || context.deployment_id)));
       if ((run || context?.deployment_id) && definition.nodes?.some(node => node.validation_source)) actions.append(
         button('序列验证记录', () => showValidation(run?.deployment_id || context.deployment_id)));
-      if (session?.state === 1) actions.append(button(run?.status === 'stopped' ? '再次运行' : '启动会话', resume, true));
+      if (session?.state === 1) {
+        actions.append(
+          button(run?.status === 'stopped' ? '再次运行' : '启动会话', resume, true),
+          button('进入编辑', () => stopAndEdit(session, run)),
+          button('删除会话', async () => {
+            if (!confirm('删除此会话及其运行资源？保存的拓扑和运行历史继续保留。')) return;
+            await sessionAction('delete');
+            for (const host of definition.real_hosts || []) if (host.takeover) host.takeover = {ok:false, released:true};
+            await refresh(); P.notice('会话已删除。');
+          }));
+      }
       if (session?.state === 4) actions.append(button('环境预检', precheckDialog), button('检查联通', async () => {
         const result = await sessionAction('connectivity');
         const labels = {reachable:'可达',unreachable:'不可达',unsupported:'当前环境不支持'};
         P.modal('联通检查结果', el('div', {}, el('p', {class:'notice'}, result.all_reachable ? '全部探测可达' : '部分探测未通过，请查看下方结果'),
           table(['源节点','目标地址','结果','详情'], result.results.map(r => [nodeName(r.source),r.target,labels[r.result] || r.result,r.detail]))));
-      }), button('停止运行', async () => {
-        if (!confirm('停止当前拓扑运行？保留拓扑配置和历史记录。')) return;
-        await sessionAction('stop');
-        for (const host of definition.real_hosts || []) if (host.takeover) host.takeover = {ok:false, released:true};
-        await refresh(); P.notice('运行已停止，拓扑配置与历史记录已保留。');
-      }));
-      if (session) actions.append(button('删除会话', async () => {
-        if (!confirm('删除此会话及其运行资源？保存的拓扑和运行历史继续保留。')) return;
-        await sessionAction('delete');
-        for (const host of definition.real_hosts || []) if (host.takeover) host.takeover = {ok:false, released:true};
-        await refresh(); P.notice('会话已删除，当前保留最后查看的配置。');
-      }));
+      }), button('停止运行', () => stopAndEdit(session, run), true));
+      if (session && session.state !== 1 && session.state !== 4) {
+        actions.append(button('删除会话', () => stopAndEdit(session, run)));
+      }
     }
     app.append(el('section', {class:'topology-panel topology-toolbar'},
       el('div', {class:'topology-titlebar'},
@@ -1212,15 +1361,20 @@
     return el('section', {class:'topology-panel topology-auxiliary'}, panelHeader('节点与链路表'),
       el('div', {class:'topology-panel-body topology-properties'}, propertyGroup('节点', nodes), propertyGroup('链路', links)));
   }
-  function runTable(runs) {
+  function runTable(runs, onDeleted = null) {
     return table(['拓扑','运行时间','状态','操作'], runs.map(summary => {
       const run = data.deployments.find(item => item.deployment_id === summary.deployment_id && item.live) || summary;
       const session = run.live && data.sessions.find(s => s.id === run.core_sid && s.drill_id === run.drill_id);
       const actions = el('div', {class:'actions'}, button('查看本次配置', () => openHistory(run)),
         button('删除历史', async () => {
           if (!confirm('删除该条历史记录？活跃部署会被拒绝。')) return;
-          try { await api('/deployments/' + encodeURIComponent(run.deployment_id), 'DELETE'); show && show(0); refresh(); }
-          catch (error) { P.notice(error.message, true); }
+          try {
+            await api('/deployments/' + encodeURIComponent(run.deployment_id), 'DELETE');
+            await refresh(false);
+            if (typeof onDeleted === 'function') await onDeleted();
+            else render();
+            P.notice('已删除该条运行历史。');
+          } catch (error) { P.notice(error.message, true); }
         }));
       if (session) actions.append(button('查看会话', () => openSession(session, run)));
       if (run.has_network_activity)

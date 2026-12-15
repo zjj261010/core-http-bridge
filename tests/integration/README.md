@@ -51,3 +51,16 @@ python3 scripts/dev-tools.py python tests/integration/cleanup_environment.py --r
 ## 全 Docker 拓扑的背景流量和 Snort
 
 使用新建的隔离环境和 `python:3.10-slim`。先运行 `topology_flow_fixture.py` 准备 HTTP 镜像配置，再用 `scripts/dev-tools.py browser --run-dir <目录> --url http://127.0.0.1:18080 tests/e2e/docker_network_activity.cjs` 进行一次验收。用例从页面添加并连接两个 Docker 节点，配置 HTTP、TCP、UDP 和 Snort，验证统计、无害规则命中、停止清理和容器退出后的任务状态。结束后运行 `cleanup_environment.py`。
+
+## 拓扑列表卡片布局（只读量测，2026-12-15）
+
+`topology_list_layout.cjs` 与 `topology_navigation_smoke.cjs` 同类：只读页面检查，所有非 GET/HEAD/OPTIONS 请求在浏览器层直接中止，不点击任何改变状态的控件。它在 1366 与 1920 两个视口下量测每张 `.topology-card` 的 bounding box 与标题行 / 状态标签 / 说明两行 / 按钮网格的相对位置，断言长名字、按钮数、历史条数不同的卡片长宽一致、文字与按钮位置一致，并把截图和 `topology-list-layout.json` 写入运行目录。列表至少要有两张卡片。
+
+```bash
+CORE_BRIDGE_RUN_DIR=$(python3 scripts/dev-tools.py new-run topology-list-layout) && mkdir -p "$CORE_BRIDGE_RUN_DIR"
+/opt/core/venv/bin/python tests/integration/topology_list_layout_fixtures.py      # 可选：在生产 8080 建两张 layout-check-* 卡片（其中一张启动一个原生会话）
+python3 scripts/dev-tools.py browser --run-dir "$CORE_BRIDGE_RUN_DIR" --url http://127.0.0.1:8080 tests/e2e/topology_list_layout.cjs
+/opt/core/venv/bin/python tests/integration/topology_list_layout_fixtures.py --cleanup   # 按 layout-check- 前缀停会话、删配置、清历史
+```
+
+夹具脚本只建两个裸原生节点加一条链路（无 Docker 容器），量测完必须清理。浏览器依赖（Playwright 1.65.1、Chromium、私有运行库 libgbm1、文泉驿字体）已于 2026-12-15 安装在本机 `~/.local/share/core-http-bridge/tools/`，入口仍是 `scripts/dev-tools.py browser`；主机内存 1.6 GB，一次只跑一个浏览器脚本。

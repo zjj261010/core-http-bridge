@@ -4,7 +4,7 @@ import copy
 import threading
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Body, HTTPException, Query
 
 import platform_db
 import repository as repo
@@ -109,12 +109,33 @@ def workspace(summary: bool = False):
             (r for r in history if r['live'] and r.get('drill_id') == session.get('drill_id')), None
         )
         session['display_name'] = run['display_name'] if run else '会话 ' + str(session['id'])
+    history_counts = {}
+    with repo.connection() as connection:
+        active_drill_ids = {
+            row['drill_id']
+            for row in connection.execute("SELECT drill_id FROM drills WHERE status='active'")
+        }
+        for row in connection.execute(
+            "SELECT COALESCE(json_extract(body,'$.topology_id'),"
+            "json_extract(body,'$.captured_topology_id')) AS tid,"
+            "json_extract(body,'$.status') AS status,"
+            "json_extract(body,'$.drill_id') AS drill_id "
+            "FROM documents WHERE collection='deployments'"
+        ):
+            tid = row['tid']
+            if not tid:
+                continue
+            if row['status'] in ('superseded', 'failed', 'closed', 'interrupted') or (
+                row['drill_id'] not in active_drill_ids
+            ):
+                history_counts[tid] = history_counts.get(tid, 0) + 1
     return {
         'ok': True,
         'data': {
             'topologies': saved,
             'deployments': history,
             'sessions': sessions,
+            'history_counts': history_counts,
             'runtime_error': error,
             'native_models': ServiceManager().defaults,
             'updated_at': repo.now(),
@@ -446,10 +467,126 @@ def update(topology_id: str, body: dict):
             raise HTTPException(400, str(e))
 
 
+def _topology_id_of(d):
+    if not isinstance(d, dict):
+        return None
+    return d.get('topology_id') or d.get('captured_topology_id')
+
+
+def _prune_deployments_locked(topology_id: str | None = None):
+    """在已持 mutation_lock 下清理可删部署记录；未释放真机先回收，失败保留台账。"""
+    removed = []
+    kept_ids = []
+    for d in list(repo.read('deployments').values()):
+        if topology_id is not None and _topology_id_of(d) != topology_id:
+            continue
+        if not _deployment_removable(d):
+            continue
+        if _has_unreleased_realhost(d):
+            updated, all_ok = _teardown_states(d['realhost_state'], d.get('core_sid'))
+            d['realhost_state'] = updated
+            if not all_ok:
+                repo.put('deployments', d['deployment_id'], d)
+                kept_ids.append(d['deployment_id'])
+                continue
+        repo.remove('deployments', d['deployment_id'])
+        removed.append(d['deployment_id'])
+    return removed, kept_ids
+
+
 @router.delete('/topologies/{topology_id}')
-def delete(topology_id: str):
-    repo.remove('topologies', topology_id)
-    return {'ok': True}
+def delete(
+    topology_id: str,
+    stop_sessions: bool = False,
+    delete_history: bool = False,
+):
+    stopped_sessions = []
+    if stop_sessions:
+        import app
+        import core_adapter
+
+        live_candidates = []
+        with mutation_lock:
+            with repo.connection() as connection:
+                active_drills = {
+                    row['drill_id']: {
+                        'core_sid': row['core_sid'],
+                        'identity': row['identity'],
+                    }
+                    for row in connection.execute(
+                        "SELECT drill_id, core_sid, identity FROM drills WHERE status='active'"
+                    )
+                }
+            seen = set()
+            for d in repo.read('deployments').values():
+                if _topology_id_of(d) != topology_id:
+                    continue
+                if d.get('status') in ('superseded', 'failed', 'closed', 'interrupted'):
+                    continue
+                drill_id = d.get('drill_id')
+                info = active_drills.get(drill_id)
+                if info and drill_id not in seen:
+                    seen.add(drill_id)
+                    live_candidates.append((drill_id, info['core_sid'], info['identity']))
+        if live_candidates:
+            try:
+                summaries = app.bridge.get_sessions()
+                tokens = core_adapter.identities(app.bridge) if summaries else {}
+            except Exception as exc:
+                raise HTTPException(
+                    502, '无法连接 CORE 停止关联会话，已保留拓扑配置，请稍后重试。'
+                ) from exc
+            stop_errors = []
+            for drill_id, sid, identity in live_candidates:
+                if identity and tokens.get(str(sid)) == identity:
+                    try:
+                        res = app.delete_session(sid)
+                        if isinstance(res, dict) and res.get('result'):
+                            stopped_sessions.append(sid)
+                        else:
+                            stop_errors.append(f'会话 {sid}')
+                    except Exception:
+                        stop_errors.append(f'会话 {sid}')
+                else:
+                    # 对应 CORE 会话已不存在或已换身份，关闭遗留活跃演练以免阻塞清理历史
+                    with repo.connection() as connection:
+                        connection.execute(
+                            "UPDATE drills SET status='interrupted', closed_at=? "
+                            "WHERE drill_id=? AND status='active'",
+                            (platform_db._now(), drill_id),
+                        )
+                    platform_db.release_deploy_refs(drill_id=drill_id)
+            if stop_errors:
+                raise HTTPException(
+                    502,
+                    '关联会话停止失败（' + '、'.join(stop_errors) + '），已保留拓扑配置，请重试。',
+                )
+    with mutation_lock:
+        existing = repo.read('topologies', topology_id)
+        name = existing.get('name') if isinstance(existing, dict) else None
+        repo.remove('topologies', topology_id)
+        removed_history, kept_history = (
+            _prune_deployments_locked(topology_id) if delete_history else ([], [])
+        )
+        platform_db.write_audit(
+            'topology.delete',
+            name=name or topology_id,
+            topology_id=topology_id,
+            stop_sessions=stop_sessions,
+            delete_history=delete_history,
+            stopped_sessions=stopped_sessions,
+            removed_history=len(removed_history),
+            kept_history=len(kept_history),
+        )
+    return {
+        'ok': True,
+        'data': {
+            'topology_id': topology_id,
+            'stopped_sessions': stopped_sessions,
+            'removed_history': removed_history,
+            'kept_history': kept_history,
+        },
+    }
 
 
 def _deployment_removable(d) -> bool:
@@ -528,23 +665,25 @@ def delete_deployment(deployment_id: str):
 
 
 @router.post('/deployments/prune')
-def prune_deployments():
-    """一键清理全部可删的部署历史（终态/演练已关闭）——未回收真机资源的记录先回收，失败则保留台账。"""
+def prune_deployments(body: dict | None = Body(default=None)):
+    """一键清理可删的部署历史（终态/演练已关闭）；可选按 topology_id 局部清理。"""
+    topology_id = (body or {}).get('topology_id') or None
     with mutation_lock:
-        removed = []
-        for d in list(repo.read('deployments').values()):
-            if not _deployment_removable(d):
-                continue
-            if _has_unreleased_realhost(d):
-                updated, all_ok = _teardown_states(d['realhost_state'], d.get('core_sid'))
-                d['realhost_state'] = updated
-                if not all_ok:
-                    repo.put('deployments', d['deployment_id'], d)
-                    continue
-            repo.remove('deployments', d['deployment_id'])
-            removed.append(d['deployment_id'])
-        platform_db.write_audit('deployment.history.prune', count=len(removed))
-        return {'ok': True, 'data': {'removed': removed, 'kept': len(repo.read('deployments'))}}
+        removed, kept_ids = _prune_deployments_locked(topology_id)
+        platform_db.write_audit(
+            'deployment.history.prune',
+            count=len(removed),
+            **({'topology_id': topology_id} if topology_id else {}),
+            **({'kept': len(kept_ids)} if kept_ids else {}),
+        )
+        return {
+            'ok': True,
+            'data': {
+                'removed': removed,
+                'kept': len(repo.read('deployments')),
+                'kept_ids': kept_ids,
+            },
+        }
 
 
 def for_session(sid):

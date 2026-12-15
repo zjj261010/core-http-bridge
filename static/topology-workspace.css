@@ -8,10 +8,20 @@
 .topology-panel-body>:last-child,.topology-group-body>:last-child{margin-bottom:0}
 .topology-list-controls,.topology-titlebar,.topology-actionbar{display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;gap:10px 16px;padding:12px 14px}
 .topology-list-controls{align-items:end;border-bottom:1px solid var(--panel-border);background:#f3f6fa}
-.topology-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr));gap:16px}
-.topology-card{border:1px solid var(--panel-border);border-radius:10px;padding:14px;min-width:0;background:var(--bg2)}
-.topology-card h3{margin:0;overflow-wrap:anywhere}.topology-card p{margin:8px 0}.topology-card small,.data-table-wrap small{display:block}
-.topology-card .actions{border-top:1px solid var(--panel-border);margin-top:12px;padding-top:10px}
+/* 列表卡片布局固化（2026-12-15）：固定列宽 + 固定分区——标题单行省略、状态标签不换行、
+   说明固定两行、按钮固定两列网格并贴底。长名字 / 按钮数量 / 历史条数都不改变卡片长宽与内部位置。 */
+.topology-cards{--topology-card-width:320px;display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,var(--topology-card-width)),var(--topology-card-width)));gap:16px}
+.topology-card{display:flex;flex-direction:column;min-width:0;border:1px solid var(--panel-border);border-radius:10px;padding:14px;background:var(--bg2)}
+.topology-card .page-heading{display:flex;flex:none;flex-wrap:nowrap;align-items:center;justify-content:flex-start;gap:8px;min-height:26px;margin:0}
+.topology-card .page-heading>input{flex:none;margin:0}
+.topology-card h3{flex:1 1 0%;min-width:0;margin:0;line-height:24px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.topology-card .tag{flex:none;white-space:nowrap}
+.topology-card-meta{flex:none;margin:10px 0 12px}
+.topology-card p{margin:0;font-size:13px;line-height:20px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.topology-card small,.data-table-wrap small{display:block}
+.topology-card .actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-rows:repeat(2,minmax(36px,auto));gap:8px;flex:none;margin-top:auto;padding-top:12px;border-top:1px solid var(--panel-border)}
+.topology-card .actions .btn{min-width:0;padding-left:8px;padding-right:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.topology-card .topology-card-placeholder{visibility:hidden;pointer-events:none}
 .topology-toolbar{margin-bottom:16px}
 .topology-titlebar .form-field{flex:1 1 260px;max-width:480px;margin:0}
 .topology-view-state{display:flex;align-items:center;flex-wrap:wrap;gap:8px;font-size:13px}
@@ -76,7 +86,7 @@
 .topology-canvas .canvas-node small{font-size:10px;color:var(--fg2)}.topology-canvas .canvas-node.selected{outline:2px solid var(--accent);outline-offset:2px}
 .topology-canvas .canvas-node.endpoint{background:#cffafe;outline:2px dashed var(--accent);outline-offset:4px}
 .canvas-empty{position:absolute;left:16px;right:16px;top:120px;max-width:450px;padding:16px;color:var(--fg2);background:var(--bg2);border:1px dashed var(--border);border-radius:10px}
-.resource-page summary{cursor:pointer;font-weight:600}.topology-card .page-heading{margin:0;align-items:start}
+.resource-page summary{cursor:pointer;font-weight:600}
 .topology-diagnostics{white-space:pre-wrap;overflow-wrap:anywhere;max-width:65ch;max-height:300px;overflow:auto;font-size:11px}
 .node-command-output{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--console);color:var(--console-fg);padding:16px;max-height:45vh;overflow:auto;border-radius:8px;min-height:100px}
 @media(min-width:1450px){.topology-workspace{grid-template-columns:210px minmax(0,1fr) 320px}}
