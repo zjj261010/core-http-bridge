@@ -65,6 +65,9 @@
   const canvasNodes = () => [...allNodes(), ...realHostViews()];
   const isRealHost = node => !!node?._real;
   const realHostSource = node => realHosts().find(host => 'rh-' + host.id === node?.id);
+  // 切到路由模式时定义里不能带凭据（路由模式不用），但用户切回隧道时要把原选择还回去——寄存在编辑会话内存里，
+  // 不进定义/导出。此前只是不刷新下拉（界面仍显示已选），定义里其实已经没了，整页重绘后选择悄悄消失、保存后部署缺凭据
+  const parkedCredentials = new Map();   // 真机 id -> 切到路由模式前选的凭据名
   const addressNodes = () => [...definition.nodes, ...definition.wlans.map(node => ({...node,type:'wlan'}))];
   const topologyRef = run => run?.saved_topology_id || run?.topology_id || run?.captured_topology_id;
   const runName = run => run?.display_name || run?.topology_name || run?.source?.name || run?.snapshot?.name || '历史拓扑';
@@ -1049,9 +1052,15 @@
     const modeHelp = el('p', {class:'muted real-host-mode-help'}, MODE_HELP[source.mode || 'tunnel']);
     const modeSelect = select([['tunnel', '隧道（跨网，SSH 隧道）'], ['routed', '路由（内网，直连转发）']], source.mode || 'tunnel', value => {
       source.mode = value;
-      if (value === 'routed') {delete source.credential; delete source.ssh_user;} else source.ssh_user = source.ssh_user || 'root';
+      if (value === 'routed') {
+        parkedCredentials.set(source.id, source.credential || '');   // 显式清空也如实寄存，切回不复活旧选择
+        delete source.credential; delete source.ssh_user;
+      } else {
+        source.ssh_user = source.ssh_user || 'root';
+        if (!source.credential && parkedCredentials.has(source.id)) source.credential = parkedCredentials.get(source.id);
+      }
       modeHelp.textContent = MODE_HELP[value];           // 局部更新说明
-      credentialRow.hidden = value === 'routed';         // 局部显隐凭据（保留已选值，切回不丢）
+      credentialRow.hidden = value === 'routed';         // 局部显隐凭据（已选值寄存在 parkedCredentials，切回不丢）
       changed();
     });
     const mode = field('接入模式', modeSelect);
@@ -1119,9 +1128,22 @@
     definition.real_hosts ??= [];
     const n = nextRealHostNumber();
     const id = 'rh-' + n;
-    definition.real_hosts.push({id, name: '真机 ' + n, attach_node: undefined,
-      address: '', mode: 'tunnel', x: 220 + realHosts().length * 40, y: 520});
+    const host = {id, name: '真机 ' + n, attach_node: undefined, address: '', mode: 'tunnel',
+      x: 220 + realHosts().length * 40, y: 520};
+    // 缺省落点在画布下方，1366×900 下常在可视区外（画布 overflow:clip，滚不进来）——点了「添加真机」却看不到节点。
+    // 缺省点不在当前视野里就改放到视野下部居中（按相机换算世界坐标）；渲染后再把窗口滚到能看见它
+    const area = app.querySelector('.topology-canvas');
+    if (area) {
+      const left = -camera.x / camera.scale, top = -camera.y / camera.scale;
+      const width = area.clientWidth / camera.scale, height = area.clientHeight / camera.scale;
+      if (host.x < left || host.x + 130 > left + width || host.y < top || host.y + 58 > top + height) {
+        host.x = Math.round(left + width / 2 - 65);
+        host.y = Math.round(top + height - 150);
+      }
+    }
+    definition.real_hosts.push(host);
     selected = 'rh-' + id; selectedLink = null; changed(); render();
+    app.querySelector('.topology-canvas .canvas-node.real-host.selected')?.scrollIntoView({block:'nearest', inline:'nearest'});
   }
   async function showCredentials(onChanged = null) {
     const body = el('div'), list = el('div'), feedback = el('div', {role:'status'});

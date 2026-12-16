@@ -259,11 +259,21 @@ T.setDefinition(DEFINITION, null, 'edit');
   assert(row.hidden === true, 'routed 模式凭据行应 hidden');
   assert(/回程路由/.test(helpText(help)) && !/SSH 隧道/.test(helpText(help)), '说明未就地换成路由说明：' + helpText(help));
   assert(T.realHosts()[0].credential === undefined, 'routed 应清掉 credential');
-  // 切回 tunnel：凭据行重新显示、说明还原
+  // 切回 tunnel：凭据行重新显示、说明还原，**定义里的凭据也要回来**（2026-12-16 修复：此前只不刷新下拉，
+  // 定义里其实已经没了——界面显示已选、整页重绘后选择消失、保存后部署缺凭据）
   modeSelectEl.dispatch('change', {target:{value:'tunnel'}});
   await settle();
   assert(row.hidden === false && /SSH 隧道/.test(helpText(help)), '切回 tunnel 未恢复');
-  passed++; console.log('✓ 模式切换：说明就地更新、凭据行显隐、面板不重建');
+  assert(T.realHosts()[0].credential === 'rh-kali-106', '切回 tunnel 应把寄存的凭据还回定义');
+  // 显式清空凭据再切模式：切回不复活旧选择
+  const credentialSelect = findAll(app, node => node._attrs?.['aria-label'] === '凭据（隧道模式，须已生成）')[0];
+  assert(credentialSelect?.tag === 'select', '未找到凭据下拉');
+  credentialSelect.dispatch('change', {target:{value:''}});
+  modeSelectEl.dispatch('change', {target:{value:'routed'}});
+  modeSelectEl.dispatch('change', {target:{value:'tunnel'}});
+  await settle();
+  assert(!T.realHosts()[0].credential, '显式清空的凭据切回 tunnel 不得复活');
+  passed++; console.log('✓ 模式切换：说明就地更新、凭据行显隐、面板不重建、切回隧道恢复寄存凭据');
 }
 // ── ⑥ 无 real_hosts 的普通想定完全不受影响 ──
 check('无真机的想定：零真机渲染、无接管示意', () => {
