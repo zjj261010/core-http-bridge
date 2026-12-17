@@ -2199,10 +2199,12 @@ def audit_list(
 
 @router.get('/drills')
 def drills_list(limit: int = 200, display_names: bool = False):
-    """演练身份列表（drill_id 为数据主键; CORE 会话号可回收, 仅作展示）"""
+    """演练身份列表（drill_id 为数据主键; CORE 会话号可回收, 仅作展示）。
+    默认封顶 200；页面下拉要全量时传 limit=-1（limit<=0 不封顶）——2026-12-17 实测现网 353 条演练时，
+    监测页「历史指标」与审计页「演练」筛选只列得到最近 200 条，更早的选不到。"""
     import platform_db
 
-    rows = platform_db.query_drills(limit=limit)
+    rows = platform_db.query_drills(limit=-1 if limit <= 0 else limit)
     if display_names:
         import topologies
 

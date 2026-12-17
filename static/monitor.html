@@ -237,7 +237,7 @@ function renderGroup(host, items, deep) {
 // ── 历史指标（platform.db）──
 async function loadDrillOptions() {
   try {
-    var r = await fetch('/drills?display_names=true');
+    var r = await fetch('/drills?display_names=true&limit=-1');
     var drills = (await r.json()).data || [];
     const previous=$('histDrill').value;
     // 选项没变就不动 DOM（30s 刷新不再重写下拉、不会把展开的列表关掉）

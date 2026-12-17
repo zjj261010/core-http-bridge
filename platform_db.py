@@ -591,8 +591,9 @@ def query_drills(limit: int = 200) -> list[dict]:
         return [
             dict(r)
             for r in c.execute(
+                # created_at 只到秒：同一秒内签发的多条按 rowid 定序（否则并列时顺序不稳定，下拉里会跳动）
                 'SELECT drill_id, core_sid, name, created_at, closed_at, status FROM drills '
-                'ORDER BY created_at DESC LIMIT ?',
+                'ORDER BY created_at DESC, rowid DESC LIMIT ?',
                 (limit,),
             ).fetchall()
         ]

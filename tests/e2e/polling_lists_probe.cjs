@@ -1,5 +1,6 @@
 /* 轮询列表"不整表重建"复查（只读，2026-12-17）——照容器页 12-15 的口径查其余带轮询的列表：
-   ① 监测页：会话下拉 / 历史运行记录下拉 / 拓扑运行下拉（30s 刷新）——选项（值 + 文字）没变时零 DOM 变动
+   ① 监测页：会话下拉 / 历史运行记录下拉 / 拓扑运行下拉（30s 刷新）——选项（值 + 文字）没变时零 DOM 变动；
+      历史运行记录 / 审计页演练筛选须列全量（/drills 默认封顶 200，请求带 limit=-1；12-17 修正）
    ② 监测页三张容器表（3s 轮询）：现网没有容器时用路由拦截把 GET /monitor/containers 换成假分组数据
       （浏览器侧，不写后端）——容器集合不变、指标每拍变化时：表体零增删、行节点身份保持、单元格文字就地更新；
       集合变化（一删一增）时：只增删对应的行，其余行不动
@@ -45,6 +46,11 @@ const json=(data,status=200)=>({status,contentType:'application/json',body:JSON.
    if(!stable){console.log('  · #'+id+' 的选项在窗口内发生了变化（'+optionsBefore[id].length+' → '+optionsAfter[id].length+'），零变动断言不适用');continue;}
    check(counts[id]===0,`监测页下拉 #${id}：选项未变（${optionsAfter[id].length} 项）→ 36s 内零 DOM 变动（实测 ${counts[id]}）`);
  }
+ // 下拉要全量：/drills 默认封顶 200，下拉请求须带 limit=-1（12-17 修正：演练超过 200 条时更早的在页面上选不到）
+ const drillTotal=await page.evaluate(async()=>((await (await fetch('/drills?display_names=true&limit=-1')).json()).data||[]).length);
+ const drillShown=optionsAfter.histDrill.length-1;
+ check(drillTotal>0&&drillShown===drillTotal,`监测页「历史指标」下拉列出全部演练（${drillShown}/${drillTotal}）`);
+ if(drillTotal>200)check(drillShown>200,'演练超过 200 条时下拉不再被接口默认 limit 截断');
 
  // ── ② 监测页三张容器表（假数据：集合不变、指标每拍变；之后一删一增）──
  let tick=0,swap=false;
@@ -151,6 +157,12 @@ const json=(data,status=200)=>({status,contentType:'application/json',body:JSON.
  check(panelStopped.tasksMutations>0&&!panelStopped.stopPresent,`运行面板：任务状态变化 → 任务表重建、停止按钮消失（变动 ${panelStopped.tasksMutations}）`);
  out.networkPanel={panelBefore,panelStable,panelAlerts,panelStopped};
  await page.screenshot({path:path.join(root,'polling-network-panel.png'),fullPage:true});
+
+ // ── ⑤ 审计页「演练」筛选同样是全量下拉 ──
+ await page.goto(base+'/static/audit.html',{waitUntil:'load'});
+ await page.waitForFunction(()=>document.getElementById('drillSel').options.length>1,null,{timeout:30000}).catch(()=>{});
+ const auditShown=await page.evaluate(()=>document.getElementById('drillSel').options.length-1);
+ check(auditShown===drillTotal,`审计页「演练」筛选列出全部演练（${auditShown}/${drillTotal}）`);
 
  out.writes=writes;
  check(writes.length===0,'全程零写请求（实测 '+writes.length+'）');

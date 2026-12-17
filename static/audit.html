@@ -144,7 +144,7 @@ function renderActionOptions() {
 
 async function loadDrills() {
   try {
-    var r = await fetch('/drills?display_names=true');
+    var r = await fetch('/drills?display_names=true&limit=-1');
     var drills = (await r.json()).data || [];
     $('drillSel').innerHTML = '<option value="">全部</option>' + drills.map(function(d) {
       return '<option value="' + esc(d.drill_id) + '" title="' + esc(d.drill_id) + '">' + esc(formatDrillLabel(d)) + '</option>';
