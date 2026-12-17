@@ -209,12 +209,18 @@ glibc 版本、G1 各二进制的最高符号版本、G3 包大小与 sha256。
 ```bash
 tar -xzf core-network-tools-*.tar.gz -C /opt/          # 得到 /opt/core-network-tools
 # 或装在别的目录, 在 core-bridge 的 systemd 单元加: Environment=CORE_BRIDGE_NETWORK_ROOT=<目录>
+ldconfig -p | grep -E 'libcrypto.so.1.1|libpcre2-8.so.0|libz.so.1|libuuid.so.1'
+# ↑ 系统库前提预检(麒麟 V10 base 必有): 缺任一先补对应系统包再继续, 不要硬塞非麒麟构建的库
 # 现场自检: <CORE venv python> scripts/offline-check.py --network-tools   → "离线部署自检通过"
 ```
 
 > libpcap 私有化后（r3 起）现场不再依赖麒麟系统 libpcap/libibverbs；`ldd daq_pcap.so` 报
 > `libpcap.so.1 => not found` 属静态视角假象（soname 去重机制），不算失败——判定只看
 > snort 进程内 live 告警。
+>
+> **系统库口径（与 libpcap 相反）**：libcrypto.so.1.1/libpcre2-8/libz/libuuid 按「麒麟 base
+> 必有」走系统、不随包（口径见包内 验证记录.md r3.1 节）；只有麒麟缺或版本不达的库才私有化随包
+> （现状：libpcap/libdnet/libhwloc/libluajit）。
 
 ## 8. 常见故障速查
 
