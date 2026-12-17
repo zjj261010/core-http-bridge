@@ -7,7 +7,7 @@
 
 ```bash
 export NEW=<新锚 7 位> OLD=<上一交付锚> DATE=<YYYY-MM-DD>     # 三者必填；NEW 必须等于仓库 HEAD
-vi scripts/offline/notes/${DATE//-/}.md                       # 本轮说明：见下方字段
+vi scripts/offline/notes/${DATE//-/}.md                       # 本轮说明：见下方字段（同一天第二轮直接覆盖当天那份，上一轮的在 git 历史里）
 /opt/core/venv/bin/python scripts/offline/cascade_docs.py     # ① 文档对齐 + 交付总清单机械替换 + 本轮内容
 /opt/core/venv/bin/python scripts/offline/docs_drift_check.py # ② 漂移检查（严格，无例外）
 bash scripts/offline/refresh_stage.sh                         # ③ staging 刷新到 HEAD + 打包副本测试 + 版本标 + 改名 + 内清单
