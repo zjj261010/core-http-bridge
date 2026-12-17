@@ -17,7 +17,6 @@ STATE = os.environ.get(
     'RH_STATE',
     str(pathlib.Path.home() / '.local/share/core-http-bridge/acceptance/realhost-e2e-state.json'),
 )
-TOPO = 'topo-a6aa4d16a1df42f588e541160883c145'  # 「新拓扑」
 REMOTE = '10.250.0.2'  # 隧道对端（真机侧 tun 地址）
 
 
