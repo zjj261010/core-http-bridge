@@ -107,3 +107,15 @@ python3 scripts/dev-tools.py browser --run-dir "$CORE_BRIDGE_RUN_DIR" --url http
 /opt/core/venv/bin/python tests/integration/container_list_fixtures.py --cleanup
 /opt/core/venv/bin/python tests/integration/container_busy_probe.py
 ```
+
+## 真机接入运行态矩阵（2026-12-11 起，12-17 入库）
+
+`realhost_matrix.py`（公共函数在 `realhost_e2e_lib.py`）与 `realhost_round6.py` 会**真实接管真机**（SSH 隧道 + 宿主路由 / 邻居项），所以是本目录里唯一按设计指向**生产 8080** 的入口（`BRIDGE_URL` 可改）：隧道与网关落在宿主网络栈上，专用 daemon 环境复现不了。它们只建自己的会话（用完即 `cleanup`），会在宿主上短暂出现 `tunN` 与临时 netns / 网卡（round6 结束时清理）；只在授权批次运行，不自动循环。状态文件与结果默认落在 `~/.local/share/core-http-bridge/acceptance/`（`RH_STATE` / `RH_RESULTS` 可改）；`realhost_e2e_lib.TOPO` 是本机平台里「新拓扑」记录的 ID，换环境先核对。
+
+```bash
+/opt/core/venv/bin/python tests/integration/realhost_matrix.py <角度>      # validate / planning / hub / multinode / lifecycle / heal / multisubnet / failure / routed / restart-stopped（文末 ANGLES）
+/opt/core/venv/bin/python tests/integration/realhost_matrix.py summary      # 汇总累计结果；cleanup 兜底清理本脚本建的对象
+/opt/core/venv/bin/python tests/integration/realhost_round6.py              # 第六轮：占用清单 / 保存提醒 / R9 / 换网段并发 / 宿主网络重叠预检
+```
+
+`multihost` / `concurrent` 两个角度是第五轮之前的写法，现在按设计会被拒（同一台真机不得跨会话、同想定不得重复写），保留只为追溯，不作验收入口。12-16 的真实接管五角度 75 项复验（61 通过 / 14 观察 / 0 失败）就是用这套脚本跑的。
