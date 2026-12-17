@@ -36,6 +36,10 @@ input[type=file]::file-selector-button { border: 1px solid var(--border); border
 input:disabled, select:disabled, textarea:read-only { background: #f1f5f9; color: #64748b; }
 textarea, pre, code, .mono { font-family: var(--mono); }
 textarea { line-height: 1.75; resize: vertical; }
+/* 真机接入设置 ·「查看公钥」里的安装命令文本框（原为内联样式）。带前缀的那条是为了压过 resource-editor.css 的
+   `.resource-page :is(input:not(…),select,textarea){font:inherit}`——:is 取参数最高特异性，那条是 0,2,1 且样式表在后面，
+   所以这里要 0,2,2（两类两元素）；弹窗挂在 body.resource-page 下，正文比例字体曾把等宽 / 12px 重置掉 */
+.install-command, .resource-page dialog textarea.install-command { width: 100%; font: 12px/1.6 var(--mono); }
 label, .prop-label { color: #526074; font-size: 12.5px; font-weight: 500; }
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
 button, .btn { border: 1px solid var(--border); background: #fff; color: var(--fg); border-radius: 999px; padding: 7px 15px; font-size: 13px; font-weight: 500; line-height: 1.5; }

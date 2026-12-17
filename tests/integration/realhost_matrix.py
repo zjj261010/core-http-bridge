@@ -2,8 +2,9 @@
 结果累积在持久目录（环境变量 RH_RESULTS 可改，默认 ~/.local/share/core-http-bridge/acceptance/realhost-matrix-results.json）。
 
 用法：/opt/core/venv/bin/python tests/integration/realhost_matrix.py <角度>   （summary 汇总；cleanup 兜底清理本脚本建的对象）
-可用角度见文末 ANGLES。注意 multihost / concurrent 两个角度是第五轮（同一台真机不得跨会话 / 同想定不得重复写）之前的写法，
-现在按设计会被拒，不再作为验收入口；第五/六轮的实测入口是 realhost_round6.py。
+可用角度见文末 ANGLES。multihost / concurrent 两角度 12-17 改写为第五轮语义的回归（R8 同想定重复写 → 建想定 400；
+同一台真机跨会话 → 第二个会话建会话前 409），不再是第五轮之前"两处都接管成功"的写法；第六轮（占用清单 / 保存提醒 / R9 /
+换网段并发 / 宿主网络重叠）的入口是 realhost_round6.py。
 写法：f-string 花括号里只放变量（本机 Python 3.10 的 f-string 对"非 ASCII + 花括号内全角字符"会误报）。
 """
 
@@ -667,76 +668,54 @@ def angle_heal():
 # ───────────── G 两台真机两条隧道 ─────────────
 
 
+def _detail_of(body):
+    """HTTPException 的 detail 可能是字符串；统一成字符串便于断言。"""
+    if isinstance(body, dict):
+        detail = body.get('detail', body.get('error', ''))
+        return detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False)
+    return '' if body is None else json.dumps(body, ensure_ascii=False)
+
+
 def angle_multihost():
-    print('\n【G 同一部署两台真机（同一物理真机，两条隧道接两台交换机）】')
+    """第五轮 R8（12-11 定稿）：同一台真机在一个想定里只能写一处——重复写法在建想定时就拒（400），
+    不建会话、不碰宿主；规则按真机地址识别，两处地址不同则放行（只建想定不部署）。"""
+    print('\n【G 同一想定重复写同一台真机（第五轮 R8：建想定时拒）】')
     nodes = [sw(1), dk(2, 'kali'), sw(3), nat(4, 'n2')]
     links = [lk(1, 0, 2, {'id': 0}, '10.90.0.3'), lk(3, 0, 4, {'id': 0}, '10.0.11.20')]
+    code, body = http(
+        'POST',
+        '/topologies',
+        {
+            'definition': {
+                'schema_version': 2,
+                'name': 'mx-multihost-dup',
+                'nodes': nodes,
+                'links': links,
+                'real_hosts': [host('rh-1', '真机A', attach=1), host('rh-2', '真机B', attach=3)],
+            }
+        },
+    )
+    detail = _detail_of(body)
+    expect(code == 400, '同一想定两处写同一台真机 → 建想定被拒（400）', 'HTTP %s' % code)
+    expect(
+        '同一台真机在一个想定里只能写一处' in detail,
+        '拒绝原因点名"同一台真机只能写一处"（含两处名称与地址）',
+        detail[:160],
+    )
     topo_id = create(
-        'mx-multihost',
+        'mx-multihost-distinct',
         nodes,
         links,
-        [host('rh-1', '真机A', attach=1), host('rh-2', '真机B', attach=3)],
-    )
-    ctx = deploy(topo_id)
-    both = states(ctx['dep'])
-    expect(
-        len(both) == 2 and all(s['ok'] and s['reachable'] for s in both),
-        '两台真机都接管成功且可达',
-        [(s['ok'], s['reachable']) for s in both],
-    )
-    first, second = both
-    expect(
-        (first['tun'], first['route_table'], first['tunnel_remote'])
-        == ('tun1', 10001, '10.250.0.2')
-        and (second['tun'], second['route_table'], second['tunnel_remote'])
-        == ('tun2', 10002, '10.250.0.6'),
-        '隧道 /30、tun 编号、策略表按序号分配',
-        '%s %s %s ｜ %s %s %s'
-        % (
-            first['tun'],
-            first['route_table'],
-            first['tunnel_remote'],
-            second['tun'],
-            second['route_table'],
-            second['tunnel_remote'],
-        ),
-    )
-    expect_fixed(ctx, first, 'kali', rounds=10)
-    expect_fixed(ctx, second, 'n2', rounds=10)
-    address = sh(
-        'ip -4 -o addr show | grep -oE "inet 10\\.250\\.0\\.[0-9]+/30" | sort | tr "\\n" " "'
+        [
+            host('rh-1', '真机A', attach=1),
+            host('rh-2', '真机B', attach=3, address='203.0.113.9'),
+        ],
     )
     expect(
-        '10.250.0.1/30' in address and '10.250.0.5/30' in address,
-        '宿主上两条隧道本端地址都在',
-        address.strip(),
+        bool(topo_id), '两处地址不同的真机 → 想定可建（规则按真机地址识别，不看条数）', topo_id[-8:]
     )
-    expect(count("ip rule show | grep -c 'lookup 1000'") == 2, '策略路由规则 2 条')
-    expect(rule_counts()[0] == 4, '转发链内 4 条放行规则（每台 2 条）', rule_counts()[0])
-    remote_addr = real('ip -4 -o addr show 2>&1 | grep " tun" | tr "\\n" ";"')
-    expect(
-        'inet 10.250.0.2 peer' in remote_addr and 'inet 10.250.0.6 peer' in remote_addr,
-        '真机上两个隧道端地址都在',
-        remote_addr.strip()[:170],
-    )
-    remote_routes = real(
-        "ip -4 route show | grep -E '^10\\.90\\.0\\.0|^10\\.0\\.11\\.0' | tr '\\n' ';'"
-    )
-    expect(
-        '10.90.0.0/24' in remote_routes and '10.0.11.0/24' in remote_routes,
-        '真机上两条回程路由都在',
-        remote_routes.strip(),
-    )
-    expect(
-        real('ping -I tun1 -c 3 -W 2 10.90.0.3 2>&1').count(' bytes from') == 3,
-        '真机经 1 号隧道 → 网段 1 节点 3/3',
-    )
-    expect(
-        real('ping -I tun2 -c 3 -W 2 10.0.11.20 2>&1').count(' bytes from') == 3,
-        '真机经 2 号隧道 → 网段 2 节点 3/3',
-    )
-    delete(ctx['sid'])
-    expect_clean('两台真机部署回收')
+    drop_topos()
+    expect_clean('本角度不建会话、不碰宿主')
 
 
 # ───────────── H 经路由器的多网段 ─────────────
@@ -977,7 +956,9 @@ def angle_restart_stopped():
 
 
 def angle_concurrent():
-    print('\n【L 同一台真机并发两个会话】')
+    """第五轮（12-11 定稿）：同一台真机不能同时出现在两个会话里——第二个会话在建会话之前就拒（409），
+    先部署的会话不受影响；停掉先占用的会话后，同一台真机才能给下一个会话用。"""
+    print('\n【L 同一台真机跨会话（第五轮：第二个会话建会话前拒）】')
     first_topo = create(
         'mx-concurrent-a', [sw(1), dk(2, 'kali')], [lk(1, 0, 2, {'id': 0}, '10.90.0.3')], [host()]
     )
@@ -988,54 +969,40 @@ def angle_concurrent():
     second_topo = create(
         'mx-concurrent-b', [sw(1), nat(2, 'nb')], [lk(1, 0, 2, {'id': 0}, '10.0.11.20')], [host()]
     )
-    ctx_b = deploy(second_topo)
-    state_b = states(ctx_b['dep'])[0]
-    note(
-        '第二个会话的接管状态（显示成功即问题：实际借用第一条隧道）',
-        'ok=%s reachable=%s tun=%s 表=%s'
-        % (state_b['ok'], state_b['reachable'], state_b['tun'], state_b['route_table']),
+    sessions_before = len(http('GET', '/api/sessions')[1] or [])
+    revision = http('GET', '/topologies/' + second_topo)[1]['data']['revision']
+    code, body = http(
+        'POST', '/topologies/' + second_topo + '/deploy', {'revision': revision, 'start': True}
     )
-    note(
-        '宿主上的 tun 设备',
-        sh("ip -o link show | grep -oE 'tun[0-9]+' | sort -u | tr '\\n' ' '").strip(),
-    )
-    ok_b, _ = ping(ctx_b['sid'], ctx_b['nodes']['nb'], lib.REMOTE, 5)
+    detail = _detail_of(body)
+    expect(code == 409, '真机已在别的会话接入 → 第二个会话部署被拒（409）', 'HTTP %s' % code)
     expect(
-        state_b['ok'] is False or ok_b == 5,
-        '第二个会话要么明确报失败，要么真能通',
-        '状态 ok=%s，实测 ping 通 %d/5' % (state_b['ok'], ok_b),
+        '同一台真机不能同时出现在两个会话里' in detail
+        and '106.14.183.121' in detail
+        and ('会话 %d' % ctx_a['sid']) in detail,
+        '拒绝原因点名真机地址与占用它的会话',
+        detail[:200],
     )
-    note(
-        '真机上是否有第二会话网段的回程路由', real("ip -4 route show | grep -c '^10\\.0\\.11\\.0'")
+    sessions_after = len(http('GET', '/api/sessions')[1] or [])
+    expect(
+        sessions_after == sessions_before,
+        '被拒的部署没有留下新会话',
+        '%d → %d' % (sessions_before, sessions_after),
     )
     ok_a, _ = ping(ctx_a['sid'], ctx_a['nodes']['kali'], lib.REMOTE, 5)
-    expect(ok_a == 5, '并发期间先部署的会话不受影响', '通 %d/5' % ok_a)
+    expect(ok_a == 5, '被拒的尝试不影响先部署的会话', '通 %d/5' % ok_a)
 
-    delete(ctx_b['sid'])
-    seconds, started = None, time.time()
-    while time.time() - started < 40:
-        if (
-            ping(ctx_a['sid'], ctx_a['nodes']['kali'], lib.REMOTE, 3)[0] == 3
-            and count('ip route show table 10001 2>/dev/null | grep -c 106.14') == 1
-        ):
-            seconds = round(time.time() - started)
-            break
-        time.sleep(3)
-    expect(seconds is not None, '删除并发会话后，先部署的会话自愈', '耗时 %s 秒' % seconds)
-    stale = real("ip -4 route show | grep -c '^10\\.0\\.11\\.0'").strip()
-    note('真机上是否残留第二会话网段的路由（应为 0）', stale)
-    if stale not in ('', '0'):
-        real('ip route del 10.0.11.0/24 2>/dev/null; true')
-        note(
-            '已清掉真机上残留的 10.0.11.0/24 路由',
-            real("ip -4 route show | grep -c '^10\\.0\\.11\\.0'").strip(),
-        )
-    note(
-        '宿主策略表 10001 的路由条数（应为 1）',
-        count('ip route show table 10001 2>/dev/null | grep -c 106.14'),
-    )
     delete(ctx_a['sid'])
-    expect_clean('并发测试回收')
+    ctx_b = deploy(second_topo)
+    state_b = states(ctx_b['dep'])[0]
+    expect(
+        state_b['ok'] and state_b['reachable'],
+        '先占用的会话停止后 → 第二个会话接管成功',
+        'ok=%s tun=%s' % (state_b['ok'], state_b['tun']),
+    )
+    expect_fixed(ctx_b, state_b, 'nb', rounds=10)
+    delete(ctx_b['sid'])
+    expect_clean('跨会话测试回收')
 
 
 # ───────────── 汇总与兜底 ─────────────

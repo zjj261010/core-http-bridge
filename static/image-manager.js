@@ -210,7 +210,10 @@
       ]));
       P.replace(area,el('h2',{},'导入任务'),jobBatch.bar(renderJobs),imports,el('h2',{},'完整包导出任务'),exported);
     };
-    renderJobs();
+    // 轮询不整块重建：任务数据没变就不重绘（此前轮询每 2s 把整块换成新节点，悬停态 / 文字选中 / 焦点都被清一次）；
+    // 焦点还在任务区里（键盘操作中、刚点过勾选框）时也先不重绘，等下一拍——没重绘就不记签名，数据变了迟早会画上去
+    const signature=JSON.stringify([jobs,exports]);
+    if(signature!==area.dataset.signature&&!area.contains(document.activeElement)){area.dataset.signature=signature;renderJobs();}
     const importing=jobs.some(job=>['queued','running'].includes(job.status));
     if(area.dataset.importing==='true' && !importing){
       const data=await api('/targets');

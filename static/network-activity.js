@@ -190,7 +190,7 @@ const NetworkActivity = (() => {
     const probe = select([['','全部探针'], ...probeChoices.map(item => [item.id,item.name])], '', () => {});
     const rows = el('div'), message = el('div', {role:'status'});
     const csv = el('a', {class:'btn',href:url + '.csv'}, '导出筛选结果');
-    let filters = new URLSearchParams(), pages = [null], fetching = false, version = 0;
+    let filters = new URLSearchParams(), pages = [null], fetching = false, version = 0, lastRows = '';
     const apply = button('查询告警', async () => {
       filters = new URLSearchParams();
       if (search.value.trim()) filters.set('search',search.value.trim());
@@ -214,12 +214,17 @@ const NetworkActivity = (() => {
         const next = button('下一页', () => {pages.push(data.next_before_id);return refresh(true);});
         back.disabled = pages.length === 1;
         next.disabled = !data.next_before_id;
-        rows.replaceChildren(
-          table(['时间','规则','来源 → 目标','探针'],data.items.map(({ts,detail}) => [ts,
-            el('div',{},el('span',{},detail.msg || '规则命中'),el('small',{class:'muted'},detail.rule)),
-            (detail.src_ap || '—') + ' → ' + (detail.dst_ap || '—'),
-            detail.probe + ' · ' + detail.interface])),
-          el('div',{class:'actions'},back,el('span',{},'第 ' + pages.length + ' 页'),next));
+        // 告警列表没变就不整表重画（探针活跃时每 2s tick 一次，此前每次都重建表格与分页按钮）
+        const signature = JSON.stringify([data.items,data.next_before_id]);
+        if (signature !== lastRows) {
+          lastRows = signature;
+          rows.replaceChildren(
+            table(['时间','规则','来源 → 目标','探针'],data.items.map(({ts,detail}) => [ts,
+              el('div',{},el('span',{},detail.msg || '规则命中'),el('small',{class:'muted'},detail.rule)),
+              (detail.src_ap || '—') + ' → ' + (detail.dst_ap || '—'),
+              detail.probe + ' · ' + detail.interface])),
+            el('div',{class:'actions'},back,el('span',{},'第 ' + pages.length + ' 页'),next));
+        }
         rows.removeAttribute('aria-busy');
         message.textContent = '';
         message.className = '';
@@ -246,7 +251,7 @@ const NetworkActivity = (() => {
     const url = '/deployments/' + encodeURIComponent(deploymentId) + '/network-activity';
     const header = el('div'), tasks = el('div'), alerts = el('div');
     let selected = '', offset = 0, stopped = false, fetching = false, version = 0;
-    let current = '', alertView, lastHeader = '', lastTasks = '';
+    let current = '', alertView, lastHeader = '', lastTasks = '', metricCells = null;
     area.replaceChildren(header,tasks,alerts);
     function render(data) {
       const run = data.run;
@@ -271,14 +276,18 @@ const NetworkActivity = (() => {
       }
       const name = id => run.node_names?.[String(id)] || '节点 ' + id;
       const items = Object.values(run.items);
-      const taskState = JSON.stringify([run.run_id,items]);
+      // 结构状态不含每拍都在变的指标：没变就不重建表，只就地改「实际数据」单元格——
+      // 此前指标串进摘要，背景流量跑着时每 2s 整块重建，「停止任务」按钮在光标下被换掉
+      const taskState = JSON.stringify([run.run_id,items.map(({metrics, ...rest}) => rest)]);
       if (taskState !== lastTasks) {
         lastTasks = taskState;
-        const trafficRows = [], probeRows = [];
+        metricCells = new Map();
+        const trafficRows = [], probeRows = [], trafficIds = [], probeIds = [];
         for (const item of items) {
           const status = el('div',{},states[item.status] || item.status,
             item.error ? el('small',{class:'muted'},item.error) : null);
           if (item.kind === 'traffic') {
+            trafficIds.push(item.id);
             const target = item.endpoint ? name(item.target_id) + '（' + item.endpoint + '）' : name(item.target_id);
             const rate = item.rate + (item.protocol === 'http' ? ' 请求/秒' : ' bit/s');
             trafficRows.push([item.name,item.protocol.toUpperCase(),name(item.source_id) + ' → ' + target,
@@ -287,6 +296,7 @@ const NetworkActivity = (() => {
                 await refresh(true);
               }) : '—']);
           } else {
+            probeIds.push(item.id);
             probeRows.push([item.name,name(item.node_id) + (item.interface ? ' · ' + item.interface : ''),
               el('span',{title:item.rules_sha256},item.ruleset_name || ruleName(item.ruleset)),status,metrics(item)]);
           }
@@ -294,14 +304,22 @@ const NetworkActivity = (() => {
         tasks.replaceChildren(el('h3',{},'背景流量'),
           table(['任务','协议','源 → 目标','设定速率','状态','实际数据','操作'],trafficRows),
           el('h3',{},'Snort 探针'),table(['探针','监听接口','规则集','状态','计数'],probeRows));
+        // 记住每个任务的指标单元格（流量表第 6 列、探针表第 5 列），之后只改它的文字
+        const tables = tasks.querySelectorAll('tbody');
+        if (trafficRows.length) trafficIds.forEach((id, index) => metricCells.set(id, tables[0].rows[index].cells[5]));
+        if (probeRows.length) probeIds.forEach((id, index) => metricCells.set(id, tables[1].rows[index].cells[4]));
       }
       if (current !== run.run_id) {
         alertView?.close();
         current = run.run_id;
         alertView = alertPanel(url + '/' + encodeURIComponent(current) + '/alerts',run);
         alerts.replaceChildren(alertView.panel);
-      } else if (!offset && !selected && items.some(item => item.kind === 'probe' && active.has(item.status))) {
-        alertView.tick();
+      } else {
+        for (const item of items) {
+          const cell = metricCells?.get(item.id);
+          if (cell) { const text = metrics(item); if (cell.textContent !== text) cell.textContent = text; }
+        }
+        if (!offset && !selected && items.some(item => item.kind === 'probe' && active.has(item.status))) alertView.tick();
       }
     }
     function changePage(delta) {

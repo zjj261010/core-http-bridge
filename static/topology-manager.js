@@ -61,10 +61,13 @@
   // 真机接入（docs/真机接入拓扑-开发方案.md）：real_hosts 是想定的独立段，不是 CORE 节点——
   // 永不参与建会话/ID 分配/连线校验（那些走 allNodes()），只在画布上以"外部节点"呈现（canvasNodes()）。
   const realHosts = () => definition?.real_hosts || [];
-  const realHostViews = () => realHosts().map(host => ({...host, id: 'rh-' + host.id, _real: true, type: 'real_host'}));
+  // 画布视图 id：想定里的真机 id 本来就是 rh-N（addRealHost 这么发号，后端与实测脚本都按这个形态），
+  // 这里只在缺前缀时补——此前无条件再拼一层，节点 data-node-id 成了 rh-rh-1（12-16 走查发现）
+  const realHostViewId = host => String(host.id || '').startsWith('rh-') ? String(host.id) : 'rh-' + host.id;
+  const realHostViews = () => realHosts().map(host => ({...host, id: realHostViewId(host), _real: true, type: 'real_host'}));
   const canvasNodes = () => [...allNodes(), ...realHostViews()];
   const isRealHost = node => !!node?._real;
-  const realHostSource = node => realHosts().find(host => 'rh-' + host.id === node?.id);
+  const realHostSource = node => realHosts().find(host => realHostViewId(host) === node?.id);
   // 切到路由模式时定义里不能带凭据（路由模式不用），但用户切回隧道时要把原选择还回去——寄存在编辑会话内存里，
   // 不进定义/导出。此前只是不刷新下拉（界面仍显示已选），定义里其实已经没了，整页重绘后选择悄悄消失、保存后部署缺凭据
   const parkedCredentials = new Map();   // 真机 id -> 切到路由模式前选的凭据名
@@ -904,7 +907,7 @@
       });
       // 真机 → attach 交换机的接管示意（虚线、只读）：表达"真机流量从此接入"，不是 CORE 链路
       for (const host of realHosts()) {
-        const a = byId.get('rh-' + host.id), b = byId.get(host.attach_node);
+        const a = byId.get(realHostViewId(host)), b = byId.get(host.attach_node);
         if (!a || !b) continue;
         const line = document.createElementNS(svg.namespaceURI, 'line');
         for (const [key, value] of Object.entries({x1:a.x + 65, y1:a.y + 29, x2:b.x + 65, y2:b.y + 29,
@@ -1142,7 +1145,7 @@
       }
     }
     definition.real_hosts.push(host);
-    selected = 'rh-' + id; selectedLink = null; changed(); render();
+    selected = realHostViewId(host); selectedLink = null; changed(); render();
     app.querySelector('.topology-canvas .canvas-node.real-host.selected')?.scrollIntoView({block:'nearest', inline:'nearest'});
   }
   async function showCredentials(onChanged = null) {
@@ -1200,6 +1203,8 @@
         el('p', {class:'muted'}, '私钥只存在平台宿主。生成后点「查看公钥」拿安装命令，到真机上以 root 执行一次。'),
         el('div', {class:'form-grid'}, field('凭据名', name), field('真机地址（备注）', address)),
         el('div', {class:'actions'}, button('生成新凭据', async () => {
+          // 本地先拦空名（与方式 A 一致）：此前空名直接发请求，靠后端 400 报错，提示慢且不聚焦到输入框
+          if (!name.value.trim()) {P.localMessage(feedback, '请填凭据名（如 rh-kali-01）。', true); name.focus(); return;}
           try {
             const created = await api('/realhosts/credentials', 'POST', {name:name.value.trim(), address:address.value.trim()});
             P.localMessage(feedback, '已生成凭据「' + created.name + '」，点「查看公钥」获取安装命令。');
@@ -1236,7 +1241,7 @@
     function showKey(item) {
       const area = el('div');
       const popup = P.modal('公钥与安装命令', area, [], () => {});
-      const box = el('textarea', {readonly:true, rows:3, style:'width:100%;font-family:monospace;font-size:12px'}, item.install_command);
+      const box = el('textarea', {readonly:true, rows:3, class:'install-command'}, item.install_command);
       const copy = async () => {
         try {
           if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(item.install_command); }

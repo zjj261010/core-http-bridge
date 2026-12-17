@@ -37,7 +37,7 @@ body{background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,"S
 table{width:100%;border-collapse:collapse}
 th{background:var(--bg3);padding:8px 10px;text-align:left;font-size:11.5px;color:var(--fg2);font-weight:600;white-space:nowrap}
 td{padding:8px 10px;border-top:1px solid var(--bg3);font-size:12.5px}
-.runtime-name{display:block;font-size:10px;color:var(--fg2);overflow-wrap:anywhere}.mono{font-family:Consolas,monospace;font-size:12px}
+.runtime-name{display:block;font-size:10px;color:var(--fg2);overflow-wrap:anywhere}.drills{font-size:11px}.mono{font-family:Consolas,monospace;font-size:12px}
 .tag{display:inline-block;padding:1px 8px;border-radius:8px;font-size:11px;font-weight:600}
 .tag.core{background:#052e16;color:#4ade80;border:1px solid #14532d}
 .tag.st{background:#1e3a8a;color:#93c5fd;border:1px solid #1e40af}
@@ -51,12 +51,12 @@ td{padding:8px 10px;border-top:1px solid var(--bg3);font-size:12.5px}
 .controls{display:flex;gap:8px;align-items:center}
 .controls button.on{background:var(--accent);color:#fff;border-color:var(--accent)}
 </style>
-<link rel="stylesheet" href="/static/workbench.css?v=20261215-3">
+<link rel="stylesheet" href="/static/workbench.css?v=20261217-1">
 <link rel="stylesheet" href="/static/resource-editor.css?v=20261215-2">
 <script>if(window.self!==window.top)document.documentElement.classList.add('embedded');</script>
-<script src="/static/platform-ui.js?v=20261215-2"></script>
+<script src="/static/platform-ui.js?v=20261217-1"></script>
 <script src="/static/monitor-context.js?v=20261201-1"></script>
-<script src="/static/network-activity.js?v=20261201-1"></script>
+<script src="/static/network-activity.js?v=20261217-1"></script>
 <script defer src="/static/workbench.js?v=20261201-1"></script>
 </head>
 <body class="bridge-page">
@@ -203,21 +203,35 @@ async function pollHost() {
   } catch (e) { console.error(e); }
 }
 
-function tbl(items, deep) {
-  if (!items.length) return '<div class="empty">无容器</div>';
-  return '<table><thead><tr><th>名称</th><th>镜像</th><th>状态</th>'
-    + (deep ? '<th>所属演练</th><th>CPU</th><th>内存</th><th>网络 IO</th>' : '')
-    + '</tr></thead><tbody>'
-    + items.map(function(c) {
-        var st = c.stats, display = deep ? MonitorContext.containerName(c.name,c.drills) : c.name;
-        return '<tr><td class="mono">' + esc(display) + (display!==c.name?'<small class="runtime-name">运行名：'+esc(c.name)+'</small>':'') + '</td><td class="mono">' + esc(c.image) + '</td>'
-          + '<td>' + esc(c.status) + '</td>'
-          + (deep ? '<td class="mono" style="font-size:11px">' + esc((c.drills || []).join(', ') || '—') + '</td>'
-          + '<td class="mono">' + esc(st ? st.cpu : '—') + '</td>'
-          + '<td class="mono">' + esc(st ? st.mem_usage + ' (' + st.mem_pct + ')' : '—') + '</td>'
-          + '<td class="mono">' + esc(st ? st.net_io : '—') + '</td>' : '')
-          + '</tr>';
-      }).join('') + '</tbody></table>';
+// 容器三组表：轮询（3s）不整表重建——表头只在建表时写一次，表体按容器名就地更新（行元素复用，单元格变了才写）；
+// 此前每拍 innerHTML 整表重写，有容器时文字选中 / 悬停态每 3 秒被清一次（与容器页 12-15 修的是同一类问题）
+function groupCells(c, deep) {
+  var st = c.stats, display = deep ? MonitorContext.containerName(c.name, c.drills) : c.name;
+  var cells = [
+    esc(display) + (display !== c.name ? '<small class="runtime-name">运行名：' + esc(c.name) + '</small>' : ''),
+    esc(c.image), esc(c.status),
+  ];
+  if (deep) cells.push(
+    esc((c.drills || []).join(', ') || '—'),
+    esc(st ? st.cpu : '—'),
+    esc(st ? st.mem_usage + ' (' + st.mem_pct + ')' : '—'),
+    esc(st ? st.net_io : '—'));
+  return cells;
+}
+var GROUP_HEADS = ['名称', '镜像', '状态', '所属演练', 'CPU', '内存', '网络 IO'];
+var GROUP_ATTRS = [' class="mono"', ' class="mono"', '', ' class="mono drills"', ' class="mono"', ' class="mono"', ' class="mono"'];
+function renderGroup(host, items, deep) {
+  if (!items.length) {
+    if (host.dataset.mode !== 'empty') { host.innerHTML = '<div class="empty">无容器</div>'; host.dataset.mode = 'empty'; }
+    return;
+  }
+  if (host.dataset.mode !== 'table' || host.dataset.deep !== String(deep)) {
+    host.innerHTML = '<table><thead><tr>' + GROUP_HEADS.slice(0, deep ? 7 : 3).map(function(h) { return '<th>' + h + '</th>'; }).join('')
+      + '</tr></thead><tbody></tbody></table>';
+    host.dataset.mode = 'table'; host.dataset.deep = String(deep);
+  }
+  Platform.keyedRows(host.querySelector('tbody'), items, function(c) { return c.name; }, function(c) { return groupCells(c, deep); },
+    deep ? GROUP_ATTRS : GROUP_ATTRS.slice(0, 3));
 }
 
 // ── 历史指标（platform.db）──
@@ -225,11 +239,9 @@ async function loadDrillOptions() {
   try {
     var r = await fetch('/drills?display_names=true');
     var drills = (await r.json()).data || [];
-    var opts = '<option value="">选择运行记录…</option>' + drills.map(function(d) {
-      return '<option value="' + esc(d.drill_id) + '">' + esc(MonitorContext.historyLabel(d)) + '</option>';
-    }).join('');
     const previous=$('histDrill').value;
-    $('histDrill').innerHTML = opts;
+    // 选项没变就不动 DOM（30s 刷新不再重写下拉、不会把展开的列表关掉）
+    Platform.syncSelect($('histDrill'), [['', '选择运行记录…']].concat(drills.map(function(d) { return [d.drill_id, MonitorContext.historyLabel(d)]; })));
     if([...$('histDrill').options].some(o=>o.value===previous))$('histDrill').value=previous;
   } catch (e) { console.error(e); }
 }
@@ -266,9 +278,9 @@ async function pollContainers() {
   try {
     var r = await fetch('/monitor/containers');
     var g = (await r.json()).data.groups;
-    $('coreTbl').innerHTML = tbl(g.core, true);
-    $('stTbl').innerHTML = tbl(g.standalone, false);
-    $('otTbl').innerHTML = tbl(g.others, false);
+    renderGroup($('coreTbl'), g.core, true);
+    renderGroup($('stTbl'), g.standalone, false);
+    renderGroup($('otTbl'), g.others, false);
   } catch (e) { console.error(e); }
 }
 
@@ -276,7 +288,7 @@ async function pollContainers() {
 async function loadSessions() {
   const previous=MonitorContext.selected;
   const options=MonitorContext.sessions;
-  $('sessSel').innerHTML='<option value="">选择拓扑会话…</option>'+options.map(s=>'<option value="'+s.id+'">'+esc(MonitorContext.sessionLabel(s))+'</option>').join('');
+  Platform.syncSelect($('sessSel'),[['','选择拓扑会话…']].concat(options.map(s=>[String(s.id),MonitorContext.sessionLabel(s)])));
   if(previous && MonitorContext.matches(previous,MonitorContext.session(previous.sid)))$('sessSel').value=String(previous.sid);
   else if(previous){closeStreams();MonitorContext.select('');$('contextMessage').textContent='此前会话已结束或身份变化，请重新选择。';}
 }
@@ -297,8 +309,8 @@ async function loadNetworkDeployments(offset, inherit=false) {
     const live = MonitorContext.run(MonitorContext.selected?.drill_id);
     const items = history.items;
     if (inherit && live?.has_network_activity && !items.some(row => row.deployment_id === live.deployment_id)) items.unshift(live);
-    network.replaceChildren(new Option('选择运行记录…',''), ...items.map(run =>
-      new Option(run.display_name + ' · ' + (run.created_at || '—'), run.deployment_id)));
+    Platform.syncSelect(network, [['', '选择运行记录…']].concat(items.map(run =>
+      [run.deployment_id, run.display_name + ' · ' + (run.created_at || '—')])));
     network.value = items.some(run => run.deployment_id === previous) ? previous :
       inherit && live && items.some(run => run.deployment_id === live.deployment_id) ? live.deployment_id : '';
     if (previous !== network.value || inherit) openNetworkRuntime();

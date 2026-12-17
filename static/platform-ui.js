@@ -42,6 +42,52 @@ window.Platform = (() => {
     } catch {return null;}
   }
   function replace(node, ...children) {node.replaceChildren(...children.flat(Infinity).filter(child => child !== null && child !== undefined && child !== false));}
+  // 轮询列表"不整表重建"口径的通用件（容器页 2026-12-15 首做，12-17 抽出来给监测页用）：
+  // keyedRows——表体按键就地更新：行元素按键复用，单元格内容变了才写；新键建行、消失的键删行、按接口顺序就位。
+  //   attrs 是每列 <td> 的属性串（如 ' class="mono"'）；返回 键 → <tr> 的 Map（也挂在 tbody._keyedRows 上）。
+  // syncSelect——下拉选项就地同步：值 + 文字都没变就一个节点都不动（返回 false）；变了才增删改并按给定顺序就位；
+  //   下拉正被操作（有焦点）时这一轮不动，免得把展开的列表关掉。
+  function keyedRows(tbody, items, keyOf, cellsOf, attrs = []) {
+    const rows = tbody._keyedRows || (tbody._keyedRows = new Map());
+    const keys = new Set(items.map(keyOf));
+    // ① 先删不再有的行；② 新键建行（先不入 DOM）、旧键就地更新单元格；③ 按新顺序逐行放到上一行的后面——
+    //   相对顺序没变的行不会被移动（先删后插也让"中间插一行"不再牵动后面的行）
+    rows.forEach((tr, key) => { if (!keys.has(key)) { tr.remove(); rows.delete(key); } });
+    items.forEach(item => {
+      const key = keyOf(item), cells = cellsOf(item);
+      let tr = rows.get(key);
+      if (!tr) {
+        tr = document.createElement('tr');
+        tr.innerHTML = cells.map((cell, k) => '<td' + (attrs[k] || '') + '>' + cell + '</td>').join('');
+        rows.set(key, tr);
+      } else cells.forEach((cell, k) => { if (tr.cells[k] && tr.cells[k].innerHTML !== cell) tr.cells[k].innerHTML = cell; });
+    });
+    let anchor = null;
+    items.forEach(item => {
+      const tr = rows.get(keyOf(item));
+      const place = anchor ? anchor.nextSibling : tbody.rows[0];
+      if (place !== tr) tbody.insertBefore(tr, place || null);
+      anchor = tr;
+    });
+    return rows;
+  }
+  function syncSelect(select, options) {
+    const current = Array.from(select.options);
+    const same = current.length === options.length && options.every(([value, text], index) => current[index].value === value && current[index].textContent === text);
+    if (same || document.activeElement === select) return false;
+    const wanted = new Set(options.map(([value]) => value));
+    current.forEach(option => { if (!wanted.has(option.value)) option.remove(); });
+    let anchor = null;
+    options.forEach(([value, text]) => {
+      let option = Array.from(select.options).find(item => item.value === value);
+      if (!option) { option = document.createElement('option'); option.value = value; option.textContent = text; }
+      else if (option.textContent !== text) option.textContent = text;
+      const place = anchor ? anchor.nextSibling : select.firstChild;
+      if (place !== option) select.insertBefore(option, place);
+      anchor = option;
+    });
+    return true;
+  }
   function bytes(value) {
     if (!Number.isFinite(value) || value < 0) return '暂不可用';
     const units = ['B','KiB','MiB','GiB','TiB']; let index = 0;
@@ -259,5 +305,5 @@ window.Platform = (() => {
     open.forEach(box => { box.open = false; });
     open[0].querySelector('summary')?.focus();   // 键盘用户关掉菜单后焦点回到触发按钮
   });
-  return {clone,el,api,button,field,input,select,checkbox,table,notice,localMessage,modal,fields,download,downloadConfig,ports,keyValues,navigation,errorText,describe,describeText,guardNavigation,workspaceContext,replace,bytes,batchDeleter,menu};
+  return {clone,el,api,button,field,input,select,checkbox,table,notice,localMessage,modal,fields,download,downloadConfig,ports,keyValues,navigation,errorText,describe,describeText,guardNavigation,workspaceContext,replace,keyedRows,syncSelect,bytes,batchDeleter,menu};
 })();

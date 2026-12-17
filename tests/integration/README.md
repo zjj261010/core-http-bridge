@@ -108,14 +108,37 @@ python3 scripts/dev-tools.py browser --run-dir "$CORE_BRIDGE_RUN_DIR" --url http
 /opt/core/venv/bin/python tests/integration/container_busy_probe.py
 ```
 
+## 其余轮询列表的「不整表重建」复查（只读，2026-12-17）
+
+`polling_lists_probe.cjs` 照容器页 12-15 的口径查其余带轮询的列表，全部只允许 GET；现网没有容器 / 进行中任务时用 `page.route` 在浏览器侧把
+`GET /monitor/containers`、`/jobs`、`/image-services/exports`、`/deployment-history`、`network-activity/batches|alerts` 换成固定假数据（不写后端）。
+断言：监测页三个下拉（30s 刷新）选项未变 → 零 DOM 变动；三张容器表（3s）集合不变 → 表体零增删、行节点身份保持、指标只改单元格文字，
+集合一删一增 → 恰两条记录其余行不移动；镜像页导入任务区数据未变 → 零变动、阶段变化 → 恰重绘一次；运行面板（2s）指标每拍变 → 任务表不重建、
+「停止任务」仍是原节点，告警没变不重画、多一条重画一次，任务状态变化才重建。通用件 `Platform.keyedRows / syncSelect`（platform-ui.js），
+容器页自己的那份实现（含复选框属性同步）暂未并入。
+
+```bash
+CORE_BRIDGE_RUN_DIR=$(python3 scripts/dev-tools.py new-run polling-lists) && mkdir -p "$CORE_BRIDGE_RUN_DIR"
+python3 scripts/dev-tools.py browser --run-dir "$CORE_BRIDGE_RUN_DIR" --url http://127.0.0.1:8080 tests/e2e/polling_lists_probe.cjs
+```
+
+`realhost_panel_check.cjs` 是真机接入面板的只读走查（12-16 首做于验收目录，12-17 入库）：新建拓扑（不保存）→ 添加真机 → 节点 id 单前缀 `rh-1`、落点在视野内、
+真实点击可选中 → 凭据 / 模式切换不丢凭据 → 设置弹窗「生成新凭据」空名本地拦截（不发请求、聚焦凭据名）→「查看公钥」文本框样式来自 `.install-command`
+（无内联样式；等宽 12px——resource-editor.css 的 `.resource-page :is(…,textarea){font:inherit}` 特异性 0,2,1 且在后，样式表里的覆盖要写到 0,2,2）。
+全程零写请求，结果 `realhost-panel.json` + 四张截图。
+
+```bash
+python3 scripts/dev-tools.py browser --run-dir "$CORE_BRIDGE_RUN_DIR" --url http://127.0.0.1:8080 tests/e2e/realhost_panel_check.cjs
+```
+
 ## 真机接入运行态矩阵（2026-12-11 起，12-17 入库）
 
 `realhost_matrix.py`（公共函数在 `realhost_e2e_lib.py`）与 `realhost_round6.py` 会**真实接管真机**（SSH 隧道 + 宿主路由 / 邻居项），所以是本目录里唯一按设计指向**生产 8080** 的入口（`BRIDGE_URL` 可改）：隧道与网关落在宿主网络栈上，专用 daemon 环境复现不了。它们只建自己的会话（用完即 `cleanup`），会在宿主上短暂出现 `tunN` 与临时 netns / 网卡（round6 结束时清理）；只在授权批次运行，不自动循环。状态文件与结果默认落在 `~/.local/share/core-http-bridge/acceptance/`（`RH_STATE` / `RH_RESULTS` 可改）；`realhost_e2e_lib.TOPO` 是本机平台里「新拓扑」记录的 ID，换环境先核对。
 
 ```bash
-/opt/core/venv/bin/python tests/integration/realhost_matrix.py <角度>      # validate / planning / hub / multinode / lifecycle / heal / multisubnet / failure / routed / restart-stopped（文末 ANGLES）
+/opt/core/venv/bin/python tests/integration/realhost_matrix.py <角度>      # validate / planning / hub / multinode / lifecycle / heal / multisubnet / failure / routed / restart-stopped / multihost / concurrent（文末 ANGLES）
 /opt/core/venv/bin/python tests/integration/realhost_matrix.py summary      # 汇总累计结果；cleanup 兜底清理本脚本建的对象
 /opt/core/venv/bin/python tests/integration/realhost_round6.py              # 第六轮：占用清单 / 保存提醒 / R9 / 换网段并发 / 宿主网络重叠预检
 ```
 
-`multihost` / `concurrent` 两个角度是第五轮之前的写法，现在按设计会被拒（同一台真机不得跨会话、同想定不得重复写），保留只为追溯，不作验收入口。12-16 的真实接管五角度 75 项复验（61 通过 / 14 观察 / 0 失败）就是用这套脚本跑的。
+`multihost`（R8：同一想定两处写同一台真机 → 建想定 400；两处地址不同则放行，只建想定不部署）与 `concurrent`（同一台真机跨会话：第二个会话建会话前 409、先部署的不受影响、停掉后下一个会话才能接管）在 12-17 改写为第五轮语义的回归——此前是"两处都接管成功"的旧写法，按现行设计必被拒。`concurrent` 会真实接管两次（A → 拒 B → 停 A → B）。12-16 的真实接管五角度 75 项复验（61 通过 / 14 观察 / 0 失败）就是用这套脚本跑的。

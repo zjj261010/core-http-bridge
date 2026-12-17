@@ -102,7 +102,7 @@ import vm from 'vm';
 const managerSrc = readFileSync('/opt/core-http-bridge/static/topology-manager.js', 'utf-8');
 if (!managerSrc.trimEnd().endsWith('})();')) throw Error('topology-manager.js 尾部结构变化');
 const hooked = managerSrc.trimEnd().slice(0, -'})();'.length) +
-  'window.__test={setDefinition,allNodes,canvasNodes,realHosts,isRealHost,realHostSource,addRealHost,removeNode,realHostInspector,nodeKind,canvas,render,showCredentials,save,accessNotes,accessText,accessing:TopologyAddressing,setReserved:entries=>{reservedEntries=entries;},definition:()=>definition};})();';
+  'window.__test={setDefinition,allNodes,canvasNodes,realHosts,isRealHost,realHostSource,realHostViewId,addRealHost,removeNode,realHostInspector,nodeKind,canvas,render,showCredentials,save,accessNotes,accessText,accessing:TopologyAddressing,setReserved:entries=>{reservedEntries=entries;},definition:()=>definition};})();';
 const bundle = ['platform-ui.js', 'native-services.js', 'network-activity.js', 'topology-addressing.js']
   .map(file => readFileSync('/opt/core-http-bridge/static/' + file, 'utf-8')).join('\n;\n') + '\n;\n' + hooked;
 vm.runInThisContext(bundle, {filename: 'topologies.bundle.js'});
@@ -150,7 +150,8 @@ check('画布节点含真机视图，但 allNodes() 不含（ID 分配/连线校
   assert(T.canvasNodes().length === 3, 'canvasNodes 应含 3 个（2 CORE + 1 真机）');
   assert(T.allNodes().every(node => Number.isInteger(node.id)), 'allNodes 里混入了非数字 id');
   const view = T.canvasNodes().find(node => T.isRealHost(node));
-  assert(view.id === 'rh-rh-1' && view.type === 'real_host', '真机视图 id/type 不对: ' + view.id);
+  assert(view.id === 'rh-1' && view.type === 'real_host', '真机视图 id/type 不对（想定 id 已是 rh-1，不得再拼一层）: ' + view.id);
+  assert(T.realHostViewId({id: 7}) === 'rh-7' && T.realHostViewId({id: 'rh-7'}) === 'rh-7', 'realHostViewId 只在缺前缀时补');
   // normalize() 深拷贝了 definition——"源对象"指 definition.real_hosts 里的那份（拖动写回的目标）
   assert(T.realHostSource(view) === T.realHosts()[0], 'realHostSource 未指回 definition.real_hosts 源对象');
   assert(T.realHostSource(view) !== REAL_HOSTS[0], 'normalize 应深拷贝，不应引用原始入参');
@@ -456,7 +457,7 @@ check('无真机的想定：零真机渲染、无接管示意', () => {
   assert.deepEqual(T.realHosts().map(h => h.id), ['rh-1', 'rh-2']);
   // 选中 rh-1 并点击「移除真机」
   const rh1Btn = findAll(document.getElementById('app'), node => node.tag === 'button' &&
-    String(node.className).includes('real-host') && node._attrs?.['data-node-id'] === 'rh-rh-1')[0];
+    String(node.className).includes('real-host') && node._attrs?.['data-node-id'] === 'rh-1')[0];
   rh1Btn.click();
   const removeBtn = findAll(document.getElementById('app'), node => node.tag === 'button' && btnText(node) === '移除真机')[0];
   removeBtn.click();
