@@ -140,9 +140,11 @@
       // 同一镜像可能挂新旧两份清单（legacy 无 catalog）：有 applied 版本的候选优先，默认落最新 applied 修订
       let pick = null;
       for (const item of ordered) {
-        // 全面新版（2026-12-02 定稿）：legacy 修订不再出现在候选与修订下拉里
+        // 全面新版（2026-12-02 定稿）：legacy 修订不出现在候选里。
+        // pending 修订不再静默滤掉（2026-12-23 inn 复盘：修订已发布未激活时用户看不见，
+        // 模板默默绑旧修订）——照常列出并标「待生效」，绑定前给引导。
         const vs = (await api('/versions/target/' + encodeURIComponent(item.name))).filter(v =>
-          v.activation_state !== 'pending' && v.activation_state !== 'legacy' && matchesImage(v));
+          v.activation_state !== 'legacy' && matchesImage(v));
         if (!vs.length) continue;
         const hasApplied = vs.some(v => v.activation_state === 'applied');
         if (!pick || (hasApplied && !pick.hasApplied)) pick = { item, versions: vs, hasApplied };
@@ -158,16 +160,35 @@
       const appliedVersions = versions.filter(v => v.activation_state === 'applied');
       target = (version ? versions.find(v => v.version === Number(version)) : null) || appliedVersions[0] || versions[0];
       work.target_name = candidate.name; work.target_version = target.version;
-      bound.append(field('镜像配置修订', select(versions.map(v => [String(v.version), '修订 ' + v.version]), String(target.version), guarded(async value => {
+      bound.append(field('镜像配置修订', select(versions.map(v => [String(v.version), '修订 ' + v.version + (v.activation_state === 'pending' ? '（待生效）' : '')]), String(target.version), guarded(async value => {
         version = Number(value); selection = {}; await bind();
       }))));
+      const pendingVersions = versions.filter(v => v.activation_state === 'pending');
+      if (pendingVersions.length) {
+        bound.append(el('p', {class: 'notice'}, '⚠ 已发布待生效的修订：' + pendingVersions.map(v => v.version).join('、')
+          + (target.activation_state === 'pending'
+            ? '。当前选中修订未生效——请到「镜像管理」打开该镜像详情，点「确认保存并生效」后再绑定模板。'
+            : '。模板默认仍使用已生效的修订 ' + target.version + '；如需改用新清单，请到「镜像管理」该镜像详情点「确认保存并生效」。')));
+      }
       if(!target.catalog){servicesArea.append(el('p',{class:'notice'},'此镜像仍使用旧服务定义。请在镜像详情中确认新服务清单后，再新建或升级模板。原有模板与部署继续使用原实现。'));return;}
       if(!work.service_selection&&original){const old=new Set((original.services||[]).map(s=>s.name));selection={};for(const service of target.catalog.services)for(const mode of service.modes)if(old.has('imgmode-'+service.id+'-'+mode.id)||mode.implementation&&old.has(mode.implementation))selection[service.id]=mode.id;}
       renderServices();
     }
     async function validate(){if(!target?.catalog)return;const token=++validationToken;try{const result=await api('/image-services/'+(target.catalog.catalog_id||'template')+'/validate','POST',{services:target.catalog.services,selection});if(token!==validationToken||!modal.dialog.open)return;const errors=result.errors||[],warnings=result.warnings||[];P.localMessage(message,(errors.length?errors.join('；'):'启用组合检查通过')+(warnings.length?'。'+warnings.join('；'):''),!!errors.length);}catch(error){if(token===validationToken)P.localMessage(message,error.message,true);}}
 
-    function renderServices(){const controls=target.catalog.services.map(service=>{const enabled=!!selection[service.id],mode=select([['','请选择模式'],...service.modes.map(m=>[m.id,m.name])],selection[service.id]||'',value=>{selection[service.id]=value||'__choose__';validate();});mode.disabled=!enabled;return [checkbox(enabled,value=>{if(value)selection[service.id]=service.modes.find(m=>m.default)?.id||'__choose__';else delete selection[service.id];renderServices();validate();}),service.name,mode,'当前镜像'];});servicesArea.replaceChildren(el('h3',{},'模板默认服务'),table(['启用','服务','启动模式','来源'],controls));validate();}
+    function renderServices(){
+      /* 声明对齐（2026-12-23 inn 复盘）：面板只列清单声明引用的条目——编目里的历史残留
+       * 折叠进「未声明条目」，默认收起，数据不动、语义不再骗人。无声明时保持全列（兼容旧形态）。 */
+      const declared=new Set(((target.manifest||{}).services||[]).map(s=>s.service_id).filter(Boolean));
+      const listed=declared.size?target.catalog.services.filter(s=>declared.has(s.id)):target.catalog.services;
+      const extra=declared.size?target.catalog.services.filter(s=>!declared.has(s.id)):[];
+      const controls=listed.map(service=>{const enabled=!!selection[service.id],mode=select([['','请选择模式'],...service.modes.map(m=>[m.id,m.name])],selection[service.id]||'',value=>{selection[service.id]=value||'__choose__';validate();});mode.disabled=!enabled;return [checkbox(enabled,value=>{if(value)selection[service.id]=service.modes.find(m=>m.default)?.id||'__choose__';else delete selection[service.id];renderServices();validate();}),service.name,mode,'当前镜像'];});
+      const children=[el('h3',{},'模板默认服务'),table(['启用','服务','启动模式','来源'],controls)];
+      if(extra.length)children.push(el('details',{class:'muted'},el('summary',{},'未声明条目（'+extra.length+'）——历史编目残留，模板不使用'),
+        el('ul',{},extra.map(s=>el('li',{},(s.name||'未命名服务')+(selection[s.id]?'（已启用；建议到镜像详情清理声明）':''))))));
+      servicesArea.replaceChildren(...children);
+      validate();
+    }
     function renderNative() {
       servicesArea.replaceChildren(el('h3', {}, 'CORE 原生服务'),
         NativeServices.editor({catalog:native, names:(work.services || []).map(s => s.name), configs:work.service_configs,

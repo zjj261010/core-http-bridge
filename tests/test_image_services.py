@@ -622,3 +622,57 @@ def test_legacy_catalog_carries_cve_annotation_from_manifest():
         catalog3['services'][0]['modes'][0]['cve'] == []
         and catalog3['services'][0]['modes'][0]['vulnerable'] is None
     )
+
+
+def test_services_signature_ignores_regenerated_ids():
+    a = [service('web')]
+    b = copy.deepcopy(a)
+    b[0]['id'] = 'service-' + 'f' * 32
+    b[0]['modes'][0]['id'] = 'mode-' + 'f' * 32
+    assert images.services_signature(a) == images.services_signature(b)
+    b[0]['modes'][0]['implementation'] = 'other-impl'
+    assert images.services_signature(a) != images.services_signature(b)
+
+
+def test_consistency_ok_after_apply(image_api):
+    client, catalog, calls, bridge = image_api
+    applied = save(client, catalog, [service()], 'apply').json()['data']
+    assert applied['state'] == 'applied'
+    result = images.consistency_for(applied)
+    assert result['state'] == 'ok' and not result['unactivated'] and not result['content_drift']
+
+
+def test_consistency_reports_zombie_revision_and_recovers(image_api, monkeypatch):
+    """inn 事故形态:apply 失败留下已发布未激活的修订——一致性必须报 drift,
+    面板才会提示;重试成功后回到 ok。"""
+    client, catalog, calls, bridge = image_api
+    first = save(client, catalog, [service()], 'apply').json()['data']
+    monkeypatch.setattr('core_adapter.activate', lambda *args: {'missing': ['unavailable']})
+    changed = service('web', 8080)
+    failed = save(client, first, [changed], 'apply').json()['data']
+    assert failed['state'] == 'failed'
+    result = images.consistency_for(failed)
+    assert result['state'] == 'drift'
+    assert result['content_drift'] or result['unactivated']
+    monkeypatch.setattr('core_adapter.activate', lambda *args: {'missing': []})
+    retried = save(client, failed, [changed], 'apply').json()['data']
+    assert retried['state'] == 'applied'
+    assert images.consistency_for(retried)['state'] == 'ok'
+
+
+def test_consistency_never_blocks_detail(image_api, monkeypatch):
+    client, catalog, calls, bridge = image_api
+    monkeypatch.setattr(repo, 'history', lambda *args: (_ for _ in ()).throw(RuntimeError('boom')))
+    result = images.consistency_for(catalog)
+    assert result['state'] == 'unknown' and 'boom' in result['note']
+
+
+def test_apply_failure_is_audited(image_api, monkeypatch):
+    client, catalog, calls, bridge = image_api
+    written = []
+    monkeypatch.setattr(ta, '_audit', lambda action, **kw: written.append((action, kw)))
+    first = save(client, catalog, [service()], 'apply').json()['data']
+    monkeypatch.setattr('core_adapter.activate', lambda *args: {'missing': ['unavailable']})
+    failed = save(client, first, [service('web', 8080)], 'apply').json()['data']
+    assert failed['state'] == 'failed'
+    assert any(action == 'image.services.apply_failed' for action, _ in written)

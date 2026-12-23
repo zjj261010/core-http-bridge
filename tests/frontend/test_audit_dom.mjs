@@ -110,8 +110,11 @@ for (const name of readdirSync(ROOT)) {
 const unmapped = [...codeActions].filter(a => !api.ACTION_LABELS[a]).sort();
 assert.deepStrictEqual(unmapped, [], '后端审计动作存在未映射中文项: ' + unmapped.join(', '));
 
-// 4. 会话下拉走 display_names=true，中文状态 + 重复标题去重
-assert.ok(fetches.includes('/drills?display_names=true'), '会话列表应请求 /drills?display_names=true');
+// 4. 会话下拉走 display_names=true（中文状态 + 重复标题去重）；limit=-1 取全量（2026-12-17：此前只列最近 200 条）
+assert.ok(
+  fetches.some(u => u.startsWith('/drills') && u.includes('display_names=true') && u.includes('limit=-1')),
+  '会话列表应请求 /drills 且带 display_names=true 与 limit=-1',
+);
 assert.ok(
   els.drillSel.innerHTML.includes('<option value="d-20261214-aaa" title="d-20261214-aaa">会话 1 · 新拓扑 · 12-14 15:58（运行中）</option>'),
   'active 会话格式不对: ' + els.drillSel.innerHTML,

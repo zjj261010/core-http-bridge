@@ -169,6 +169,79 @@ def legacy_catalog(manifest, sources=None, templates=None):
     }
 
 
+def services_signature(services):
+    """编目服务的稳定签名——只比功能字段,不带 id(重存会重新生成)与易变附件内容,防一致性误报。"""
+    out = []
+    for s in services or []:
+        out.append(
+            (
+                s.get("name"),
+                tuple(
+                    (m.get("name"), m.get("implementation"), m.get("strategy"), m.get("default"))
+                    for m in s.get("modes") or []
+                ),
+            )
+        )
+    return sorted(out)
+
+
+def consistency_for(record):
+    """编目 vs 已生效修订 的一致性(2026-12-23 inn 事故:发布≠生效,模板面板绑旧修订)。
+    只读;任何异常折算成 state='unknown',绝不影响详情页打开。"""
+    applied = record.get("applied_target_version")
+    out = {
+        "state": "ok",
+        "applied_version": applied,
+        "unactivated": [],
+        "content_drift": False,
+        "note": "",
+    }
+    try:
+        name = record.get("target_name")
+        raw = repo.read("image_catalogs", record.get("catalog_id")) or {}
+        history = repo.history("target", name)
+        activated = [
+            v["version"]
+            for v in history
+            if v.get("catalog")
+            and repo.read("image_catalog_activations", f"{name}:{v['version']}")
+        ]
+        ceiling = max(activated) if activated else 0
+        out["unactivated"] = sorted(
+            v["version"]
+            for v in history
+            if v.get("catalog")
+            and v["version"] > ceiling
+            and not repo.read("image_catalog_activations", f"{name}:{v['version']}")
+        )
+        if applied:
+            applied_rev = repo.revision("target", name, applied)
+            if applied_rev and not repo.read(
+                "image_catalog_activations", f"{name}:{applied}"
+            ):
+                manifest = repo.read("manifests", name) or {}
+                legacy_era = not (manifest.get("catalog") or {}).get("services")
+                if legacy_era:
+                    out["note"] = "旧代清单,先于激活机制"
+                else:
+                    out["applied_unactivated"] = True
+            if applied_rev and not out.get("applied_unactivated") and not out["note"]:
+                out["content_drift"] = services_signature(raw.get("services")) != services_signature(
+                    (applied_rev.get("catalog") or {}).get("services")
+                )
+        if out["unactivated"] or out["content_drift"] or out.get("applied_unactivated"):
+            out["state"] = "drift"
+    except Exception as error:  # 详情页的一致性提示永不阻塞打开
+        out = {
+            "state": "unknown",
+            "applied_version": applied,
+            "unactivated": [],
+            "content_drift": False,
+            "note": str(error),
+        }
+    return out
+
+
 def catalog_for(ref):
     import target_admin as ta
 
@@ -810,6 +883,7 @@ def commit(cid, body):
             and current.get('request_id') == body['request_id']
             and current['state'] == 'applied'
         ):
+            current['consistency'] = consistency_for(current)
             return current
         if body.get('base_revision') != current['revision']:
             raise HTTPException(409, '服务配置已被修改，请导出当前编辑内容后重新打开合并')
@@ -977,6 +1051,14 @@ def commit(cid, body):
                 message='配置已保存，生效失败：' + str(error),
             )
             repo.put('image_catalogs', cid, record)
+            # 生效失败不再无声（2026-12-23 inn 复盘：失败只藏 message，僵尸修订无人看见）
+            ta._audit(
+                'image.services.apply_failed',
+                ref=record.get('image_ref'),
+                revision=record.get('revision'),
+                error=str(error)[:500],
+            )
+        record['consistency'] = consistency_for(record)
         return record
 
 
@@ -990,6 +1072,7 @@ def detail(ref: str):
             if v['catalog_id'] == record['catalog_id']
         ]
         record['references'] = repo.references('target', record['target_name'])
+        record['consistency'] = consistency_for(record)
         return {'ok': True, 'data': record}
     except (ValueError, OSError) as error:
         raise HTTPException(400, str(error)) from error

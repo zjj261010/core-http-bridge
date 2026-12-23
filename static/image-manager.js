@@ -297,6 +297,20 @@
         },true)));
       }).catch(error=>P.localMessage(message,error.message,true));
     }
+    /* 一致性状态灯 + 生效失败红条（2026-12-23 inn 复盘：发布≠生效、失败只藏 message，
+     * 两个坑都靠这里可见化——僵尸修订一出现就能看见、可一键闭合） */
+    const consistencyNotice=()=>{
+      const c=work.consistency;
+      if(!c||c.state==='ok')return null;
+      if(c.state==='unknown')return el('p',{class:'muted'},'清单一致性未能核对：'+(c.note||'未知原因'));
+      const parts=[];
+      if(c.content_drift)parts.push('清单内容与已生效修订 '+(c.applied_version||'—')+' 不一致（改过未生效）');
+      if(c.applied_unactivated)parts.push('已生效指向的修订缺少激活记录');
+      if((c.unactivated||[]).length)parts.push('存在已发布待生效的修订 '+c.unactivated.join('、'));
+      return parts.length?el('p',{class:'notice'},'⚠ '+parts.join('；')+'。请核对服务清单后点「确认保存并生效」，模板面板将改用新修订。'):null;
+    };
+    const failedNotice=()=>work.state==='failed'&&work.message
+      ?el('p',{class:'notice error'},'✗ '+work.message+(work.failed_stage?'（阶段：'+work.failed_stage+'）':'')):null;
     function render(){
       draft=null;
       renderCategory();
@@ -317,7 +331,7 @@
         previewImport({rows,legacy_sources:item.catalog.legacy_sources,legacy_templates:item.catalog.legacy_templates},work,acceptPreview,body);
       }));
       P.replace(body,message,
-        imageSection('基本信息',[metadata,work.message?el('p',{class:'notice'},work.message):null,blockingSessions(work.activation_blockers, () => openImage(ref)),
+        imageSection('基本信息',[metadata,failedNotice(),consistencyNotice(),work.message?el('p',{class:'notice'},work.message):null,blockingSessions(work.activation_blockers, () => openImage(ref)),
           work.migration_note?el('p',{class:'muted'},work.migration_note):null],null,'image-metadata'),
         imageSection('服务清单',[table(['服务','软件版本','用途','启动模式','操作'],serviceRows),
           el('p',{class:'muted'},'清单包含镜像的全部服务。暂时不运行时在模板或节点取消启用；移除声明不会卸载镜像软件。')],serviceActions),

@@ -48,7 +48,7 @@ if (!globalThis.Platform) throw Error('Platform 未挂载');
 // 2) image-manager.js 真源码 + 测试钩子（仅内存文本，不写回文件）
 let src = readFileSync('/opt/core-http-bridge/static/image-manager.js', 'utf-8');
 if (!src.trimEnd().endsWith('})();')) throw Error('文件尾部结构变化');
-src = src.trimEnd().slice(0, -'})();'.length) + 'window.__test={modesDialog};})();';
+src = src.trimEnd().slice(0, -'})();'.length) + 'window.__test={modesDialog, openImage};})();';
 eval(src);
 if (!globalThis.__test?.modesDialog) throw Error('测试钩子未暴露');
 
@@ -96,4 +96,35 @@ await new Promise(r => setTimeout(r, 10));   // button helper 是 async——等
 if (!setCalledWith || setCalledWith.id !== 'mode-a') throw Error('设定按钮未把漏洞模式传入 set（收到 ' + JSON.stringify(setCalledWith) + '）');
 if (!setDoneRun && setCalledWith) {} // done 由 ctx 内置触发
 console.log('✓ 点击「设定」→ exploitContext.set 收到正确的漏洞模式（mode-a）并回调 done');
+
+// 6) 镜像详情抽屉：一致性状态灯（2026-12-23 inn 复盘——发布≠生效必须可见）
+const runDrawer = async over => {
+  const payload = {ok: true, data: {catalog_id: 'image-test', image_ref: 'test-image:v1',
+    image_id: 'sha256:' + 'b'.repeat(64), target_name: 'test-target', revision: 5, state: 'applied',
+    services: [], info: {platform: 'linux/amd64', size: 1, workdir: '/', entrypoint: [], command: [], tags: []}, ...over}};
+  globalThis.fetch = async url => {
+    if (String(url).includes('/image-services/detail')) return {ok: true, json: async () => payload};
+    return {ok: true, json: async () => ({ok: true, data: {services: [], categories: [], items: []}})};
+  };
+  POOL.length = 0;
+  await globalThis.__test.openImage('test-image:v1');
+  await new Promise(r => setTimeout(r, 10));
+  return POOL.join('\n');
+};
+{
+  const html = await runDrawer({consistency: {state: 'drift', applied_version: 4, content_drift: true, unactivated: [7]}});
+  for (const needle of ['清单内容与已生效修订 4 不一致', '已发布待生效的修订 7', '确认保存并生效'])
+    if (!html.includes(needle)) throw Error('drift 黄条缺：' + needle);
+  console.log('✓ 一致性 drift → 黄条含差异明细与生效指引');
+}
+{
+  const html = await runDrawer({state: 'failed', message: '配置已保存，生效失败：CORE 未加载服务', failed_stage: 'registering'});
+  if (!html.includes('生效失败：CORE 未加载服务') || !html.includes('阶段：registering')) throw Error('failed 红条缺 message/阶段');
+  console.log('✓ 生效失败 → 红条透出 message 与阶段');
+}
+{
+  const html = await runDrawer({consistency: {state: 'ok', applied_version: 4, content_drift: false, unactivated: []}});
+  if (html.includes('清单内容与已生效修订') || html.includes('已发布待生效的修订')) throw Error('ok 态不应出现一致性黄条');
+  console.log('✓ 一致性 ok → 无黄条（不打扰）');
+}
 console.log('\n全部通过');
