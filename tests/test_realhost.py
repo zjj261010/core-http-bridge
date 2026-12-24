@@ -2402,7 +2402,7 @@ def test_access_warnings_and_save_endpoint(monkeypatch, client):
         'links': [{'node1_id': 1, 'node2_id': 2, 'iface2': {'ip4': '10.90.8.10', 'ip4_mask': 24}}],
     }
     w_host = rh.access_warnings(host_def)
-    assert any('eth0' in w and '真机接管会被拒' in w for w in w_host), w_host
+    assert any('eth0' in w and '真机接入会被拒' in w for w in w_host), w_host
 
 
 def test_validate_segments_r9_and_endpoints(monkeypatch, client):
@@ -2636,3 +2636,236 @@ def test_bootstrap_reports_auth_failure_without_echoing_password(client, fake_ss
         monkey.undo()
     assert out.status_code == 400 and '认证失败' in out.text
     assert SECRET not in out.text, '异常消息可能回显密码，须替换为固定提示'
+
+
+# ───────────── wireguard 承载（v1 只接入不接管，2026-12-24） ─────────────
+
+
+def test_validate_wireguard_allows_missing_credential():
+    out = rh.validate_hosts(definition(real_hosts=[host(transport='wireguard', credential='')]))
+    assert out[0]['transport'] == 'wireguard'
+    assert 'credential' not in out[0] and 'ssh_user' not in out[0]  # 零真机控制,凭据/SSH 用户一并清理
+
+
+def test_validate_wireguard_keeps_declared_credential_for_r10():
+    out = rh.validate_hosts(definition(real_hosts=[host(transport='wireguard')]))
+    assert out[0]['credential'] == 'rh-test'  # 保留声明值，接管时给 R10 警示
+
+
+def test_validate_routed_drops_transport():
+    out = rh.validate_hosts(definition(real_hosts=[host(mode='routed', transport='wireguard')]))
+    assert 'transport' not in out[0]
+
+
+def test_validate_rejects_unknown_transport():
+    with pytest.raises(rh.RealhostError, match='transport'):
+        rh.validate_hosts(definition(real_hosts=[host(transport='gre')]))
+
+
+def test_plan_wireguard_index_drives_iface_port_and_slice():
+    p = rh.plan(definition(), host(transport='wireguard'), 7, 1)
+    assert p.transport == 'wireguard' and (p.wg, p.wg_port, p.wg_index) == ('wg1', 51820, 1)
+    assert (p.tunnel_net, p.tunnel_local, p.tunnel_remote) == (
+        '10.250.0.0/30',
+        '10.250.0.1/30',
+        '10.250.0.2',
+    )
+    assert p.route_table == rh.ROUTE_TABLE_BASE
+    assert p.unit is None and p.credential is None and p.tun is None
+    # 序号持久：第 3 号真机 → wg3/端口 51822/池内第 3 个 /30/策略表 +2
+    q = rh.plan(definition(), host(transport='wireguard', id='rh-9', name='b'), 7, 3)
+    assert (q.wg, q.wg_port, q.wg_index) == ('wg3', 51822, 3)
+    assert (q.tunnel_net, q.tunnel_remote) == ('10.250.0.8/30', '10.250.0.10')
+    assert q.route_table == rh.ROUTE_TABLE_BASE + 2
+
+
+def test_takeover_cmds_wireguard_shape():
+    p = rh.plan(definition(), host(transport='wireguard'), 7, 1)
+    p.wg_host_key = '/keys/wg-host.key'
+    p.wg_client_pub = 'CLIENTPUB'
+    flat = [' '.join(c) for c in rh.takeover_cmds(p)]
+    assert 'ip link add wg1 type wireguard' in flat
+    assert 'wg set wg1 listen-port 51820 private-key /keys/wg-host.key' in flat
+    assert 'wg set wg1 peer CLIENTPUB allowed-ips 10.250.0.2/32' in flat
+    assert 'ip addr replace 10.250.0.1/30 dev wg1' in flat
+    # 后半段与 ssh 分支共用：FORWARD jump / veth / 链内规则 / 策略路由 / 真机地址进策略表
+    assert any('-C FORWARD -j DRILL_REALHOST' in s for s in flat)
+    assert any('-i wg1 -o rh7-rh1h' in s for s in flat)
+    assert any('ip route replace 106.14.183.121 via 10.250.0.2 dev wg1 table 10001' in s for s in flat)
+    # 裸 ip/wg 命令形态：无 _wait_iface（ip link add 同步返回）、无 systemctl（无单元）
+    assert not any('systemctl' in s for s in flat)
+    assert not any('seq' in s for s in flat)
+
+
+def test_takeover_cmds_wireguard_requires_keys():
+    p = rh.plan(definition(), host(transport='wireguard'), 7, 1)
+    with pytest.raises(rh.RealhostError, match='密钥'):
+        rh.takeover_cmds(p)
+
+
+def test_takeover_optional_covers_wireguard_add_only():
+    assert rh.takeover_optional(['ip', 'link', 'add', 'wg1', 'type', 'wireguard'])
+    assert not rh.takeover_optional(['wg', 'set', 'wg1', 'listen-port', '51820', 'private-key', '/k'])
+
+
+def test_teardown_cmds_wireguard_deletes_interface_not_unit():
+    p = rh.plan(definition(), host(transport='wireguard'), 7, 1)
+    flat = [' '.join(c) for c in rh.teardown_cmds(p)]
+    assert 'ip link del wg1' in flat
+    assert any('-i wg1 -o rh7-rh1h' in s for s in flat)
+    assert 'ip route del 106.14.183.121 table 10001' in flat
+    assert not any('systemctl' in s for s in flat), 'wg 接口即隧道，无 systemd 单元可停'
+
+
+def test_ensure_wireguard_generates_keys_and_runs_cmds(monkeypatch):
+    calls = []
+
+    def stub(cmd, timeout=120):
+        calls.append(cmd)
+        return 0, ''
+
+    monkeypatch.setattr(rh, '_run', stub)
+    monkeypatch.setattr(rh, 'wg_host_keypair', lambda runner=None: ('/keys/wg-host.key', 'HOSTPUB'))
+    monkeypatch.setattr(
+        rh, 'wg_client_keypair', lambda address, runner=None: ('/keys/client.key', 'CLIENTPUB')
+    )
+    p = rh.plan(definition(), host(transport='wireguard'), 7, 1)
+    result = rh.ensure(p)
+    assert result['ok'] and result['step'] is None
+    assert p.wg_client_pub == 'CLIENTPUB' and p.wg_host_key == '/keys/wg-host.key'
+    assert 'wg set wg1 peer CLIENTPUB allowed-ips 10.250.0.2/32' in [' '.join(c) for c in calls]
+
+
+def test_ensure_wireguard_reports_keygen_failure_without_raising(monkeypatch):
+    def boom(runner=None):
+        raise rh.RealhostError('wg 不可用')
+
+    monkeypatch.setattr(rh, 'wg_host_keypair', boom)
+    p = rh.plan(definition(), host(transport='wireguard'), 7, 1)
+    result = rh.ensure(p)
+    assert not result['ok'] and result['step'] == 'exception' and 'wg 不可用' in result['error']
+
+
+def test_wg_index_persisted_reused_and_skips_orphan_interfaces(monkeypatch):
+    import repository as repo
+
+    repo.initialize()
+    first = rh.wg_index_for('106.14.183.121', '真机-kali')
+    again = rh.wg_index_for('106.14.183.121', '真机-kali')  # 同机复用（conf 稳定之根基）
+    other = rh.wg_index_for('106.14.183.122', '真机-b')
+    assert first == again == 1 and other == 2
+    monkeypatch.setattr(
+        rh, '_run', lambda cmd, timeout=120: (0, '8: wg3: <POINTOPOINT,UP> mtu 1420\n9: tun1: <>')
+    )
+    orphan = rh.wg_index_for('106.14.183.123', '真机-c')
+    assert orphan == 4, '宿主现有 wg3 一并计占用（孤儿接口同 used_indexes 哲学）'
+
+
+def test_wg_host_keypair_runner_injected_and_idempotent(monkeypatch, tmp_path):
+    import realhost as _rh
+
+    monkeypatch.setattr(_rh, 'key_dir', lambda: tmp_path)
+    runs = []
+
+    def fake_run(cmd, timeout=120):
+        runs.append(cmd)
+        (tmp_path / 'wg-host.key').write_text('PRIV\n')
+        (tmp_path / 'wg-host.pub').write_text('HOSTPUB\n')
+        return 0, ''
+
+    priv, pub = _rh.wg_host_keypair(runner=fake_run)
+    assert priv.endswith('wg-host.key') and pub == 'HOSTPUB' and len(runs) == 1
+    assert (tmp_path / 'wg-host.key').stat().st_mode & 0o777 == 0o600
+    _rh.wg_host_keypair(runner=fake_run)  # 已存在不再生成
+    assert len(runs) == 1
+
+
+def test_wg_client_keypair_rejects_bad_identity(monkeypatch, tmp_path):
+    monkeypatch.setattr(rh, 'key_dir', lambda: tmp_path)
+    with pytest.raises(rh.RealhostError, match='识别键'):
+        rh.wg_client_keypair('bad;address;here')
+
+
+def test_wg_handshake_age_parses_and_tolerates_failure(monkeypatch):
+    import time
+
+    now = int(time.time())
+    monkeypatch.setattr(rh, '_run', lambda cmd, timeout=120: (0, f'pub-x \t {now - 42}'))
+    assert rh._wg_handshake_age('wg1') == 42
+    monkeypatch.setattr(rh, '_run', lambda cmd, timeout=120: (7, 'unable'))
+    assert rh._wg_handshake_age('wg1') is None
+
+
+def test_wireguard_conf_content(monkeypatch, tmp_path):
+    monkeypatch.setattr(rh, 'key_dir', lambda: tmp_path)
+    (tmp_path / 'wg-106.14.183.121.client.key').write_text('CLIENTPRIV\n')
+    monkeypatch.setattr(rh, 'wg_host_keypair', lambda runner=None: ('/k', 'HOSTPUB'))
+    monkeypatch.setattr(
+        rh,
+        '_run',
+        lambda cmd, timeout=120: (0, '106.14.183.121 dev eth0 src 10.0.0.8 uid 0')
+        if cmd[:3] == ['ip', 'route', 'get']
+        else (0, ''),
+    )
+    p = rh.plan(definition(), host(transport='wireguard'), 7, 1)
+    conf = rh.wireguard_conf(p)
+    assert 'PrivateKey = CLIENTPRIV' in conf  # 私钥只在下发时从文件读出，不进 Plan
+    assert 'Address = 10.250.0.2/30' in conf and 'MTU = 1420' in conf
+    assert 'PublicKey = HOSTPUB' in conf and 'Endpoint = 10.0.0.8:51820' in conf
+    assert 'AllowedIPs = 10.250.0.0/30, 10.0.11.0/24' in conf  # 严格 = 隧道 /30 + 转发网段，禁超网
+    assert 'PersistentKeepalive = 25' in conf
+
+
+def test_wireguard_conf_requires_client_key(monkeypatch, tmp_path):
+    monkeypatch.setattr(rh, 'key_dir', lambda: tmp_path)
+    p = rh.plan(definition(), host(transport='wireguard'), 7, 1)
+    with pytest.raises(rh.RealhostError, match='密钥不存在'):
+        rh.wireguard_conf(p)
+
+
+def test_wireguard_conf_requires_endpoint_src(monkeypatch, tmp_path):
+    monkeypatch.setattr(rh, 'key_dir', lambda: tmp_path)
+    (tmp_path / 'wg-106.14.183.121.client.key').write_text('CLIENTPRIV\n')
+    monkeypatch.setattr(rh, 'wg_host_keypair', lambda runner=None: ('/k', 'HOSTPUB'))
+    monkeypatch.setattr(rh, '_run', lambda cmd, timeout=120: (0, ''))
+    p = rh.plan(definition(), host(transport='wireguard'), 7, 1)
+    with pytest.raises(rh.RealhostError, match='src'):
+        rh.wireguard_conf(p)
+
+
+def test_preflight_wireguard_skips_remote_probe(monkeypatch):
+    def boom(*args, **kwargs):
+        raise AssertionError('wireguard 真机零真机控制，不应发起 SSH 探测')
+
+    monkeypatch.setattr(rh, 'probe_remote', boom)
+    monkeypatch.setattr(rh, 'remote_conflicts', boom)
+    monkeypatch.setattr(rh, 'machine_holders', lambda *a, **k: [])
+    monkeypatch.setattr(rh, 'subnet_holders', lambda *a, **k: [])
+    monkeypatch.setattr(rh, '_host_network_conflicts', lambda *a, **k: [])
+    monkeypatch.setattr(rh, 'host_route_conflict', lambda *a, **k: {'level': None})
+    p = rh.plan(definition(), host(transport='wireguard'), 7, 1)
+    failed, warnings = rh.preflight(p, 7)
+    assert failed is None and warnings == []
+
+
+def test_wireguard_conf_download_endpoint_audits_and_404s(client, monkeypatch, tmp_path):
+    import platform_db
+    import repository as repo
+
+    monkeypatch.setattr(rh, 'key_dir', lambda: tmp_path)
+    (tmp_path / 'wg-106.14.183.121.client.key').write_text('CLIENTPRIV\n')
+    monkeypatch.setattr(rh, 'wg_host_keypair', lambda runner=None: ('/k', 'HOSTPUB'))
+    monkeypatch.setattr(
+        rh, '_run', lambda cmd, timeout=120: (0, '106.14.183.121 dev eth0 src 10.0.0.8')
+    )
+    audited = []
+    monkeypatch.setattr(platform_db, 'write_audit', lambda action, **kw: audited.append(action))
+    p = rh.plan(definition(), host(transport='wireguard', name='win7'), 7, 1)
+    repo.put('deployments', 'dep-wg', {'status': 'running', 'realhost_state': [{**p.to_dict(), 'ok': True}]})
+    r = client.get('/deployments/dep-wg/realhosts/win7/wireguard-conf')
+    assert r.status_code == 200
+    data = r.json()['data']
+    assert data['filename'] == 'win7-wg1.conf' and 'CLIENTPRIV' in data['conf']
+    assert 'realhost.wireguard_conf.download' in audited, 'conf 含私钥材料，下载必须留痕'
+    assert client.get('/deployments/dep-wg/realhosts/none/wireguard-conf').status_code == 404
+    assert client.get('/deployments/nope/realhosts/win7/wireguard-conf').status_code == 404

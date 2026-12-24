@@ -31,6 +31,9 @@ from fastapi import APIRouter, HTTPException
 _takeover_lock = threading.Lock()
 
 MODES = ('tunnel', 'routed')
+TRANSPORTS = ('ssh', 'wireguard')  # tunnel 承载形态:ssh=现网 Linux(引擎代配隧道远端),wireguard=客户端自理(v1 零真机控制)
+WG_PORT_BASE = 51820  # wg 监听端口基号:端口 = 51820 + wg_index − 1(真机 #1 = 51820,内网实测 UDP 双通的端口)
+WG_REGISTRY = 'realhost_wireguard'  # wg 注册表集合:真机地址(识别键)→ wg_index(持久——客户端 conf 稳定之根基)
 CHAIN = 'DRILL_REALHOST'  # iptables 自定义链（与 Docker 规则区隔离）
 DEFAULT_TUNNEL_BASE = (
     '10.250.0.0/16'  # 隧道点对点网段池的内置缺省（可在真机接入设置里改），每台真机一个 /30
@@ -146,12 +149,24 @@ def validate_hosts(definition: dict, pool: str | None = None) -> list[dict]:
         host = copy.deepcopy(host)
         host.update(id=hid, name=name, mode=mode, address=address, attach_node=attach)
         if mode == 'tunnel':
+            transport = str(host.get('transport') or 'ssh').strip()
+            if transport not in TRANSPORTS:
+                raise RealhostError(f'{name}：transport 仅支持 {" / ".join(TRANSPORTS)}')
+            host['transport'] = transport
             credential = str(host.get('credential') or '').strip()
-            if not _ID.match(credential):
-                raise RealhostError(f'{name}：隧道模式须指定已登记的凭据名（credential）')
-            host['credential'] = credential
-            host.setdefault('ssh_user', 'root')
+            if credential:
+                # wireguard 下不参与控制(客户端自理),保留仅供接管时给 R10 警示;ssh 承载必须已登记
+                host['credential'] = credential
+            elif transport == 'ssh':
+                raise RealhostError(f'{name}：ssh 承载须指定已登记的凭据名（credential）')
+            else:
+                host.pop('credential', None)  # wireguard 未声明凭据:连空键也不留(声明如实)
+            if transport == 'ssh':
+                host.setdefault('ssh_user', 'root')
+            else:
+                host.pop('ssh_user', None)  # wireguard 零真机控制,SSH 用户随凭据一并无意义
         else:
+            host.pop('transport', None)
             host.pop('credential', None)
             host.pop('ssh_user', None)
         if host.get('forward_subnet') is not None:
@@ -339,6 +354,12 @@ class Plan:
     ssh_user: str = 'root'
     unit: str | None = None  # tunnel：systemd 瞬态单元名
     script: str | None = None  # tunnel：隧道脚本路径
+    transport: str = 'ssh'  # tunnel 承载形态:ssh=引擎代配隧道远端;wireguard=客户端自理(v1 零真机控制)
+    wg: str | None = None  # wireguard：接口名 wgN
+    wg_port: int | None = None  # wireguard：监听端口(51820 + wg_index − 1)
+    wg_index: int | None = None  # wireguard：持久序号(注册表按真机地址分配,客户端 conf 稳定之根基)
+    wg_host_key: str | None = None  # wireguard：宿主私钥文件路径(execution 层 ensure 时就绪;不存密钥本体)
+    wg_client_pub: str | None = None  # wireguard：真机端公钥文本(服务端 Peer 用;客户端私钥只在 conf 下发时读文件)
 
     def to_dict(self) -> dict:
         return {k: getattr(self, k) for k in self.__dataclass_fields__}
@@ -380,12 +401,21 @@ def plan(
         forward_ip=forward_ip,
     )
     if host['mode'] == 'tunnel':
-        p.tunnel_net, p.tunnel_local, p.tunnel_remote = tunnel_address(index, pool)
-        p.tun = f'tun{TUN_NUMBER_OFFSET + index}'
-        p.credential, p.ssh_user = host['credential'], host.get('ssh_user', 'root')
-        p.unit = f'drill-rh-{key}'
-        p.script = f'/tmp/drill-rh-{key}.sh'
-        p.route_table = ROUTE_TABLE_BASE + index
+        if host.get('transport') == 'wireguard':
+            # wireguard:index 是 wg_index(1-based,持久)——/30 与路由表用 index−1(真机 #1 → 池首段 10.250.0.0/30)
+            p.tunnel_net, p.tunnel_local, p.tunnel_remote = tunnel_address(index - 1, pool)
+            p.transport = 'wireguard'
+            p.wg = f'wg{index}'
+            p.wg_port = WG_PORT_BASE + index - 1
+            p.wg_index = index
+            p.route_table = ROUTE_TABLE_BASE + index - 1
+        else:
+            p.tunnel_net, p.tunnel_local, p.tunnel_remote = tunnel_address(index, pool)
+            p.tun = f'tun{TUN_NUMBER_OFFSET + index}'
+            p.credential, p.ssh_user = host['credential'], host.get('ssh_user', 'root')
+            p.unit = f'drill-rh-{key}'
+            p.script = f'/tmp/drill-rh-{key}.sh'
+            p.route_table = ROUTE_TABLE_BASE + index
         # 仿真节点须能回到：隧道对端（真机→节点流量的源地址是隧道对端）+ 真机真实地址（节点主动访问用）
         p.node_routes = [p.tunnel_net, f'{host["address"]}/32']
     else:
@@ -443,7 +473,19 @@ def takeover_cmds(p: Plan) -> list[list[str]]:
     幂等语义：`ip link add` 已存在报错由执行层按 optional 容忍；规则/链用 `-C || -A` 自幂等。
     """
     cmds: list[list[str]] = [['sysctl', '-w', 'net.ipv4.ip_forward=1']]
-    if p.mode == 'tunnel':
+    if p.mode == 'tunnel' and p.transport == 'wireguard':
+        if not p.wg_host_key or not p.wg_client_pub:
+            raise RealhostError('wg 密钥未就绪(ensure 未生成/载入)')
+        # 裸 ip/wg 命令(不用 wg-quick——AllowedIPs 路由会污染 main 表);ip link add 同步返回,
+        # 无需 ssh 承载的 _wait_iface;接口已存在由 optional 容忍。密钥:宿主私钥按文件路径交给 wg(不进命令文本)
+        cmds += [
+            ['ip', 'link', 'add', p.wg, 'type', 'wireguard'],
+            ['wg', 'set', p.wg, 'listen-port', str(p.wg_port), 'private-key', p.wg_host_key],
+            ['wg', 'set', p.wg, 'peer', p.wg_client_pub, 'allowed-ips', f'{p.tunnel_remote}/32'],
+            ['ip', 'addr', 'replace', p.tunnel_local, 'dev', p.wg],
+            ['ip', 'link', 'set', p.wg, 'up'],
+        ]
+    elif p.mode == 'tunnel':
         # 先起隧道：本端 tun 由 ssh 建立，初始 DOWN 且无地址（2026-12-08 实测），须等它出现再配置
         cmds += [
             _wait_iface(p.tun),
@@ -460,9 +502,10 @@ def takeover_cmds(p: Plan) -> list[list[str]]:
         _ensure_rule('FORWARD', '-j', CHAIN, insert=1),  # jump 置于 Docker 规则之前
     ]
     if p.mode == 'tunnel':
+        iface = p.wg if p.transport == 'wireguard' else p.tun
         cmds += [
-            _ensure_rule(CHAIN, '-i', p.tun, '-o', p.veth_host, '-j', 'ACCEPT'),
-            _ensure_rule(CHAIN, '-i', p.veth_host, '-o', p.tun, '-j', 'ACCEPT'),
+            _ensure_rule(CHAIN, '-i', iface, '-o', p.veth_host, '-j', 'ACCEPT'),
+            _ensure_rule(CHAIN, '-i', p.veth_host, '-o', iface, '-j', 'ACCEPT'),
             # 节点用真实地址访问真机（2026-12-08 实测缺口）：宿主主路由表会把该地址送公网口，
             # 策略路由把来自仿真网段的包引进策略表再进隧道；rule 先 del（含旧形态）再 add 保幂等
             [
@@ -479,7 +522,7 @@ def takeover_cmds(p: Plan) -> list[list[str]]:
                 'via',
                 p.tunnel_remote,
                 'dev',
-                p.tun,
+                iface,
                 'table',
                 str(p.route_table),
             ],
@@ -502,7 +545,22 @@ def takeover_optional(cmd: list[str]) -> bool:
 def teardown_cmds(p: Plan) -> list[list[str]]:
     """回收命令（倒序；全部容忍对象不存在）。"""
     cmds: list[list[str]] = []
-    if p.mode == 'tunnel':
+    if p.mode == 'tunnel' and p.transport == 'wireguard':
+        iface = p.wg
+        cmds += [
+            ['iptables', '-w', '-D', CHAIN, '-i', iface, '-o', p.veth_host, '-j', 'ACCEPT'],
+            ['iptables', '-w', '-D', CHAIN, '-i', p.veth_host, '-o', iface, '-j', 'ACCEPT'],
+            ['ip', 'link', 'del', iface],
+            [
+                'sh',
+                '-c',
+                f'ip rule del {_legacy_rule_spec(p)} 2>/dev/null; ip rule del {_rule_spec(p)} '
+                '2>/dev/null; true',
+            ],  # 无 systemd 单元——接口即隧道，删掉即回收；密钥与 wg_index 持久，下次接管原样重建
+            ['ip', 'route', 'del', p.address, 'table', str(p.route_table)],
+        ]  # 不存在则非零，容忍
+    elif p.mode == 'tunnel':
+        iface = p.tun
         cmds += [
             ['iptables', '-w', '-D', CHAIN, '-i', p.tun, '-o', p.veth_host, '-j', 'ACCEPT'],
             ['iptables', '-w', '-D', CHAIN, '-i', p.veth_host, '-o', p.tun, '-j', 'ACCEPT'],
@@ -610,6 +668,75 @@ def key_path(credential: str) -> str:
     return str(key_dir() / credential)
 
 
+def wg_registry() -> dict:
+    import repository as repo
+
+    return repo.read(WG_REGISTRY) or {}
+
+
+def used_wg_interfaces() -> set[int]:
+    """宿主现有 wgN 设备的序号——异常退出未回收的孤儿接口与人工接口同样占号(同 used_indexes 哲学)。"""
+    rc, out = _run(['ip', '-o', 'link', 'show'])
+    return {int(m) for m in re.findall(r'\bwg(\d+):', out if rc == 0 and out else '')}
+
+
+def wg_index_for(address: str, name: str) -> int:
+    """真机的持久 wg 序号:注册表有则复用,无则分配最小空闲并落库(幂等;并发由 _takeover_lock 串行化)。
+
+    身份按真机地址(识别键)绑定——同一台真机跨部署永远同一序号同一端口,客户端 conf 稳定之根基(设计四①);
+    宿主现有 wgN 设备一并计占用(孤儿接口同 used_indexes 哲学)。
+    """
+    import repository as repo
+
+    key = _machine_key(address) or address
+    reg = repo.read(WG_REGISTRY) or {}
+    entry = reg.get(key)
+    if entry and entry.get('wg_index'):
+        return int(entry['wg_index'])
+    used = {int(e['wg_index']) for e in reg.values() if e.get('wg_index')}
+    used |= used_wg_interfaces()
+    index = 1
+    while index in used:
+        index += 1
+    with repo.transaction():
+        repo.put(WG_REGISTRY, key, {'wg_index': index, 'name': name, 'address': address, 'created': repo.now()})
+    return index
+
+
+def _wg_keypair(priv, pub, runner) -> None:
+    """生成一对 wg 密钥到给定路径(wg genkey | wg pubkey);缺失即生成,幂等。runner 注入供测试。"""
+    import os
+
+    d = key_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    run = runner or _run
+    if priv.exists() and pub.exists():
+        return
+    rc, out = run(['sh', '-c', f'wg genkey | tee {priv} | wg pubkey > {pub}'])
+    if rc:
+        raise RealhostError('生成 wg 密钥失败:' + (out or f'exit {rc}'))
+    os.chmod(priv, 0o600)
+
+
+def wg_host_keypair(runner=None) -> tuple[str, str]:
+    """宿主全局一对 wg 密钥(wg-host.key/.pub,0600):所有接口同一私钥,客户端 conf 的 Peer PublicKey 恒定。"""
+    d = key_dir()
+    priv, pub = d / 'wg-host.key', d / 'wg-host.pub'
+    _wg_keypair(priv, pub, runner)
+    return str(priv), pub.read_text(encoding='utf-8').strip()
+
+
+def wg_client_keypair(address: str, runner=None) -> tuple[str, str]:
+    """真机一对 wg 密钥(wg-<识别键>.client.key/.pub):.pub 进服务端 Peer,.key 只在 conf 下发时读文件。"""
+    machine_key = _machine_key(address) or address
+    if not _ID.match(machine_key):
+        raise RealhostError('真机识别键非法')
+    d = key_dir()
+    priv, pub = d / f'wg-{machine_key}.client.key', d / f'wg-{machine_key}.client.pub'
+    _wg_keypair(priv, pub, runner)
+    return str(priv), pub.read_text(encoding='utf-8').strip()
+
+
 def _audit(action: str, p: Plan, **detail) -> None:
     import platform_db
 
@@ -652,7 +779,7 @@ def _start_tunnel(p: Plan) -> dict | None:
 def tunnel_failure(p: Plan) -> dict:
     """等隧道接口超时的失败——面板原样显示这段，要给得出结论的原因，不是裸 `exit 1`。
 
-    2026-12-11 实测：真机连不上、凭据不对、隧道编号被占，落到面板上全是「接管失败：exit 1」。
+    2026-12-11 实测：真机连不上、凭据不对、隧道编号被占，落到面板上全是「接入失败：exit 1」。
     """
     return {
         'ok': False,
@@ -665,8 +792,14 @@ def tunnel_failure(p: Plan) -> dict:
 def ensure(p: Plan) -> dict:
     """幂等执行一次接管，返回 {ok, step, error}。不抛异常——失败如实回报。"""
     try:
-        wait = _wait_iface(p.tun) if p.mode == 'tunnel' else None
-        if p.mode == 'tunnel':
+        wait = None
+        if p.mode == 'tunnel' and p.transport == 'wireguard':
+            # 密钥就绪(execution 层:缺失即生成)+ 身份字段回填——命令序列是 p 的纯函数
+            p.wg_host_key, _ = wg_host_keypair()
+            _, client_pub = wg_client_keypair(p.address)
+            p.wg_client_pub = client_pub
+        elif p.mode == 'tunnel':
+            wait = _wait_iface(p.tun)
             if failure := _start_tunnel(p):
                 return failure
         for cmd in takeover_cmds(p):
@@ -687,6 +820,58 @@ def reachable(p: Plan) -> bool:
         ['ping', '-c', str(PING_COUNT), '-W', str(PING_WAIT), target], timeout=PING_COUNT * 2 + 3
     )
     return rc == 0
+
+
+def _wg_handshake_age(iface: str) -> int | None:
+    """wgN 最后握手秒数(面板「最后握手 N 秒前」)——比 ping 可靠(客户端防火墙可能拦 ICMP)。
+    查询失败返回 None:只作展示,不作可达判据(可达性由 reachable 负责)。"""
+    import time as _time
+
+    rc, out = _run(['wg', 'show', iface, 'latest-handshakes'])
+    if rc:
+        return None
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            try:
+                return max(0, int(_time.time()) - int(parts[-1]))
+            except ValueError:
+                continue
+    return None
+
+
+def wireguard_conf(p: Plan) -> str:
+    """客户端 conf(设计六节):AllowedIPs 严格 = 隧道 /30 + 转发网段(禁超网——真机自身内网
+    10.0.0.x 靠物理网,放行超网会把真机的正常内网访问吸进隧道);Endpoint 按宿主朝真机网卡
+    的源地址现算(ip route get)。私钥在此处才从文件读出,不进 Plan/状态。"""
+    machine_key = _machine_key(p.address) or p.address
+    client_key = key_dir() / f'wg-{machine_key}.client.key'
+    if not client_key.exists():
+        raise RealhostError('真机客户端 wg 密钥不存在——请先部署该真机（首次接入会生成密钥）')
+    _, host_pub = wg_host_keypair()
+    rc, out = _run(['ip', 'route', 'get', p.address])
+    endpoint_ip = ''
+    if rc == 0:
+        match = re.search(r'\bsrc (\S+)', out)
+        if match:
+            endpoint_ip = match.group(1)
+    if not endpoint_ip:
+        raise RealhostError(f'无法确定宿主朝真机 {p.address} 的源地址（ip route get 无 src）')
+    if not p.forward_subnet:
+        raise RealhostError('该真机的转发网段未知——请重新部署后再下载 conf')
+    return (
+        '[Interface]\n'
+        f'# 由 core-http-bridge 生成（真机 {p.name} / wg{p.wg_index}）——私钥勿外传\n'
+        f'PrivateKey = {client_key.read_text(encoding="utf-8").strip()}\n'
+        f'Address = {p.tunnel_remote}/30\n'
+        'MTU = 1420\n'
+        '\n'
+        '[Peer]\n'
+        f'PublicKey = {host_pub}\n'
+        f'Endpoint = {endpoint_ip}:{p.wg_port}\n'
+        f'AllowedIPs = {p.tunnel_net}, {p.forward_subnet}\n'
+        'PersistentKeepalive = 25\n'
+    )
 
 
 def return_route_cmds(p: Plan) -> list[str]:
@@ -1161,7 +1346,7 @@ def access_warnings(definition: dict, exclude_topology_id=None) -> list[str]:
                 warnings.append(f'接入网段 {subnet} 已被{label}的真机占用——现在启动会被拒')
             elif kind == 'host':
                 warnings.append(
-                    f'接入网段 {subnet} 与{label}所在网络重叠——真机接管会被拒，请更换接入网段'
+                    f'接入网段 {subnet} 与{label}所在网络重叠——真机接入会被拒，请更换接入网段'
                 )
     return warnings
 
@@ -1311,17 +1496,19 @@ def preflight(p: Plan, core_sid: int | None = None) -> tuple[str | None, list[st
         conflict = host_route_conflict(p.tunnel_remote)
         if conflict['level'] == 'error':
             errors.append(
-                f'{conflict["detail"]}——接管后节点连到的是宿主而不是真机，'
+                f'{conflict["detail"]}——接入后节点连到的是宿主而不是真机，'
                 '请在真机接入设置里修改隧道地址池'
             )
         elif conflict['level'] == 'warning':
             warnings.append(conflict['detail'])
-        remote = probe_remote(p)
-        if remote is not None and (hits := remote_conflicts(remote, p)):
-            errors.append(
-                '真机自身的网络与隧道地址或接入网段重叠（' + '、'.join(hits) + '）'
-                '——接管会顶掉真机自己的直连路由，请更换接入网段或隧道地址池'
-            )
+        if p.transport != 'wireguard':
+            # v1 零真机控制:wireguard 真机不做 SSH 探测(客户端自理);ssh 承载维持只读探测
+            remote = probe_remote(p)
+            if remote is not None and (hits := remote_conflicts(remote, p)):
+                errors.append(
+                    '真机自身的网络与隧道地址或接入网段重叠（' + '、'.join(hits) + '）'
+                    '——接入会顶掉真机自己的直连路由，请更换接入网段或隧道地址池'
+                )
     if p.forward_subnet and (holders := subnet_holders(p.forward_subnet, core_sid)):
         errors.append(
             f'接入网段 {p.forward_subnet} 已被其它真机部署占用（{"、".join(holders)}）'
@@ -1332,7 +1519,7 @@ def preflight(p: Plan, core_sid: int | None = None) -> tuple[str | None, list[st
         # 默认路由失效；是宿主所在网络的更具体子网时，该子网内的机器全被吸到真机网关上
         errors.append(
             f'接入网段 {p.forward_subnet} 与宿主自身网络重叠（{"、".join(hits)}）'
-            '——接管会把宿主发往该网段的流量吸到真机网关上，可能让宿主断网，请更换接入网段'
+            '——接入会把宿主发往该网段的流量吸到真机网关上，可能让宿主断网，请更换接入网段'
         )
     return ('；'.join(errors) if errors else None), warnings
 
@@ -1385,10 +1572,13 @@ def _takeover_locked(
     states = []
     for host in hosts:
         tunnel = host.get('mode') == 'tunnel'
+        wg = tunnel and host.get('transport') == 'wireguard'
         try:
-            # 先按序号 0 规划一遍：声明层面的问题（网段推不出、无空闲网关地址）在这里暴露，
-            # 不产生任何宿主命令。隧道序号要读宿主与活跃部署，放到声明成立之后再算
-            p = plan(definition, host, core_sid, 0, pool, taken)
+            # 先规划一遍：声明层面的问题（网段推不出、无空闲网关地址）在这里暴露，不产生任何宿主命令。
+            # wireguard 的持久序号先落注册表（幂等——身份先于一切，声明检查与正式规划共用同一序号）；
+            # 其余承载按序号 0 做声明检查，隧道序号要读宿主与活跃部署，放到声明成立之后再算
+            index = wg_index_for(host['address'], host['name']) if wg else 0
+            p = plan(definition, host, core_sid, index, pool, taken)
         except RealhostError as error:
             states.append(
                 {
@@ -1402,11 +1592,18 @@ def _takeover_locked(
             continue
         index = 0
         if tunnel:
-            if used is None:
-                used = used_indexes()
-            index = next_index(used)
-            p = plan(definition, host, core_sid, index, pool, taken)
+            if not wg:
+                if used is None:
+                    used = used_indexes()
+                index = next_index(used)
+                p = plan(definition, host, core_sid, index, pool, taken)
+        r10 = (
+            ['声明了 credential——wireguard 承载不参与真机控制，已被忽略（R10）']
+            if wg and host.get('credential')
+            else []
+        )
         failed, warnings = preflight(p, core_sid)
+        warnings = r10 + warnings
         if failed:
             _audit('realhost.takeover', p, ok=False, step='preflight', error=failed)
             # 不带 veth_host：回收与重启重建都以它为"动过宿主"的标志，预检没过的不得被重建
@@ -1425,7 +1622,7 @@ def _takeover_locked(
                 }
             )
             continue
-        if tunnel:
+        if tunnel and not wg:
             used.add(index)
         taken.add(ipaddress.ip_address(p.forward_ip.split('/')[0]))
         result = ensure(p)
@@ -1586,6 +1783,8 @@ def status(deployment_id: str) -> list[dict]:
             # routed 模式无后台 heal 循环：查状态时顺带校验 FORWARD 入口，丢失即补回，补不回则判不可达
             forward_ok = True if p.mode != 'routed' else _ensure_forward_jump()
             item['reachable'] = forward_ok and reachable(p)
+            if p.transport == 'wireguard' and p.wg:
+                item['handshake_age'] = _wg_handshake_age(p.wg)
         else:
             item['reachable'] = False
         out.append(item)
@@ -1879,3 +2078,26 @@ def delete_credential(name: str):
 def deployment_realhosts(deployment_id: str):
     """接管状态（veth/隧道单元/实时可达），供画布徽标与排障。"""
     return {'ok': True, 'data': status(deployment_id)}
+
+
+@router.get('/deployments/{deployment_id}/realhosts/{name}/wireguard-conf')
+def deployment_wireguard_conf(deployment_id: str, name: str):
+    """客户端 conf 下发(设计六节)。含客户端私钥材料——下载必须审计留痕(谁/何时/哪台真机)。"""
+    import platform_db
+    import repository as repo
+
+    record = repo.read('deployments', deployment_id)
+    if not record:
+        raise HTTPException(404, '部署不存在')
+    for state in record.get('realhost_state') or []:
+        if state.get('name') == name and state.get('transport') == 'wireguard' and state.get('ok'):
+            p = _state_to_plan(state)
+            conf = wireguard_conf(p)
+            platform_db.write_audit(
+                'realhost.wireguard_conf.download',
+                name=name,
+                session_id=p.core_sid,
+                detail={'deployment': deployment_id, 'wg': p.wg, 'wg_port': p.wg_port},
+            )
+            return {'ok': True, 'data': {'conf': conf, 'filename': f'{name}-wg{p.wg_index}.conf'}}
+    raise HTTPException(404, '该部署下没有此名的 wireguard 真机（或接入未成功/不是 wireguard 承载）')

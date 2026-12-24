@@ -96,7 +96,7 @@ await new Promise(r => setTimeout(r, 20));
 assert.ok(els.actionSel.innerHTML.includes('<optgroup label="运行与节点">'), '缺少运行与节点分组');
 assert.ok(els.actionSel.innerHTML.includes('<optgroup label="真机接入">'), '缺少真机接入分组');
 assert.ok(els.actionSel.innerHTML.includes('<option value="term.node">节点终端命令</option>'), 'term.node 选项应保留英文 value 与中文展示');
-assert.ok(els.actionSel.innerHTML.includes('<option value="realhost.takeover">真机接管</option>'), 'realhost.takeover 选项缺失');
+assert.ok(els.actionSel.innerHTML.includes('<option value="realhost.takeover">真机接入</option>'), 'realhost.takeover 选项缺失');
 
 // 3. 后端代码中的所有审计动作字面量都必须在 ACTION_LABELS 中有映射
 const codeActions = new Set();
@@ -142,8 +142,8 @@ assert.ok(
   '零输出命令仍应展示命令行',
 );
 assert.ok(
-  els.audList.innerHTML.includes('<td title="realhost.takeover">真机接管 <span class="tag ok">会话1</span></td>'),
-  '真机接管中文渲染不对',
+  els.audList.innerHTML.includes('<td title="realhost.takeover">真机接入 <span class="tag ok">会话1</span></td>'),
+  '真机接入中文渲染不对',
 );
 assert.ok(
   els.audList.innerHTML.includes('<td title="custom.future">custom.future</td>'),

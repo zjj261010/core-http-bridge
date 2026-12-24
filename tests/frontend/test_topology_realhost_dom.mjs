@@ -1,5 +1,5 @@
 /* mock-DOM 整页测试：topology-manager.js 真源码在 mock 环境执行——真机接入（real_hosts）渲染回归
-   覆盖：① 整页首屏渲染无运行时错 ② 含 real_hosts 的想定渲染（外部节点/接管示意/角标）
+   覆盖：① 整页首屏渲染无运行时错 ② 含 real_hosts 的想定渲染（外部节点/接入示意/角标）
         ③ 真机属性面板组装 ④ 添加真机 ⑤ allNodes() 不被真机污染（ID 分配/连线校验安全）
         ⑥ 无真机的想定不受影响 ⑦ 凭据面板 ⑧ 真机接入设置弹窗（隧道地址池）
         ⑨ 画布缺省编址避开占用清单 ⑩ 属性面板的接入网段提示与一键换网段 ⑪ 保存提醒
@@ -61,7 +61,7 @@ globalThis.confirm = text => {CONFIRMS.push(String(text)); return CONFIRM;};
 globalThis.navigator = {clipboard: {writeText: async () => {}}};
 globalThis.requestAnimationFrame = fn => fn();
 
-// ── 假数据：一个交换机 + 一个 docker 靶标 + 一台已接管的真机 ──
+// ── 假数据：一个交换机 + 一个 docker 靶标 + 一台已接入的真机 ──
 const REAL_HOSTS = [{id:'rh-1', name:'真机-kali', attach_node:1, address:'106.14.183.121', mode:'tunnel',
                      credential:'rh-kali-106', x:700, y:300,
                      takeover:{ok:true, step:null, error:null}}];
@@ -134,15 +134,15 @@ check('整页首屏渲染完成、无运行时错', () => {
 
 // ── ② 含 real_hosts 的想定渲染 ──
 T.setDefinition(DEFINITION, null, 'edit');
-check('含真机的想定渲染：外部节点 + 接管示意 + 角标', () => {
+check('含真机的想定渲染：外部节点 + 接入示意 + 角标', () => {
   const app = document.getElementById('app');
   const realNodes = findAll(app, node => String(node.className).includes('real-host') && node.tag === 'button');
   assert(realNodes.length === 1, '真机节点应渲染 1 个，实际 ' + realNodes.length);
   assert(byText(realNodes[0], '真机-kali').length > 0, '真机名称未渲染');
   assert(byText(realNodes[0], '外部真机').length > 0, '节点类型"外部真机"未显示');
-  // 接管示意连线：虚线 line，aria-hidden（只读，不可点，不进链路编辑）
+  // 接入示意连线：虚线 line，aria-hidden（只读，不可点，不进链路编辑）
   const dashed = findAll(app, node => node.tag === 'line' && String(node.getAttribute?.('stroke-dasharray') ?? node.style?.['stroke-dasharray'] ?? '') !== '');
-  assert(byText(realNodes[0], '已接管').length > 0, '已接管角标未显示（takeover.ok=true）');
+  assert(byText(realNodes[0], '已接入').length > 0, '已接入角标未显示（takeover.ok=true）');
 });
 
 check('画布节点含真机视图，但 allNodes() 不含（ID 分配/连线校验安全）', () => {
@@ -159,7 +159,7 @@ check('画布节点含真机视图，但 allNodes() 不含（ID 分配/连线校
 });
 
 // ── ③ 真机属性面板：选中真机后渲染 ──
-check('真机属性面板：表单字段齐全 + 接管状态', async () => {});
+check('真机属性面板：表单字段齐全 + 接入状态', async () => {});
 {
   // 实时可达状态来自状态端点，仅 live 视图（有 deployment_id）触发——切 live
   T.setDefinition(DEFINITION, null, 'live', {sid:3, identity:'id-3', deployment_id:'deploy-x', topology_id:null});
@@ -169,13 +169,13 @@ check('真机属性面板：表单字段齐全 + 接管状态', async () => {});
   realButton.dispatch('click');
   await settle();
   const app = document.getElementById('app');
-  const labels = ['真机名称', '接入模式', '真机地址', '接入交换机（接管目标）', '转发网段（留空自动推导）', '凭据（隧道模式，须已生成）'];
+  const labels = ['真机名称', '接入模式', '真机地址', '接入交换机（接入目标）', '转发网段（留空自动推导）', '凭据（隧道模式，须已生成）'];
   // 字段存在性按 aria-label 断言（field() 显式设置）——mock 不聚合 textContent，按文本找不可靠
   const ariaLabels = findAll(app, node => node._attrs?.['aria-label']).map(node => node._attrs['aria-label']);
   for (const label of labels) assert(ariaLabels.includes(label), '属性面板缺字段：' + label + '；实际：' + JSON.stringify(ariaLabels));
   // 异步回调里是 live.textContent = ...（直接赋值，不经 createTextNode）——断言用 POOL
-  assert(POOL.includes('已接管，真机可达（10.250.0.2）'), '实时可达状态未渲染（状态端点）；POOL 片段：' +
-    JSON.stringify(POOL.filter(text => /已接管|不可达/)));
+  assert(POOL.includes('已接入，真机可达（10.250.0.2）'), '实时可达状态未渲染（状态端点）；POOL 片段：' +
+    JSON.stringify(POOL.filter(text => /已接入|不可达/)));
   assert(CALLS.some(url => url.includes('/deployments/') && url.includes('/realhosts')), '未请求状态端点');
   assert(CALLS.some(url => url.includes('/realhosts/credentials')), '未请求凭据列表');
   passed++; console.log('✓ 真机属性面板：表单字段齐全 + 实时可达状态（状态端点）');
@@ -185,7 +185,7 @@ check('真机属性面板：表单字段齐全 + 接管状态', async () => {});
 {
   const STATUS = '/deployments/deploy-x/realhosts';
   const liveStatus = () => findAll(document.getElementById('app'), node => node._attrs?.role === 'status')
-    .filter(node => /已接管/.test(node.textContent)).at(-1);
+    .filter(node => /已接入/.test(node.textContent)).at(-1);
   const renderRealHostPanel = async () => {
     T.setDefinition(DEFINITION, null, 'live', {sid:3, identity:'id-3', deployment_id:'deploy-x', topology_id:null});
     await settle();
@@ -206,25 +206,25 @@ check('真机属性面板：表单字段齐全 + 接管状态', async () => {});
   ROUTES[STATUS] = [{...base, reachable:false, node_neighbors:[{...neighbor, rc:127}], return_routes:[route]}];
   await renderRealHostPanel();
   live = liveStatus();
-  assert(live.textContent === '已接管，但当前不可达（隧道可能断线，会自动重连）', '不可达应优先于下发失败：' + live.textContent);
+  assert(live.textContent === '已接入，但当前不可达（隧道可能断线，会自动重连）', '不可达应优先于下发失败：' + live.textContent);
 
   ROUTES[STATUS] = [{...base, return_routes:[route]}];   // 早于修复的部署：下发了回程路由、没有邻居项记录
   await renderRealHostPanel();
   live = liveStatus();
-  assert(live.textContent === '已接管，真机可达（10.250.0.2）；网关记录未固定（该部署早于此修复，重新部署后生效）', '旧部署提示不对：' + live.textContent);
+  assert(live.textContent === '已接入，真机可达（10.250.0.2）；网关记录未固定（该部署早于此修复，重新部署后生效）', '旧部署提示不对：' + live.textContent);
   assert(live.className === 'notice', '旧部署提示不是错误态');
 
-  // 接管前预检的提醒（2026-12-11 第四轮）：可达就照常显示，提醒追加在后、不是错误态
+  // 接入前预检的提醒（2026-12-11 第四轮）：可达就照常显示，提醒追加在后、不是错误态
   const WARNING = '隧道对端地址 10.250.0.2 落在宿主直连网络 rhmx-host 内——隧道存活期间，宿主访问不到该网段里占用隧道地址的其它机器';
   ROUTES[STATUS] = [{...base, node_neighbors:[neighbor], return_routes:[route], warnings:[WARNING]}];
   await renderRealHostPanel();
   live = liveStatus();
-  assert(live.textContent === '已接管，真机可达（10.250.0.2）；提醒：' + WARNING && live.className === 'notice', '预检提醒未追加：' + live.textContent);
+  assert(live.textContent === '已接入，真机可达（10.250.0.2）；提醒：' + WARNING && live.className === 'notice', '预检提醒未追加：' + live.textContent);
 
   ROUTES[STATUS] = [{...base, node_neighbors:[neighbor], return_routes:[route]}];
   await renderRealHostPanel();
   live = liveStatus();
-  assert(live.textContent === '已接管，真机可达（10.250.0.2）' && live.className === 'notice', '全部成功时文案应逐字不变：' + live.textContent);
+  assert(live.textContent === '已接入，真机可达（10.250.0.2）' && live.className === 'notice', '全部成功时文案应逐字不变：' + live.textContent);
   passed++; console.log('✓ 真机属性面板：节点侧配置下发结果提示（失败 / 不可达优先 / 旧部署 / 预检提醒 / 正常）');
 }
 
@@ -277,7 +277,7 @@ T.setDefinition(DEFINITION, null, 'edit');
   passed++; console.log('✓ 模式切换：说明就地更新、凭据行显隐、面板不重建、切回隧道恢复寄存凭据');
 }
 // ── ⑥ 无 real_hosts 的普通想定完全不受影响 ──
-check('无真机的想定：零真机渲染、无接管示意', () => {
+check('无真机的想定：零真机渲染、无接入示意', () => {
   T.setDefinition({schema_version:2, name:'plain', nodes:[{id:1, name:'n1', type:'default', x:100, y:100}], links:[]}, null, 'edit');
   assert(T.realHosts().length === 0 && T.canvasNodes().length === 1, '普通想定被真机逻辑污染');
   const app = document.getElementById('app');
@@ -429,20 +429,20 @@ check('无真机的想定：零真机渲染、无接管示意', () => {
   passed++; console.log('✓ 保存想定：同网段提醒随保存提示');
 }
 
-// ── ⑫ 停止会话后已回收状态：画布灰标「未接管」、面板「已停止，真机接入已回收」（非接管失败）──
+// ── ⑫ 停止会话后已回收状态：画布灰标「未接入」、面板「已停止，真机接入已回收」（非接入失败）──
 {
   T.setDefinition({schema_version:2, name:'t8', nodes:[{id:1, name:'s1', type:'switch', x:300, y:300}], links:[],
     real_hosts:[{id:'rh-1', name:'真机A', attach_node:1, address:'106.14.183.121', mode:'routed', x:700, y:300,
       takeover:{ok:false, step:null, error:null, released:true}}]}, null, 'edit');
   await settle();
   const badge = findAll(document.getElementById('app'), node => String(node.className).includes('real-host-badge'))[0];
-  assert(badge && (badge.children || []).some(child => String(child.textContent) === '未接管') && !String(badge.className).includes('fail'),
-    '已回收应显示普通「未接管」而非红标：' + (badge && badge.className));
+  assert(badge && (badge.children || []).some(child => String(child.textContent) === '未接入') && !String(badge.className).includes('fail'),
+    '已回收应显示普通「未接入」而非红标：' + (badge && badge.className));
   findAll(document.getElementById('app'), node => String(node.className).includes('real-host') && node.tag === 'button')[0].dispatch('click');
   await settle();
   const status = byText(document.getElementById('app'), '已停止，真机接入已回收')[0];
   assert(status && !String(status.className).includes('error'), '面板应显示非错误态的已回收提示');
-  passed++; console.log('✓ 停止会话后已回收状态：画布「未接管」+ 面板「已停止，真机接入已回收」');
+  passed++; console.log('✓ 停止会话后已回收状态：画布「未接入」+ 面板「已停止，真机接入已回收」');
 }
 
 // ── ⑬ 真机 ID 防撞：删除中间项后再新增不得产生重复 ID ──
@@ -501,13 +501,13 @@ check('无真机的想定：零真机渲染、无接管示意', () => {
   await settle();
   findAll(document.getElementById('app'), node => String(node.className).includes('real-host') && node.tag === 'button')[0].dispatch('click');
   await settle();
-  assert.equal(dashedCount(), 0, '未选接入交换机时不应有接管示意虚线');
-  const attachSelect = findAll(document.getElementById('app'), node => node.tag === 'select' && node._attrs?.['aria-label'] === '接入交换机（接管目标）')[0];
+  assert.equal(dashedCount(), 0, '未选接入交换机时不应有接入示意虚线');
+  const attachSelect = findAll(document.getElementById('app'), node => node.tag === 'select' && node._attrs?.['aria-label'] === '接入交换机（接入目标）')[0];
   attachSelect.value = '1';
   attachSelect.dispatch('change');
   await settle();
   assert.equal(T.definition().real_hosts[0].attach_node, 1);
-  assert.equal(dashedCount(), 1, '选定接入交换机后画布应立即出现接管示意虚线');
+  assert.equal(dashedCount(), 1, '选定接入交换机后画布应立即出现接入示意虚线');
   // 右键/工具条删除接入交换机 → 真机的 attach_node 必须被清空而不是残留已删除的 ID
   POOL.length = 0;
   T.removeNode(1);
@@ -517,11 +517,11 @@ check('无真机的想定：零真机渲染、无接管示意', () => {
   passed++; console.log('✓ 改选接入交换机即重绘虚线；删除交换机清空 attach_node 并提示');
 }
 
-// ── ⑯ 接管状态文案：接管中（占位）/ 回收未完成 / routed 不可达 / 弹窗变更后凭据下拉刷新 ──
+// ── ⑯ 接入状态文案：接入中（占位）/ 回收未完成 / routed 不可达 / 弹窗变更后凭据下拉刷新 ──
 {
   const statusText = () => findAll(document.getElementById('app'), node => node._attrs?.role === 'status')
     .map(node => String(node.textContent || findAll(node, c => c.tag === '#text').map(c => c.textContent).join('')))
-    .filter(text => /接管|回收/.test(text)).at(-1);
+    .filter(text => /接入|回收/.test(text)).at(-1);
   const badgeOf = () => findAll(document.getElementById('app'), node => String(node.className).includes('real-host-badge'))[0];
   const openRealHostPanel = async (takeover) => {
     T.setDefinition({schema_version:2, name:'t12',
@@ -532,10 +532,10 @@ check('无真机的想定：零真机渲染、无接管示意', () => {
     findAll(document.getElementById('app'), node => String(node.className).includes('real-host') && node.tag === 'button')[0].dispatch('click');
     await settle();
   };
-  // 接管占位：普通徽标「接管中」，不再是红标「接管失败」
+  // 接入占位：普通徽标「接入中」，不再是红标「接入失败」
   await openRealHostPanel({taking_over:true, ok:false, released:false});
-  assert(byText(badgeOf(), '接管中').length > 0 && !String(badgeOf().className).includes('fail'), '占位期应显示接管中：' + badgeOf().className);
-  assert(statusText() === '正在接管真机，请稍候刷新…', '占位期面板文案不对：' + statusText());
+  assert(byText(badgeOf(), '接入中').length > 0 && !String(badgeOf().className).includes('fail'), '占位期应显示接入中：' + badgeOf().className);
+  assert(statusText() === '正在接入真机，请稍候刷新…', '占位期面板文案不对：' + statusText());
   // 回收失败：显示 teardown_error 原因
   await openRealHostPanel({ok:false, released:false, teardown_error:'systemctl stop drill-rh-3-rh1: timeout'});
   assert(byText(badgeOf(), '回收未完成').length > 0, '回收失败徽标不对');
@@ -543,9 +543,9 @@ check('无真机的想定：零真机渲染、无接管示意', () => {
   // routed 不可达：文案不再写死隧道
   ROUTES['/deployments/deploy-x/realhosts'] = [{name:'真机A', ok:true, reachable:false, mode:'routed', address:'10.99.0.1'}];
   await openRealHostPanel({ok:true, step:null, error:null});
-  assert(statusText() === '已接管，但当前不可达（请检查宿主与真机互通及真机侧回程路由）', 'routed 不可达文案不对：' + statusText());
+  assert(statusText() === '已接入，但当前不可达（请检查宿主与真机互通及真机侧回程路由）', 'routed 不可达文案不对：' + statusText());
   delete ROUTES['/deployments/deploy-x/realhosts'];
-  passed++; console.log('✓ 接管状态文案：接管中 / 回收未完成 / routed 不可达');
+  passed++; console.log('✓ 接入状态文案：接入中 / 回收未完成 / routed 不可达');
 }
 
 // ── ⑰ 设置弹窗占位期 tunnel_net=null 显示「分配中」且新建凭据同步刷新属性面板下拉 ──
@@ -582,6 +582,76 @@ check('无真机的想定：零真机渲染、无接管示意', () => {
   ROUTES['/realhosts/settings'] = origSettings;
   ROUTES['/realhosts/credentials'] = CREDENTIALS;
   passed++; console.log('✓ 占位期显示「分配中」+ 设置弹窗增删凭据同步刷新属性面板下拉');
+}
+
+
+// ── ⑱ wireguard 承载（2026-12-24）：声明表单 transport/os + 握手展示 + conf 下载 ──
+{
+  // node 没有 URL.createObjectURL（下载用 Blob URL）——补桩
+  URL.createObjectURL ??= () => 'blob:fake';
+  URL.revokeObjectURL ??= () => {};
+  const btnText = node => findAll(node, item => item.tag === '#text').map(item => item.textContent).join('');
+
+  // 声明表单：transport 默认 ssh；切 wireguard 清凭据行（寄存）、切回还原；os 落定义
+  T.setDefinition({schema_version:2, name:'t-wg',
+    nodes:[{id:1, name:'s1', type:'switch', x:200, y:200}], links:[],
+    real_hosts:[{id:'rh-1', name:'真机-win', attach_node:1, address:'106.14.183.122', mode:'tunnel',
+                 credential:'rh-win-01', x:220, y:480}]}, null, 'edit');
+  await settle();
+  findAll(document.getElementById('app'), node => String(node.className).includes('real-host') && node.tag === 'button')[0].dispatch('click');
+  await settle();
+  const app = document.getElementById('app');
+  const transportSel = findAll(app, node => node.tag === 'select' && node._attrs?.['aria-label'] === '隧道承载')[0];
+  const osSel = findAll(app, node => node.tag === 'select' && node._attrs?.['aria-label'] === '真机系统（装件指引，不改变接入行为）')[0];
+  const credSel = findAll(app, node => node.tag === 'select' && node._attrs?.['aria-label'] === '凭据（隧道模式，须已生成）')[0];
+  const help = findAll(app, node => String(node.className).includes('real-host-mode-help'))[0];
+  assert(transportSel && osSel && credSel && help, '声明表单缺 transport/os 字段');
+  assert.equal(transportSel.value, 'ssh', 'transport 默认应为 ssh');
+  assert.equal(credSel.closest ? true : true, true);
+  assert(!/WireGuard 承载/.test(help.textContent || ''), 'ssh 承载不应显示 wg 说明');
+  credSel.value = 'rh-win-01'; credSel.dispatch('change', {target:{value:'rh-win-01'}});
+  transportSel.dispatch('change', {target:{value:'wireguard'}});
+  await settle();
+  assert.equal(T.realHosts()[0].transport, 'wireguard', 'transport 未落定义');
+  assert(T.realHosts()[0].credential === undefined, 'wireguard 应清掉凭据（零真机控制）');
+  assert(T.realHosts()[0].ssh_user === undefined, 'wireguard 应清掉 ssh_user');
+  assert(/WireGuard 承载/.test(help.textContent || ''), '切 wireguard 未就地换说明');
+  const credRow = findAll(app, node => String(node.className).includes('real-host-mode-only')
+    && (node.children || []).some(child => child === credSel || findAll(child, c => c === credSel).length))[0];
+  assert(credRow && String(credRow.hidden) === 'true', 'wireguard 下凭据行应 hidden');
+  osSel.dispatch('change', {target:{value:'windows-7'}});
+  await settle();
+  assert.equal(T.realHosts()[0].os, 'windows-7', 'os 未落定义');
+  transportSel.dispatch('change', {target:{value:'ssh'}});
+  await settle();
+  assert.equal(T.realHosts()[0].credential, 'rh-win-01', '切回 ssh 未还原寄存凭据');
+  passed++; console.log('✓ wireguard 声明表单：transport 切换清/还凭据、os 落定义、说明就地更新');
+
+  // 部署面板：握手秒数展示 + conf 下载按钮调审计端点
+  const WG_STATUS = '/deployments/deploy-x/realhosts';
+  const origStatus = ROUTES[WG_STATUS];
+  ROUTES[WG_STATUS] = [{name:'真机-win', ok:true, reachable:true, transport:'wireguard', tunnel_remote:'10.250.0.2',
+                        wg:'wg1', handshake_age:12}];
+  ROUTES['/deployments/deploy-x/realhosts/真机-win/wireguard-conf'] = {conf:'[Interface]\nPrivateKey = x', filename:'真机-win-wg1.conf'};
+  T.setDefinition({schema_version:2, name:'t-wg2',
+    nodes:[{id:1, name:'s1', type:'switch', x:200, y:200}], links:[],
+    real_hosts:[{id:'rh-1', name:'真机-win', attach_node:1, address:'106.14.183.122', mode:'tunnel', transport:'wireguard', x:220, y:480,
+                 takeover:{ok:true, step:null, error:null}}]}, null, 'live', {sid:3, identity:'id-3', deployment_id:'deploy-x', topology_id:null});
+  await settle();
+  findAll(document.getElementById('app'), node => String(node.className).includes('real-host') && node.tag === 'button')[0].dispatch('click');
+  await settle();
+  const live = findAll(document.getElementById('app'), node => node._attrs?.role === 'status' && /已接入/.test(node.textContent)).at(-1);
+  assert(live, 'wireguard 面板未渲染接入状态');
+  assert(live.textContent.includes('最后握手 12 秒前'), '握手秒数未展示：' + live.textContent);
+  const dlBtn = findAll(live, node => node.tag === 'button' && btnText(node) === '下载客户端 conf')[0];
+  assert(dlBtn, 'wireguard 面板缺 conf 下载按钮');
+  const callsBefore = CALLS.length;
+  dlBtn.dispatch('click');
+  await settle();
+  assert(CALLS.slice(callsBefore).some(u => u.includes('/realhosts/%E7%9C%9F%E6%9C%BA-win/wireguard-conf')),
+    'conf 下载未调端点：' + JSON.stringify(CALLS.slice(callsBefore)));
+  ROUTES[WG_STATUS] = origStatus;
+  passed++; console.log('✓ wireguard 部署面板：握手秒数展示 + conf 下载走审计端点');
 }
 
 console.log('\n全部通过（' + passed + ' 项）');

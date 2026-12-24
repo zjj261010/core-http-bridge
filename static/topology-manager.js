@@ -905,7 +905,7 @@
         hit.addEventListener('click', choose); hit.addEventListener('keydown', e => {if (e.key === 'Enter' || e.key === ' ') {e.preventDefault(); choose();}});
         svg.append(line, hit);
       });
-      // 真机 → attach 交换机的接管示意（虚线、只读）：表达"真机流量从此接入"，不是 CORE 链路
+      // 真机 → attach 交换机的接入示意（虚线、只读）：表达"真机流量从此接入"，不是 CORE 链路
       for (const host of realHosts()) {
         const a = byId.get(realHostViewId(host)), b = byId.get(host.attach_node);
         if (!a || !b) continue;
@@ -916,15 +916,15 @@
         svg.append(line);
       }
     }
-    // 真机接管状态徽标：取 snapshot 合并进来的 takeover 结果（RUNTIME 才有）
+    // 真机接入状态徽标：取 snapshot 合并进来的 takeover 结果（RUNTIME 才有）
     function realHostBadge(node) {
       const state = node.takeover || {};
-      if (!Object.keys(state).length) return el('span', {class:'real-host-badge', title:'外部真机（部署后接管）'}, '外部');
-      if (state.ok) return el('span', {class:'real-host-badge ok', title:'已接管：双向可达'}, '已接管');
-      if (state.taking_over) return el('span', {class:'real-host-badge', title:'真机接管执行中，请稍候刷新'}, '接管中');
-      if (state.released) return el('span', {class:'real-host-badge', title:'会话已停止，真机接入已回收'}, '未接管');
+      if (!Object.keys(state).length) return el('span', {class:'real-host-badge', title:'外部真机（部署后接入）'}, '外部');
+      if (state.ok) return el('span', {class:'real-host-badge ok', title:'已接入：双向可达'}, '已接入');
+      if (state.taking_over) return el('span', {class:'real-host-badge', title:'真机接入执行中，请稍候刷新'}, '接入中');
+      if (state.released) return el('span', {class:'real-host-badge', title:'会话已停止，真机接入已回收'}, '未接入');
       if (state.teardown_error) return el('span', {class:'real-host-badge fail', title:'宿主资源回收未完成：' + state.teardown_error}, '回收未完成');
-      return el('span', {class:'real-host-badge fail', title:'接管失败：' + (state.error || state.step || '未知')}, '接管失败');
+      return el('span', {class:'real-host-badge fail', title:'接入失败：' + (state.error || state.step || '未知')}, '接入失败');
     }
     for (const node of nodes) {
       const real = isRealHost(node);
@@ -971,7 +971,7 @@
   const ACCESS_TEXT = {
     topology: (text, entry) => '接入网段 ' + text + ' 与' + entry.label + '的真机相同——两个想定同时部署时，后部署的一份会被拒',
     deployment: (text, entry) => '接入网段 ' + text + ' 已被' + entry.label + '的真机占用——现在启动会被拒',
-    host: (text, entry) => '接入网段 ' + text + ' 与' + entry.label + '所在网络重叠——真机接管会被拒，请更换接入网段',
+    host: (text, entry) => '接入网段 ' + text + ' 与' + entry.label + '所在网络重叠——真机接入会被拒，请更换接入网段',
     pool: (text, entry) => '接入网段 ' + text + ' 与' + entry.label + '重叠——保存时会被拒',
   };
   const accessText = note => ACCESS_TEXT[note.entry.kind](TopologyAddressing.cidr(note.range), note.entry);
@@ -995,7 +995,7 @@
       }
       source.attach_node = value ? Number(value) : undefined; changed(); render();
     });
-    const attach = field('接入交换机（接管目标）', attachSelect);
+    const attach = field('接入交换机（接入目标）', attachSelect);
     const subnet = field('转发网段（留空自动推导）', input(source.forward_subnet || '', value => {
       value.trim() ? (source.forward_subnet = value.trim()) : delete source.forward_subnet; changed();
     }));
@@ -1023,7 +1023,7 @@
       const count = TopologyAddressing.segmentHosts(definition.links, addressNodes(), network).length;
       if (!note.range) {
         P.replace(access, count
-          ? [el('p', {class:'notice'}, '接入交换机的链路还没配地址，真机接管会失败。'), accessButton('自动分配网段', network, target, count)]
+          ? [el('p', {class:'notice'}, '接入交换机的链路还没配地址，真机接入会失败。'), accessButton('自动分配网段', network, target, count)]
           : el('p', {class:'muted'}, '接入交换机还没有连节点；连上后画布会自动分配一个未被占用的网段。'));
         return;
       }
@@ -1047,47 +1047,81 @@
     }
     refreshCredentials();
 
-    // ── 模式相关区：说明文字 + 凭据行。切换模式只更新这一块，不整页 render（避免面板重建/滚动跳顶/焦点丢失）──
-    const MODE_HELP = {
-      tunnel: '隧道模式：经 SSH 隧道接入（走 22 端口，跨公网可用）。需先生成密钥凭据（本面板下方「真机接入设置」），并把公钥装到真机的 root ~/.ssh/authorized_keys。部署时平台自动起隧道并配好真机侧路由。仿真节点访问真机：地址在真机网卡上时用真实地址直达；云主机 EIP 型公网地址不在网卡上，节点侧走隧道对端地址（见接管状态 tunnel_remote）。',
-      routed: '路由模式：内网直连转发，不建隧道（须真机与平台宿主 IP 互通）。无需凭据，但要在真机上加一条回程路由：ip route add <转发网段> via <平台宿主IP>。',
+    // ── 隧道承载（2026-12-24）：ssh=平台代配隧道（Linux 真机）；wireguard=客户端自理（Windows 真机）——
+    // 平台零真机控制，conf 下发后人工导入，接入成功后从部署面板下载。切换承载只更新局部，不整页 render ──
+    const parkedCredentialForTransport = new Map();  // 真机 id -> 切到 wireguard 前选的凭据名（寄存，切回不丢）
+    const transportRow = el('div', {class:'real-host-mode-only'});
+    const transportSelect = select(
+      [['ssh', 'SSH 隧道（平台代配，Linux 真机）'], ['wireguard', 'WireGuard（客户端自理，Windows 真机）']],
+      source.transport || 'ssh', value => {
+        if (value === 'wireguard') {
+          parkedCredentialForTransport.set(source.id, source.credential || '');
+          delete source.credential; delete source.ssh_user;
+        } else {
+          source.ssh_user = source.ssh_user || 'root';
+          if (!source.credential && parkedCredentialForTransport.has(source.id)) source.credential = parkedCredentialForTransport.get(source.id);
+        }
+        source.transport = value;
+        credentialRow.hidden = value !== 'ssh';            // 凭据仅 SSH 承载需要
+        modeHelp.textContent = modeHelpText();             // 局部更新说明
+        changed();
+      });
+    transportRow.append(field('隧道承载', transportSelect));
+    // os 仅装件指引（不改变引擎行为）：Windows 真机配 wireguard 承载 + 人工导入 conf
+    const osRow = field('真机系统（装件指引，不改变接入行为）',
+      select([['', '未指定'], ['linux', 'Linux'], ['windows-7', 'Windows 7'], ['windows-10', 'Windows 10']],
+        source.os || '', value => {value ? (source.os = value) : delete source.os; changed();}));
+
+    // ── 模式相关区：说明文字 + 承载/凭据行。切换模式只更新这一块，不整页 render（避免面板重建/滚动跳顶/焦点丢失）──
+    const modeHelpText = () => {
+      if ((source.mode || 'tunnel') !== 'tunnel') {
+        return '路由模式：内网直连转发，不建隧道（须真机与平台宿主 IP 互通）。无需凭据，但要在真机上加一条回程路由：ip route add <转发网段> via <平台宿主IP>。';
+      }
+      if ((source.transport || 'ssh') === 'wireguard') {
+        return 'WireGuard 承载：平台在宿主侧为该真机建独立 wg 接口/端口；真机侧配置全人工——装 WireGuard 客户端、导入平台下发的 conf 即可，平台不登录真机（零控制）。接入成功后从部署面板下载该真机的 conf。';
+      }
+      return '隧道模式：经 SSH 隧道接入（走 22 端口，跨公网可用）。需先生成密钥凭据（本面板下方「真机接入设置」），并把公钥装到真机的 root ~/.ssh/authorized_keys。部署时平台自动起隧道并配好真机侧路由。仿真节点访问真机：地址在真机网卡上时用真实地址直达；云主机 EIP 型公网地址不在网卡上，节点侧走隧道对端地址（见接入状态 tunnel_remote）。';
     };
-    const modeHelp = el('p', {class:'muted real-host-mode-help'}, MODE_HELP[source.mode || 'tunnel']);
-    const modeSelect = select([['tunnel', '隧道（跨网，SSH 隧道）'], ['routed', '路由（内网，直连转发）']], source.mode || 'tunnel', value => {
+    const modeHelp = el('p', {class:'muted real-host-mode-help'}, modeHelpText());
+    const modeSelect = select([['tunnel', '隧道（跨网）'], ['routed', '路由（内网，直连转发）']], source.mode || 'tunnel', value => {
       source.mode = value;
       if (value === 'routed') {
         parkedCredentials.set(source.id, source.credential || '');   // 显式清空也如实寄存，切回不复活旧选择
         delete source.credential; delete source.ssh_user;
-      } else {
+      } else if ((source.transport || 'ssh') === 'ssh') {
         source.ssh_user = source.ssh_user || 'root';
         if (!source.credential && parkedCredentials.has(source.id)) source.credential = parkedCredentials.get(source.id);
       }
-      modeHelp.textContent = MODE_HELP[value];           // 局部更新说明
-      credentialRow.hidden = value === 'routed';         // 局部显隐凭据（已选值寄存在 parkedCredentials，切回不丢）
+      modeHelp.textContent = modeHelpText();             // 局部更新说明
+      const tunnel = value === 'tunnel';
+      transportRow.hidden = !tunnel;
+      credentialRow.hidden = !tunnel || (source.transport || 'ssh') !== 'ssh';
       changed();
     });
     const mode = field('接入模式', modeSelect);
-    credentialRow.hidden = (source.mode || 'tunnel') === 'routed';
+    const tunnelNow = (source.mode || 'tunnel') === 'tunnel';
+    transportRow.hidden = !tunnelNow;
+    credentialRow.hidden = !tunnelNow || (source.transport || 'ssh') !== 'ssh';
 
     const remove = button('移除真机', () => {
-      if (!confirm('从拓扑移除真机“' + source.name + '”？不影响真机本身，仅取消接管声明。')) return;
+      if (!confirm('从拓扑移除真机“' + source.name + '”？不影响真机本身，仅取消接入声明。')) return;
       definition.real_hosts = realHosts().filter(host => host !== source);
       if (!definition.real_hosts.length) delete definition.real_hosts;
       selected = allNodes()[0]?.id ?? null; changed(); render();
     });
     area.append(el('fieldset', {class:'topology-properties', disabled:!editable()},
       propertyGroup('基本信息', name, address, attach, subnet, access),
-      propertyGroup('接入方式', mode, modeHelp, credentialRow)),
+      propertyGroup('接入方式', mode, modeHelp, transportRow, credentialRow, osRow)),
       editable() ? el('div', {class:'actions'}, remove, button('真机接入设置', () => showCredentials(refreshCredentials))) : null, feedback);
     if (node.takeover && Object.keys(node.takeover).length) {
       const state = node.takeover;
-      const liveText = state.ok ? '已接管'
-        : state.taking_over ? '正在接管真机，请稍候刷新…'
+      const liveText = state.ok ? '已接入'
+        : state.taking_over ? '正在接入真机，请稍候刷新…'
         : state.released ? '已停止，真机接入已回收'
         : state.teardown_error ? '宿主资源回收未完成：' + state.teardown_error
-        : '接管失败：' + (state.error || state.step || '未知');
+        : '接入失败：' + (state.error || state.step || '未知');
       const live = el('p', {class: (state.ok || state.released || state.taking_over) ? 'notice' : 'notice error', role:'status'}, liveText);
-      area.append(propertyGroup('接管状态', live));
+      area.append(propertyGroup('接入状态', live));
       if (context?.deployment_id && state.ok) {
         // 实时可达性来自状态端点（后端 ping 真机/隧道对端），比部署时快照更可信
         api('/deployments/' + encodeURIComponent(context.deployment_id) + '/realhosts').then(result => {
@@ -1097,9 +1131,9 @@
           const neighbors = item.node_neighbors || [];
           const failures = neighbors.concat(item.return_routes || []).filter(entry => entry.rc !== 0).length;
           const unreachableHint = (item.mode || source.mode) === 'routed'
-            ? '已接管，但当前不可达（请检查宿主与真机互通及真机侧回程路由）'
-            : '已接管，但当前不可达（隧道可能断线，会自动重连）';
-          let text = item.reachable ? '已接管，真机可达（' + (item.tunnel_remote || item.address) + '）'
+            ? '已接入，但当前不可达（请检查宿主与真机互通及真机侧回程路由）'
+            : '已接入，但当前不可达（隧道可能断线，会自动重连）';
+          let text = item.reachable ? '已接入，真机可达（' + (item.tunnel_remote || item.address) + '）'
                                     : unreachableHint;
           let error = !item.reachable;
           if (item.reachable && failures) {
@@ -1108,10 +1142,28 @@
           } else if (item.reachable && (item.return_routes || []).length && !neighbors.length) {
             text += '；网关记录未固定（该部署早于此修复，重新部署后生效）';
           }
-          // 接管前预检的提醒（如隧道对端地址落在宿主直连网段内）：不拦，但要让人看见
+          // 接入前预检的提醒（如隧道对端地址落在宿主直连网段内）：不拦，但要让人看见
           if ((item.warnings || []).length) text += '；提醒：' + item.warnings.join('；');
+          if (item.transport === 'wireguard' && item.handshake_age != null) {
+            text += '；最后握手 ' + item.handshake_age + ' 秒前';   // 客户端防火墙可能拦 ICMP，握手比 ping 可靠
+          }
           live.textContent = text;
           live.className = error ? 'notice error' : 'notice';
+          if (item.transport === 'wireguard') {
+            // conf 含真机客户端私钥材料——下载走后端审计端点留痕，前端只负责落盘
+            live.append(' ', button('下载客户端 conf', async () => {
+              try {
+                const result = await api('/deployments/' + encodeURIComponent(context.deployment_id)
+                  + '/realhosts/' + encodeURIComponent(source.name) + '/wireguard-conf');
+                const payload = result && result.data ? result.data : result;
+                const link = el('a', {href: URL.createObjectURL(new Blob([payload.conf || ''], {type: 'text/plain'})),
+                  download: payload.filename || (source.name + '-wireguard.conf')});
+                document.body.append(link); link.click(); link.remove();
+                URL.revokeObjectURL(link.href);
+                P.notice('已下载 ' + (payload.filename || 'conf') + '，在真机的 WireGuard 客户端导入该文件即可接入。');
+              } catch (err) {P.notice('conf 下载失败：' + err.message, true);}
+            }));
+          }
         }).catch(() => {});
       }
     }
