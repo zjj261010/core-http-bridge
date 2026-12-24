@@ -116,7 +116,8 @@ assert(byText(app, '防火墙节点:启动会话后在此可视化封禁/开放�
 assert(byText(app, '节点型号').length === 0, '防火墙节点不应出现节点型号下拉');
 assert(byText(app, '原生节点设置').length === 0, '防火墙节点不应出现原生节点设置');
 assert(byText(app, 'CORE 原生服务').length === 0, '防火墙节点不应出现通用服务编辑区');
-assert(byText(app, 'IPForward 固定启用').length > 0, '防火墙形态说明缺失');
+assert(byText(app, '序列执行节点').length === 0, '防火墙节点不应出现序列验证组');
+assert(byText(app, '底层为 netns 路由器形态').length === 0, '防火墙节点不应出现形态说明组');
 passed++; console.log('✓ 构件建节点:firewall 标记 + nodeKind + 定义态提示');
 
 // ── ② live 未运行提示(state 2) ──

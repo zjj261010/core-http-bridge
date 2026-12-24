@@ -489,7 +489,8 @@
         const name = field('节点名称', input(node.name, value => {node.name = value; changed(); updateNodeLabel(node);}));
         const details = el('fieldset', {class:'topology-properties', disabled:!editable()}, propertyGroup('基本信息', name));
         properties.append(details);
-        if (definition.nodes.includes(node) && ['default','router','host','pc','docker'].includes(node.type || 'default')) {
+        if (definition.nodes.includes(node) && !node.firewall
+          && ['default','router','host','pc','docker'].includes(node.type || 'default')) {
           const source = checkbox(node.validation_source, enabled => {
             for (const item of definition.nodes) delete item.validation_source;
             if (enabled) {
@@ -1379,9 +1380,7 @@
         .map(([key, label]) => field(label, input(node[key], value => {node[key] = value; changed();}, 'number')));
       area.append(propertyGroup('无线设置', fields));
     } else if (node.firewall) {
-      // 防火墙节点只留防火墙相关项:型号与服务均为构件固定形态(路由器 + IPForward),不开放编辑
-      area.append(propertyGroup('防火墙节点',
-        el('p', {class:'muted'}, '底层为 netns 路由器形态，IPForward 固定启用（转发前提，不可改）。')));
+      // 防火墙节点:型号与服务是构件固定形态(路由器 + IPForward),序列验证也不适用——面板只留防火墙相关项,这里不渲染任何原生节点配置
     } else if (['default','router','host','PC'].includes(node.type || 'default')) {
       const model = field('节点型号', select([['bare','裸节点（服务完全按下方选择）'],['PC','PC'],['host','主机'],['router','路由器'],['mdr','无线多播路由器']], node.model || 'bare', value => {
         node.model = value; const defaults = data.native_models[value] || [];
