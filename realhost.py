@@ -31,9 +31,16 @@ from fastapi import APIRouter, HTTPException
 _takeover_lock = threading.Lock()
 
 MODES = ('tunnel', 'routed')
-TRANSPORTS = ('ssh', 'wireguard')  # tunnel 承载形态:ssh=现网 Linux(引擎代配隧道远端),wireguard=客户端自理(v1 零真机控制)
-WG_PORT_BASE = 51820  # wg 监听端口基号:端口 = 51820 + wg_index − 1(真机 #1 = 51820,内网实测 UDP 双通的端口)
-WG_REGISTRY = 'realhost_wireguard'  # wg 注册表集合:真机地址(识别键)→ wg_index(持久——客户端 conf 稳定之根基)
+TRANSPORTS = (
+    'ssh',
+    'wireguard',
+)  # tunnel 承载形态:ssh=现网 Linux(引擎代配隧道远端),wireguard=客户端自理(v1 零真机控制)
+WG_PORT_BASE = (
+    51820  # wg 监听端口基号:端口 = 51820 + wg_index − 1(真机 #1 = 51820,内网实测 UDP 双通的端口)
+)
+WG_REGISTRY = (
+    'realhost_wireguard'  # wg 注册表集合:真机地址(识别键)→ wg_index(持久——客户端 conf 稳定之根基)
+)
 CHAIN = 'DRILL_REALHOST'  # iptables 自定义链（与 Docker 规则区隔离）
 DEFAULT_TUNNEL_BASE = (
     '10.250.0.0/16'  # 隧道点对点网段池的内置缺省（可在真机接入设置里改），每台真机一个 /30
@@ -354,12 +361,18 @@ class Plan:
     ssh_user: str = 'root'
     unit: str | None = None  # tunnel：systemd 瞬态单元名
     script: str | None = None  # tunnel：隧道脚本路径
-    transport: str = 'ssh'  # tunnel 承载形态:ssh=引擎代配隧道远端;wireguard=客户端自理(v1 零真机控制)
+    transport: str = (
+        'ssh'  # tunnel 承载形态:ssh=引擎代配隧道远端;wireguard=客户端自理(v1 零真机控制)
+    )
     wg: str | None = None  # wireguard：接口名 wgN
     wg_port: int | None = None  # wireguard：监听端口(51820 + wg_index − 1)
     wg_index: int | None = None  # wireguard：持久序号(注册表按真机地址分配,客户端 conf 稳定之根基)
-    wg_host_key: str | None = None  # wireguard：宿主私钥文件路径(execution 层 ensure 时就绪;不存密钥本体)
-    wg_client_pub: str | None = None  # wireguard：真机端公钥文本(服务端 Peer 用;客户端私钥只在 conf 下发时读文件)
+    wg_host_key: str | None = (
+        None  # wireguard：宿主私钥文件路径(execution 层 ensure 时就绪;不存密钥本体)
+    )
+    wg_client_pub: str | None = (
+        None  # wireguard：真机端公钥文本(服务端 Peer 用;客户端私钥只在 conf 下发时读文件)
+    )
 
     def to_dict(self) -> dict:
         return {k: getattr(self, k) for k in self.__dataclass_fields__}
@@ -481,7 +494,18 @@ def takeover_cmds(p: Plan) -> list[list[str]]:
         cmds += [
             ['ip', 'link', 'add', p.wg, 'type', 'wireguard'],
             ['wg', 'set', p.wg, 'listen-port', str(p.wg_port), 'private-key', p.wg_host_key],
-            ['wg', 'set', p.wg, 'peer', p.wg_client_pub, 'allowed-ips', f'{p.tunnel_remote}/32'],
+            # allowed-ips 须含真机真实地址 /32:wg 按"内层源地址"做对端过滤(加密路由)。节点主动
+            # 访问真机真实地址时,回包源地址是真机自己的地址而非隧道对端——只放行 tunnel_remote
+            # 会把这类回包静默丢弃(节点侧表现为连接发出去了、永远等不到回包)。2026-12-24 复检抓出
+            [
+                'wg',
+                'set',
+                p.wg,
+                'peer',
+                p.wg_client_pub,
+                'allowed-ips',
+                f'{p.tunnel_remote}/32,{p.address}/32',
+            ],
             ['ip', 'addr', 'replace', p.tunnel_local, 'dev', p.wg],
             ['ip', 'link', 'set', p.wg, 'up'],
         ]
@@ -699,7 +723,11 @@ def wg_index_for(address: str, name: str) -> int:
     while index in used:
         index += 1
     with repo.transaction():
-        repo.put(WG_REGISTRY, key, {'wg_index': index, 'name': name, 'address': address, 'created': repo.now()})
+        repo.put(
+            WG_REGISTRY,
+            key,
+            {'wg_index': index, 'name': name, 'address': address, 'created': repo.now()},
+        )
     return index
 
 
@@ -2100,4 +2128,6 @@ def deployment_wireguard_conf(deployment_id: str, name: str):
                 detail={'deployment': deployment_id, 'wg': p.wg, 'wg_port': p.wg_port},
             )
             return {'ok': True, 'data': {'conf': conf, 'filename': f'{name}-wg{p.wg_index}.conf'}}
-    raise HTTPException(404, '该部署下没有此名的 wireguard 真机（或接入未成功/不是 wireguard 承载）')
+    raise HTTPException(
+        404, '该部署下没有此名的 wireguard 真机（或接入未成功/不是 wireguard 承载）'
+    )

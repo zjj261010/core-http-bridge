@@ -175,10 +175,10 @@ def services_signature(services):
     for s in services or []:
         out.append(
             (
-                s.get("name"),
+                s.get('name'),
                 tuple(
-                    (m.get("name"), m.get("implementation"), m.get("strategy"), m.get("default"))
-                    for m in s.get("modes") or []
+                    (m.get('name'), m.get('implementation'), m.get('strategy'), m.get('default'))
+                    for m in s.get('modes') or []
                 ),
             )
         )
@@ -188,56 +188,53 @@ def services_signature(services):
 def consistency_for(record):
     """编目 vs 已生效修订 的一致性(2026-12-23 inn 事故:发布≠生效,模板面板绑旧修订)。
     只读;任何异常折算成 state='unknown',绝不影响详情页打开。"""
-    applied = record.get("applied_target_version")
+    applied = record.get('applied_target_version')
     out = {
-        "state": "ok",
-        "applied_version": applied,
-        "unactivated": [],
-        "content_drift": False,
-        "note": "",
+        'state': 'ok',
+        'applied_version': applied,
+        'unactivated': [],
+        'content_drift': False,
+        'note': '',
     }
     try:
-        name = record.get("target_name")
-        raw = repo.read("image_catalogs", record.get("catalog_id")) or {}
-        history = repo.history("target", name)
+        name = record.get('target_name')
+        raw = repo.read('image_catalogs', record.get('catalog_id')) or {}
+        history = repo.history('target', name)
         activated = [
-            v["version"]
+            v['version']
             for v in history
-            if v.get("catalog")
-            and repo.read("image_catalog_activations", f"{name}:{v['version']}")
+            if v.get('catalog') and repo.read('image_catalog_activations', f'{name}:{v["version"]}')
         ]
         ceiling = max(activated) if activated else 0
-        out["unactivated"] = sorted(
-            v["version"]
+        out['unactivated'] = sorted(
+            v['version']
             for v in history
-            if v.get("catalog")
-            and v["version"] > ceiling
-            and not repo.read("image_catalog_activations", f"{name}:{v['version']}")
+            if v.get('catalog')
+            and v['version'] > ceiling
+            and not repo.read('image_catalog_activations', f'{name}:{v["version"]}')
         )
         if applied:
-            applied_rev = repo.revision("target", name, applied)
-            if applied_rev and not repo.read(
-                "image_catalog_activations", f"{name}:{applied}"
-            ):
-                manifest = repo.read("manifests", name) or {}
-                legacy_era = not (manifest.get("catalog") or {}).get("services")
+            applied_rev = repo.revision('target', name, applied)
+            if applied_rev and not repo.read('image_catalog_activations', f'{name}:{applied}'):
+                manifest = repo.read('manifests', name) or {}
+                legacy_era = not (manifest.get('catalog') or {}).get('services')
                 if legacy_era:
-                    out["note"] = "旧代清单,先于激活机制"
+                    out['note'] = '旧代清单,先于激活机制'
                 else:
-                    out["applied_unactivated"] = True
-            if applied_rev and not out.get("applied_unactivated") and not out["note"]:
-                out["content_drift"] = services_signature(raw.get("services")) != services_signature(
-                    (applied_rev.get("catalog") or {}).get("services")
-                )
-        if out["unactivated"] or out["content_drift"] or out.get("applied_unactivated"):
-            out["state"] = "drift"
+                    out['applied_unactivated'] = True
+            if applied_rev and not out.get('applied_unactivated') and not out['note']:
+                out['content_drift'] = services_signature(
+                    raw.get('services')
+                ) != services_signature((applied_rev.get('catalog') or {}).get('services'))
+        if out['unactivated'] or out['content_drift'] or out.get('applied_unactivated'):
+            out['state'] = 'drift'
     except Exception as error:  # 详情页的一致性提示永不阻塞打开
         out = {
-            "state": "unknown",
-            "applied_version": applied,
-            "unactivated": [],
-            "content_drift": False,
-            "note": str(error),
+            'state': 'unknown',
+            'applied_version': applied,
+            'unactivated': [],
+            'content_drift': False,
+            'note': str(error),
         }
     return out
 

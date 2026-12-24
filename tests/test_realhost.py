@@ -2644,7 +2644,9 @@ def test_bootstrap_reports_auth_failure_without_echoing_password(client, fake_ss
 def test_validate_wireguard_allows_missing_credential():
     out = rh.validate_hosts(definition(real_hosts=[host(transport='wireguard', credential='')]))
     assert out[0]['transport'] == 'wireguard'
-    assert 'credential' not in out[0] and 'ssh_user' not in out[0]  # 零真机控制,凭据/SSH 用户一并清理
+    assert (
+        'credential' not in out[0] and 'ssh_user' not in out[0]
+    )  # 零真机控制,凭据/SSH 用户一并清理
 
 
 def test_validate_wireguard_keeps_declared_credential_for_r10():
@@ -2686,12 +2688,16 @@ def test_takeover_cmds_wireguard_shape():
     flat = [' '.join(c) for c in rh.takeover_cmds(p)]
     assert 'ip link add wg1 type wireguard' in flat
     assert 'wg set wg1 listen-port 51820 private-key /keys/wg-host.key' in flat
-    assert 'wg set wg1 peer CLIENTPUB allowed-ips 10.250.0.2/32' in flat
+    # 真机真实地址 /32 必须在 allowed-ips:wg 按"内层源地址"过滤对端流量,节点访问真机真实地址
+    # 的回包源是真机地址本身,漏了会被服务端 wg 静默丢弃(2026-12-24 复检抓出)
+    assert 'wg set wg1 peer CLIENTPUB allowed-ips 10.250.0.2/32,106.14.183.121/32' in flat
     assert 'ip addr replace 10.250.0.1/30 dev wg1' in flat
     # 后半段与 ssh 分支共用：FORWARD jump / veth / 链内规则 / 策略路由 / 真机地址进策略表
     assert any('-C FORWARD -j DRILL_REALHOST' in s for s in flat)
     assert any('-i wg1 -o rh7-rh1h' in s for s in flat)
-    assert any('ip route replace 106.14.183.121 via 10.250.0.2 dev wg1 table 10001' in s for s in flat)
+    assert any(
+        'ip route replace 106.14.183.121 via 10.250.0.2 dev wg1 table 10001' in s for s in flat
+    )
     # 裸 ip/wg 命令形态：无 _wait_iface（ip link add 同步返回）、无 systemctl（无单元）
     assert not any('systemctl' in s for s in flat)
     assert not any('seq' in s for s in flat)
@@ -2705,7 +2711,9 @@ def test_takeover_cmds_wireguard_requires_keys():
 
 def test_takeover_optional_covers_wireguard_add_only():
     assert rh.takeover_optional(['ip', 'link', 'add', 'wg1', 'type', 'wireguard'])
-    assert not rh.takeover_optional(['wg', 'set', 'wg1', 'listen-port', '51820', 'private-key', '/k'])
+    assert not rh.takeover_optional(
+        ['wg', 'set', 'wg1', 'listen-port', '51820', 'private-key', '/k']
+    )
 
 
 def test_teardown_cmds_wireguard_deletes_interface_not_unit():
@@ -2733,7 +2741,9 @@ def test_ensure_wireguard_generates_keys_and_runs_cmds(monkeypatch):
     result = rh.ensure(p)
     assert result['ok'] and result['step'] is None
     assert p.wg_client_pub == 'CLIENTPUB' and p.wg_host_key == '/keys/wg-host.key'
-    assert 'wg set wg1 peer CLIENTPUB allowed-ips 10.250.0.2/32' in [' '.join(c) for c in calls]
+    assert 'wg set wg1 peer CLIENTPUB allowed-ips 10.250.0.2/32,106.14.183.121/32' in [
+        ' '.join(c) for c in calls
+    ]
 
 
 def test_ensure_wireguard_reports_keygen_failure_without_raising(monkeypatch):
@@ -2803,9 +2813,11 @@ def test_wireguard_conf_content(monkeypatch, tmp_path):
     monkeypatch.setattr(
         rh,
         '_run',
-        lambda cmd, timeout=120: (0, '106.14.183.121 dev eth0 src 10.0.0.8 uid 0')
-        if cmd[:3] == ['ip', 'route', 'get']
-        else (0, ''),
+        lambda cmd, timeout=120: (
+            (0, '106.14.183.121 dev eth0 src 10.0.0.8 uid 0')
+            if cmd[:3] == ['ip', 'route', 'get']
+            else (0, '')
+        ),
     )
     p = rh.plan(definition(), host(transport='wireguard'), 7, 1)
     conf = rh.wireguard_conf(p)
@@ -2861,7 +2873,11 @@ def test_wireguard_conf_download_endpoint_audits_and_404s(client, monkeypatch, t
     audited = []
     monkeypatch.setattr(platform_db, 'write_audit', lambda action, **kw: audited.append(action))
     p = rh.plan(definition(), host(transport='wireguard', name='win7'), 7, 1)
-    repo.put('deployments', 'dep-wg', {'status': 'running', 'realhost_state': [{**p.to_dict(), 'ok': True}]})
+    repo.put(
+        'deployments',
+        'dep-wg',
+        {'status': 'running', 'realhost_state': [{**p.to_dict(), 'ok': True}]},
+    )
     r = client.get('/deployments/dep-wg/realhosts/win7/wireguard-conf')
     assert r.status_code == 200
     data = r.json()['data']
