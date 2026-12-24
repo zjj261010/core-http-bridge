@@ -1118,6 +1118,7 @@ def deploy_definition(definition, topology_id=None, revision=None, start=False):
                 'effective_services',
                 'validation_source',
                 'validation_http_port',
+                'firewall',
             )
             if k in node
         }

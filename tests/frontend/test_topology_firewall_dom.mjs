@@ -1,0 +1,167 @@
+/* mock-DOM 整页测试：topology-manager.js 防火墙节点 P1（防火墙节点设计-20261224 §3.3）
+   覆盖：① 构件建节点（firewall 标记落定义 + nodeKind 防火墙）② 定义态提示 ③ RUNTIME 面板
+        （规则表就地渲染 / 下发表单 / 撤除）④ live 未运行提示
+   抓的是 new Function 查不出的运行时错 */
+import {readFileSync} from 'fs';
+import assert from 'assert';
+
+const POOL = [];
+class FakeNode {
+  static [Symbol.hasInstance](instance) { return !!(instance && instance.__isFakeEl); }
+}
+globalThis.Node = FakeNode;
+globalThis.Element = class Element {};
+globalThis.Element.prototype.replaceChildren = function(){};
+globalThis.Element.prototype.append = function(){};
+globalThis.SVGElement = class SVGElement {};
+const fakeEl = tag => {
+  const node = Object.assign(new FakeNode(), {
+    tag, children: [], textContent: '', className: '', value: '', disabled: false, title: '',
+    dataset: {}, style: {}, files: [], isConnected: true, open: true, namespaceURI: 'http://www.w3.org/2000/svg',
+    classList: {add(){}, remove(){}, toggle(){}, contains(){return false}},
+    _attrs: {}, setAttribute(k, v){node._attrs[k] = String(v);}, getAttribute(k){return node._attrs[k] ?? null;}, removeAttribute(k){delete node._attrs[k];},
+    append(...k){node.children.push(...k.flat().filter(Boolean));},
+    replaceChildren(...k){node.children = k.flat().filter(Boolean);},
+    prepend(...k){node.children.unshift(...k.flat().filter(Boolean));},
+    addEventListener(type, fn){ (node._listeners ??= {})[type] ??= []; node._listeners[type].push(fn); },
+    removeEventListener(){},
+    dispatch(type, event={}){ event.currentTarget ??= node; event.target ??= node; for(const fn of (node._listeners?.[type]||[]).slice()) fn(event); },
+    remove(){}, scrollIntoView(){}, focus(){}, click(){node.dispatch('click');},
+    closest(){return null;}, querySelector(){return null;}, querySelectorAll(){return []},
+    showModal(){}, close(){}, select(){}, setSelectionRange(){}, reportValidity(){return true},
+    hasAttribute(){return false;},
+  });
+  node.__isFakeEl = true;
+  return new Proxy(node, {
+    set(obj, prop, val){ if(prop==='textContent' && typeof val==='string') POOL.push(val); obj[prop]=val; return true; },
+  });
+};
+const els = {};
+globalThis.document = {
+  getElementById: id => (els[id] ??= fakeEl('div#' + id)),
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  createElement: tag => fakeEl(tag),
+  createTextNode: text => { POOL.push(String(text)); return {tag:'#text', textContent:String(text)}; },
+  createElementNS: (ns, tag) => fakeEl(tag),
+  addEventListener(){}, body: fakeEl('body'), documentElement: fakeEl('html'), activeElement: null,
+};
+globalThis.window = globalThis;
+globalThis.addEventListener = () => {};
+globalThis.removeEventListener = () => {};
+globalThis.innerWidth = 1280;
+globalThis.location = {protocol:'http:', host:'localhost:8080', pathname:'/static/topologies.html', search:'', hash:''};
+globalThis.history = {pushState(){}, replaceState(){}};
+globalThis.localStorage = {getItem(){return null;}, setItem(){}, removeItem(){}};
+globalThis.confirm = () => true;
+globalThis.navigator = {clipboard: {writeText: async () => {}}};
+globalThis.requestAnimationFrame = fn => fn();
+globalThis.setInterval = () => 0;   // 面板轮询不真实起定时器（进程退出不被挂起）
+
+const CALLS = [];
+globalThis.fetch = async (url, init={}) => {
+  const method = init.method || 'GET';
+  CALLS.push(method + ' ' + url);
+  if (method === 'POST' && url.includes('/firewall')) return {ok:true, json: async () => ({ok:true, data:{seq:7, mark:'drill:3:7', rules:[]}})};
+  if (method === 'DELETE' && url.includes('/firewall')) return {ok:true, json: async () => ({ok:true, data:{removed:1, seq:1}})};
+  const key = Object.keys(ROUTES).find(route => url.startsWith(route));
+  return {ok:true, json: async () => (key ? {ok:true, data:ROUTES[key]} : {ok:true, data:{}})};
+};
+
+const ROUTES = {
+  '/topology-workspace?summary=true': {topologies:[], deployments:[], sessions:[], native_models:{}},
+  '/topology-workspace': {topologies:[], deployments:[], sessions:[], native_models:{}},
+  '/instances/available-services': [], '/validation/action-mappings': {items:[]},
+  '/instances': [], '/image-services': {services:[]}, '/native-services': {},
+  '/realhosts/settings': {tunnel_pool:'10.250.0.0/16', default:'10.250.0.0/16', in_use:[], findings:[]},
+  '/api/sessions/3/nodes/5/firewall': {rules:[
+    {direction:'forward', action:'block', proto:'tcp', port:8080, seq:1, mark:'drill:3:1'},
+    {direction:'in', action:'allow', proto:'udp', port:53, seq:2, mark:'drill:3:2'},
+  ], next_seq:3},
+};
+
+import vm from 'vm';
+const managerSrc = readFileSync('/opt/core-http-bridge/static/topology-manager.js', 'utf-8');
+if (!managerSrc.trimEnd().endsWith('})();')) throw Error('topology-manager.js 尾部结构变化');
+const hooked = managerSrc.trimEnd().slice(0, -'})();'.length) +
+  'window.__test={setDefinition,canvasNodes,addNative,nodeKind,firewallPanel,allNodes,refresh};})();';
+const bundle = ['platform-ui.js', 'native-services.js', 'network-activity.js', 'topology-addressing.js']
+  .map(file => readFileSync('/opt/core-http-bridge/static/' + file, 'utf-8')).join('\n;\n') + '\n;\n' + hooked;
+vm.runInThisContext(bundle, {filename: 'topologies.bundle.js'});
+const T = globalThis.__test;
+if (!T?.setDefinition) throw Error('测试钩子未暴露');
+
+const settle = async () => { for (let i = 0; i < 12; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
+const findAll = (root, predicate, found=[]) => {
+  if (!root || typeof root !== 'object') return found;
+  if (Array.isArray(root)) { for (const item of root) findAll(item, predicate, found); return found; }
+  if (predicate(root)) found.push(root);
+  for (const child of root.children || []) findAll(child, predicate, found);
+  return found;
+};
+const byText = (root, text) => findAll(root, node => typeof node.textContent === 'string' && node.textContent.includes(text));
+let passed = 0;
+
+// ── ① 构件建节点:firewall 标记落定义 + nodeKind「防火墙」+ 画布类型标 ──
+const FW_FIELDS = {type:'default', model:'router', services:['IPForward'], firewall:true};
+T.setDefinition({schema_version:2, name:'t-fw', nodes:[], links:[]}, null, 'edit');
+T.addNative('防火墙', FW_FIELDS);
+const node = T.allNodes()[0];
+assert(node.firewall === true && node.model === 'router', '构件字段未落定义: ' + JSON.stringify(node));
+assert(T.nodeKind(node) === '防火墙', 'nodeKind 应为防火墙: ' + T.nodeKind(node));
+await settle();
+const app = document.getElementById('app');
+assert(byText(app, '防火墙').length > 0, '画布/面板未出现防火墙字样');
+assert(byText(app, '防火墙节点:启动会话后在此可视化封禁/开放端口').length > 0, '定义态提示缺失');
+passed++; console.log('✓ 构件建节点:firewall 标记 + nodeKind + 定义态提示');
+
+// ── ② live 未运行提示(state 2) ──
+const DEFINITION = {schema_version:2, name:'t-fw',
+  nodes:[{id:5, name:'防火墙 5', type:'default', model:'router', services:['IPForward'], firewall:true, x:200, y:200}],
+  links:[]};
+ROUTES['/topology-workspace?summary=true'] = {topologies:[], deployments:[],
+  sessions:[{id:3, state:2, identity:'id-3', drill_id:'d-x'}], native_models:{}};
+T.setDefinition(DEFINITION, null, 'live', {sid:3, identity:'id-3', deployment_id:'deploy-x', topology_id:null});
+await settle();
+assert(byText(document.getElementById('app'), '会话启动后可在此可视化封禁/开放端口').length > 0, 'live 未运行提示缺失');
+passed++; console.log('✓ live 未运行提示');
+
+// ── ③ RUNTIME 面板(state 4):规则表渲染 + 下发 + 撤除 ──
+ROUTES['/topology-workspace?summary=true'] = {topologies:[], deployments:[],
+  sessions:[{id:3, state:4, identity:'id-3', drill_id:'d-x'}], native_models:{}};
+await T.refresh(false);   // 让 contextSession() 能匹配到 state=4 的会话(data 缓存来自 summary)
+T.setDefinition(DEFINITION, null, 'live', {sid:3, identity:'id-3', deployment_id:'deploy-x', topology_id:null});
+await settle();
+const panel = byText(document.getElementById('app'), '防火墙规则').at(-1);
+assert(panel, 'RUNTIME 面板未渲染');
+assert(byText(app, '8080').length > 0 && byText(app, '封禁').length > 0, '规则表未渲染出规则');
+assert(byText(app, '暂无平台下发的规则').length === 0, '有规则却显示空态');
+const callsBefore = CALLS.length;
+const portField = findAll(app, n => n._attrs?.['aria-label'] === '端口')[0];
+assert(portField, '端口输入未找到');
+portField.value = '8080'; portField.dispatch('input', {target:{value:'8080'}});
+const submit = findAll(app, n => n.tag === 'button' && (n.children || []).some(c => c.textContent === '下发规则'))[0];
+assert(submit, '下发按钮未找到');
+submit.dispatch('click');
+await settle();
+assert(CALLS.slice(callsBefore).some(c => c.startsWith('POST ') && c.includes('/firewall')), '下发未调端点');
+const removeBtn = findAll(app, n => n.tag === 'button' && (n.children || []).some(c => c.textContent === '撤除'))[0]
+  || byText(app, '撤除').at(-1);
+if (removeBtn) { removeBtn.dispatch('click'); await settle(); }
+assert(CALLS.some(c => c.startsWith('DELETE ') && c.includes('/firewall')), '撤除未调端点');
+passed++; console.log('✓ RUNTIME 面板:规则表 + 下发(POST) + 撤除(DELETE)');
+
+// ── ④ 直接调 firewallPanel:端口非法本地拦截(不发光) ──
+const area = document.createElement('div');
+const group = T.firewallPanel(area, {id:3});
+const badPort = findAll(group, n => n._attrs?.['aria-label'] === '端口')[0];
+badPort.value = '0'; badPort.dispatch('input', {target:{value:'0'}});
+const submit2 = findAll(group, n => n.tag === 'button' && (n.children || []).some(c => c.textContent === '下发规则'))[0];
+const before = CALLS.length;
+submit2.dispatch('click');
+await settle();
+assert(CALLS.length === before, '端口非法不得发请求');
+assert(byText(group, '端口须为 1-65535').length > 0, '端口校验提示缺失');
+passed++; console.log('✓ 端口校验:非法值本地拦截');
+
+console.log('\n全部通过（' + passed + ' 项）');

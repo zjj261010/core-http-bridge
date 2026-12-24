@@ -327,6 +327,8 @@ class NodeModel(BaseModel):
     # 验证序列角色标记（V1.1 §2）：序列执行节点 / HTTP 验证目标（每拓扑至多一组）
     validation_source: bool | None = None
     validation_http_port: int | None = Field(default=None, ge=1, le=65535)
+    # 防火墙节点标记（防火墙节点设计-20261224）：画布 🛡 构件,部署随绑定落库,运行时据此识别
+    firewall: bool | None = None
 
 
 class StartSessionRequest(BaseModel):
@@ -456,6 +458,7 @@ class TopologyNode(BaseModel):
     instance: str | None = None
     instance_version: int | None = None
     service_overrides: dict[str, str | None] | None = None
+    firewall: bool | None = None  # 防火墙节点标记（同 NodeModel）
     service_configs: dict[str, ServiceConfig | None] | None = None
     target_name: str | None = None
     target_version: int | None = None
@@ -647,11 +650,16 @@ def _wrappers_node(m: NodeModel) -> wrappers.Node:
     )
 
 
-def _wrappers_iface(m: InterfaceModel | None) -> wrappers.Interface | None:
+def _wrappers_iface(
+    m: InterfaceModel | None, fallback_id: int | None = None
+) -> wrappers.Interface | None:
     if m is None:
         return None
     return wrappers.Interface(
-        id=m.id,
+        # 嵌套 iface 带了 IP 但没写 id 时,用 _topology_links 计数器算出的序号兜底——
+        # 否则 id=None 经 proto3 默认成 0,同节点第二条链路必撞 "interface(0) already exists"
+        # (2026-12-24 防火墙验收踩出:API 建多链路定义 + 嵌套 IP 即复现)
+        id=fallback_id if m.id is None else m.id,
         name=m.name,
         mac=m.mac,
         ip4=m.ip4,
@@ -927,6 +935,20 @@ def start_session(session_id: int, body: StartSessionRequest):
                     if isinstance(latest, dict) and latest.get('deployment_id'):
                         latest['realhost_state'] = cleaned
                         repository.put('deployments', latest['deployment_id'], latest)
+
+    # 防火墙节点基线（防火墙节点设计-20261224 §3.1）：启动即建链清链——重启回基线的落地机制。
+    # 失败只记不拦启动；链在节点 netns 内,与宿主 Docker/DRILL_REALHOST 零交集。
+    fw_nodes = []
+    if not body.definition and isinstance(record, dict):
+        fw_nodes = [
+            int(key)
+            for key, value in (record.get('bindings') or {}).items()
+            if isinstance(value, dict) and value.get('firewall') and str(key).isdigit()
+        ]
+    if fw_nodes:
+        import firewall
+
+        response['firewall'] = firewall.apply_baseline(session_id, fw_nodes)
 
     if plan is None and not network_error:
         return response
@@ -2067,8 +2089,8 @@ def _topology_links(links: list[TopologyLink]):
         yield wrappers.Link(
             node1_id=link.node1_id,
             node2_id=link.node2_id,
-            iface1=_wrappers_iface(link.iface1) if link.iface1 else iface1,
-            iface2=_wrappers_iface(link.iface2) if link.iface2 else iface2,
+            iface1=_wrappers_iface(link.iface1, iface1.id) if link.iface1 else iface1,
+            iface2=_wrappers_iface(link.iface2, iface2.id) if link.iface2 else iface2,
             options=opts,
         )
 
@@ -2710,6 +2732,9 @@ app.include_router(validation_actions_router, tags=['验证动作映射'])
 from realhost import router as realhost_router
 
 app.include_router(realhost_router, tags=['真机接入'])
+from firewall import router as firewall_router  # noqa: E402  防火墙节点(运行时规则操作)
+
+app.include_router(firewall_router, tags=['防火墙节点'])
 
 if __name__ == '__main__':
     import uvicorn

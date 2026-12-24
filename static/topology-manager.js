@@ -514,6 +514,11 @@
           details.append(propertyGroup('序列验证', source, field('HTTP 验证目标端口（留空关闭）', port)));
         }
         nodeEditor(details).catch(error => {if (details.isConnected) P.localMessage(details, error.message, true);});
+        if (node.firewall) {
+          if (view === 'live' && session?.state === 4) properties.append(firewallPanel(node, session));
+          else properties.append(propertyGroup('防火墙', el('p', {class:'muted'},
+            view === 'live' ? '会话启动后可在此可视化封禁/开放端口。' : '防火墙节点:启动会话后在此可视化封禁/开放端口(封禁/开放 × 入站/出站/转发 × tcp/udp)。')));
+        }
         if (editable()) properties.append(el('div', {class:'topology-property-actions'}, button('删除节点', () => removeNode(node.id))));
         else if (view === 'live' && session?.state === 4 && ['default','router','host','PC','pc','docker','podman'].includes(node.type)) properties.append(nodeOperations(node, session));
       } else properties.append(el('p', {class:'muted'}, '点击节点或链路查看属性。'));
@@ -523,6 +528,59 @@
     const drill = session?.drill_id || context?.drill_id;
     if (current || drill) app.append(historyPanel('当前拓扑的运行记录',
       current ? {topology_id:current.topology_id} : {drill_id:drill}));
+  }
+  // ── 防火墙面板(防火墙节点设计-20261224 §3.3):RUNTIME 规则列表就地更新 + 封禁/开放表单 ──
+  function firewallPanel(node, session) {
+    const base = '/api/sessions/' + session.id + '/nodes/' + node.id + '/firewall';
+    const listWrap = el('div', {class:'firewall-rules'});
+    const feedback = el('div', {role:'status'});
+    const aSelect = select([['block','封禁'],['allow','开放']], 'block', () => {});
+    const dSelect = select([['forward','转发 (forward)'],['in','入站 (in)'],['out','出站 (out)']], 'forward', () => {});
+    const pSelect = select([['tcp','tcp'],['udp','udp'],['any','任意（tcp+udp）']], 'tcp', () => {});
+    const portInput = input('', () => {}, 'number');
+    const ifaceInput = input('', () => {});
+    let timer = null;
+    const refresh = async () => {
+      if (!listWrap.isConnected) {if (timer) clearInterval(timer); return;}
+      try {
+        const data = await api(base);
+        const rules = data.rules || [];
+        const sig = JSON.stringify(rules);
+        if (sig === listWrap.dataset.sig) return;
+        listWrap.dataset.sig = sig;
+        const rows = rules.map(r => [
+          r.direction === 'in' ? '入' : r.direction === 'out' ? '出' : '转发',
+          r.action === 'block' ? '封禁' : '开放',
+          r.proto || 'any', r.port ?? '—', String(r.seq),
+          button('撤除', async () => {
+            try {await api(base, 'DELETE', {seq: r.seq}); P.notice('已撤除序号 ' + r.seq + ' 的规则'); listWrap.dataset.sig = null; refresh();}
+            catch (error) {P.notice('撤除失败：' + error.message, true);}
+          }),
+        ]);
+        P.replace(listWrap, rules.length
+          ? table(['方向','动作','协议','端口','序号','操作'], rows, 'firewall-rules')
+          : el('p', {class:'muted'}, '暂无平台下发的规则(基线全通)。'));
+      } catch (error) {P.replace(listWrap, el('p', {class:'notice error'}, '规则读取失败：' + error.message));}
+    };
+    refresh();
+    timer = setInterval(refresh, 5000);
+    const submit = button('下发规则', async event => {
+      const port = Number(portInput.value);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {P.localMessage(feedback, '端口须为 1-65535 的整数。', true); return;}
+      const b = event && event.currentTarget; if (b) b.disabled = true;
+      try {
+        const result = await api(base, 'POST', {action:aSelect.value, direction:dSelect.value,
+          proto:pSelect.value, port, iface:ifaceInput.value.trim() || undefined});
+        P.localMessage(feedback, '已下发(序号 ' + result.seq + ')' + (pSelect.value === 'any' ? '（任意协议,tcp+udp 两条）。' : '。'));
+        listWrap.dataset.sig = null; refresh();
+      } catch (error) {P.localMessage(feedback, '下发失败：' + error.message, true);}
+      finally {if (b) b.disabled = false;}
+    });
+    return propertyGroup('防火墙规则', el('p', {class:'muted'}, '对节点内 netfilter 下发/撤除平台规则;停止会话即回基线(基线全通)。'),
+      listWrap, feedback,
+      el('div', {class:'form-grid'}, field('动作', aSelect), field('方向', dSelect), field('协议', pSelect),
+        field('端口', portInput), field('接口（可选）', ifaceInput)),
+      el('div', {class:'topology-property-actions'}, submit));
   }
   function nodeName(id) { return canvasNodes().find(n => n.id === id)?.name || '#' + id; }
   async function showActionMappings() {
@@ -626,6 +684,7 @@
   }
   function nodeKind(node) {
     if (isRealHost(node)) return '外部真机';
+    if (node.firewall) return '防火墙';
     if (definition.wlans?.includes(node)) return '无线网络';
     if (node.instance) return templates.find(t => t.name === node.instance)?.runtime_type === 'netns' ? '原生模板' : 'Docker 模板';
     return {switch:'交换机', hub:'集线器', wlan:'无线网络', default:'原生节点', router:'原生路由器', host:'原生主机', docker:'Docker 节点'}[node.type] || '原生节点';
@@ -651,9 +710,12 @@
     };
     const nativeControls = [['原生主机',[]],['原生路由器',['IPForward']]].map(([label, services]) =>
       quickAdd(label, () => addNative(label, {type:'default', model:'bare', services:services.filter(s => nativeCatalog.some(item => item.name === s))})));
+    // 防火墙构件（防火墙节点设计-20261224 §3）：netns + IPForward + firewall 标记;基线 iptables 在会话启动钩子下发
+    const firewallControl = quickAdd('防火墙', () => addNative('防火墙', {type:'default', model:'router',
+      services:['IPForward'].filter(s => nativeCatalog.some(item => item.name === s)), firewall:true}));
     const networkControls = [['switch','交换机'],['hub','集线器'],['wlan','无线网络']].map(([type, label]) =>
       quickAdd(label, () => addNative(label, {type, model:'bare', ...(type === 'wlan' ? {range:'275', bandwidth:'54000000', delay:'5000', jitter:'0', error:'0'} : {})})));
-    const quick = propertyGroup('常用节点', nativeControls, networkControls);
+    const quick = propertyGroup('常用节点', [...nativeControls, firewallControl], networkControls);
     quick.classList.add('topology-palette-quick');
     body.append(search, quick, contents);
     function fill() {
