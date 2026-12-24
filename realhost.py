@@ -366,7 +366,12 @@ class Plan:
     )
     wg: str | None = None  # wireguard：接口名 wgN
     wg_port: int | None = None  # wireguard：监听端口(51820 + wg_index − 1)
-    wg_index: int | None = None  # wireguard：持久序号(注册表按真机地址分配,客户端 conf 稳定之根基)
+    wg_index: int | None = (
+        None  # wireguard：持久身份序号(注册表按真机地址分配,定接口名/端口,conf 稳定之根基)
+    )
+    wg_slice: int | None = (
+        None  # wireguard：池内片序号(与 ssh 隧道共用全宿主片池,持久于注册表,定 /30 与路由表)
+    )
     wg_host_key: str | None = (
         None  # wireguard：宿主私钥文件路径(execution 层 ensure 时就绪;不存密钥本体)
     )
@@ -379,12 +384,20 @@ class Plan:
 
 
 def plan(
-    definition: dict, host: dict, core_sid: int, index: int, pool: str | None = None, taken=()
+    definition: dict,
+    host: dict,
+    core_sid: int,
+    index: int,
+    pool: str | None = None,
+    taken=(),
+    wg_index: int | None = None,
 ) -> Plan:
     """由声明生成接管计划。
 
-    index：隧道序号（决定 /30、tun 编号与策略表号），全宿主范围内分配，见 used_indexes；
-    pool：当前隧道地址池，不传按内置缺省；taken：本部署内已被别的真机取走的网关地址。
+    index：隧道片序号（决定 /30 与策略表号），全宿主范围内分配，见 used_indexes——ssh 与
+    wireguard 共用同一片池；pool：当前隧道地址池，不传按内置缺省；taken：本部署内已被别的
+    真机取走的网关地址。wireguard 承载另须 wg_index（持久身份序号，定接口名 wgN 与监听端口，
+    注册表按真机地址持久）——身份与片址分离，混布互不碰撞（2026-12-24 复检）。
     """
     safe = re.sub(r'[^A-Za-z0-9]', '', host['id'])[:12] or 'rh'
     key = f'{core_sid}-{safe}'.lower()
@@ -415,13 +428,17 @@ def plan(
     )
     if host['mode'] == 'tunnel':
         if host.get('transport') == 'wireguard':
-            # wireguard:index 是 wg_index(1-based,持久)——/30 与路由表用 index−1(真机 #1 → 池首段 10.250.0.0/30)
-            p.tunnel_net, p.tunnel_local, p.tunnel_remote = tunnel_address(index - 1, pool)
+            if wg_index is None:
+                raise RealhostError(f'{host["name"]}：wg 身份序号缺失（wg_identity_for 未调用）')
+            # index=片序号(全宿主片池,与 ssh 共用);wg_index=身份序号(接口/端口)。两者都持久,
+            # 但语义分离:身份稳定 conf,片址稳定编址——混布时谁也不占谁的 /30 与路由表
+            p.tunnel_net, p.tunnel_local, p.tunnel_remote = tunnel_address(index, pool)
             p.transport = 'wireguard'
-            p.wg = f'wg{index}'
-            p.wg_port = WG_PORT_BASE + index - 1
-            p.wg_index = index
-            p.route_table = ROUTE_TABLE_BASE + index - 1
+            p.wg_slice = index
+            p.wg = f'wg{wg_index}'
+            p.wg_port = WG_PORT_BASE + wg_index - 1
+            p.wg_index = wg_index
+            p.route_table = ROUTE_TABLE_BASE + index
         else:
             p.tunnel_net, p.tunnel_local, p.tunnel_remote = tunnel_address(index, pool)
             p.tun = f'tun{TUN_NUMBER_OFFSET + index}'
@@ -704,31 +721,49 @@ def used_wg_interfaces() -> set[int]:
     return {int(m) for m in re.findall(r'\bwg(\d+):', out if rc == 0 and out else '')}
 
 
-def wg_index_for(address: str, name: str) -> int:
-    """真机的持久 wg 序号:注册表有则复用,无则分配最小空闲并落库(幂等;并发由 _takeover_lock 串行化)。
+def wg_identity_for(address: str, name: str) -> dict:
+    """真机的持久 wg 身份：{'wg_index': 接口名/端口序号, 'wg_slice': 池内片序号}。
 
-    身份按真机地址(识别键)绑定——同一台真机跨部署永远同一序号同一端口,客户端 conf 稳定之根基(设计四①);
-    宿主现有 wgN 设备一并计占用(孤儿接口同 used_indexes 哲学)。
+    身份按真机地址（识别键）绑定——同一台真机跨部署永远同一接口、同一端口、同一 /30，
+    客户端 conf 稳定之根基（设计四①）。两个序号语义分离（2026-12-24 复检）：
+    wg_index 只在 wg 域内分配（注册表 ∪ 宿主 wgN 设备，孤儿接口同 used_indexes 哲学）；
+    wg_slice 在全宿主片池内分配（used_indexes 同时计入 ssh 隧道与 wg 注册表/活跃片，
+    混布互不碰撞）。旧条目只存了 wg_index 时按新规则补片序号回填。幂等；并发由
+    _takeover_lock 串行化。
     """
     import repository as repo
 
     key = _machine_key(address) or address
     reg = repo.read(WG_REGISTRY) or {}
-    entry = reg.get(key)
-    if entry and entry.get('wg_index'):
-        return int(entry['wg_index'])
-    used = {int(e['wg_index']) for e in reg.values() if e.get('wg_index')}
-    used |= used_wg_interfaces()
-    index = 1
-    while index in used:
-        index += 1
+    entry = reg.get(key) or {}
+    wg_index = int(entry['wg_index']) if entry.get('wg_index') else None
+    wg_slice = int(entry['wg_slice']) if entry.get('wg_slice') is not None else None
+    if wg_index is None:
+        used = {int(e['wg_index']) for e in reg.values() if e.get('wg_index')}
+        used |= used_wg_interfaces()
+        wg_index = 1
+        while wg_index in used:
+            wg_index += 1
+    if wg_slice is None:
+        used = used_indexes()
+        wg_slice = 0
+        while wg_slice in used:
+            wg_slice += 1
+    if entry.get('wg_index') and entry.get('wg_slice') is not None:
+        return {'wg_index': wg_index, 'wg_slice': wg_slice}
     with repo.transaction():
         repo.put(
             WG_REGISTRY,
             key,
-            {'wg_index': index, 'name': name, 'address': address, 'created': repo.now()},
+            {
+                'wg_index': wg_index,
+                'wg_slice': wg_slice,
+                'name': name,
+                'address': address,
+                'created': repo.now(),
+            },
         )
-    return index
+    return {'wg_index': wg_index, 'wg_slice': wg_slice}
 
 
 def _wg_keypair(priv, pub, runner) -> None:
@@ -1091,24 +1126,50 @@ def tunnel_users() -> list[dict]:
     ]
 
 
+def _slice_index_of(tunnel_net: str) -> int:
+    """隧道 /30 CIDR → 当前池内的片序号。池对不上抛 RealhostError（不该发生：改池被
+    tunnel_users 挡住，活跃部署的隧道网段必属当前池）。"""
+    pool = ipaddress.ip_network(current_pool())
+    net = ipaddress.ip_network(tunnel_net)
+    offset = int(net.network_address) - int(pool.network_address)
+    if net.prefixlen != 30 or offset < 0 or offset % 4 or offset >= pool.num_addresses:
+        raise RealhostError(f'隧道网段 {tunnel_net} 不在当前地址池 {current_pool()} 内')
+    return offset // 4
+
+
 def used_indexes() -> set[int]:
-    """已占用的隧道序号 = 活跃部署里隧道状态带的 tun 编号 ∪ 宿主现有的 tunN 设备。
+    """已占用的隧道片序号 = 活跃部署里隧道状态带的 tun 编号 ∪ 宿主现有的 tunN 设备
+    ∪ wg 注册表持久片 ∪ 活跃 wg 部署的片（wg_slice 或由 tunnel_net 反推）。
 
     ⚠ 2026-12-11 实测踩坑：此前按"部署内下标"分配，任何两个会话同时带隧道真机都会在宿主上
     抢同一个 tun1——第二个开不了隧道却报成功，还周期性清掉第一条的地址。
     宿主侧实际存在的 tun 设备也计入：异常退出没回收的孤儿隧道、人工建的同样占着编号。
+    ⚠ 2026-12-24 复检：ssh 与 wireguard 共用同一片池——wg 的片序号持久在注册表，ssh 分配
+    时必须把它算作已占，否则两套承载会抢同一个 /30 与同一路由表（静默互踩）。
     """
     used = set()
     for record in active_deployments():
         for state in record['realhost_state']:
-            if state.get('mode') == 'tunnel' and state.get('tun'):
+            if state.get('mode') != 'tunnel':
+                continue
+            if state.get('tun'):
                 try:
                     used.add(int(str(state['tun'])[3:]) - TUN_NUMBER_OFFSET)
                 except ValueError:
                     continue
+            elif state.get('wg_slice') is not None:
+                used.add(int(state['wg_slice']))
+            elif state.get('tunnel_net'):
+                try:  # 旧 wg 状态无 wg_slice 键：按当前池反推
+                    used.add(_slice_index_of(state['tunnel_net']))
+                except (ValueError, RealhostError):
+                    continue
     rc, out = _run(['ip', '-o', 'link', 'show'])
     for number in re.findall(r'\btun(\d+):', out if rc == 0 and out else ''):
         used.add(int(number) - TUN_NUMBER_OFFSET)
+    used |= {
+        int(e['wg_slice']) for e in (wg_registry() or {}).values() if e.get('wg_slice') is not None
+    }
     return used
 
 
@@ -1605,8 +1666,16 @@ def _takeover_locked(
             # 先规划一遍：声明层面的问题（网段推不出、无空闲网关地址）在这里暴露，不产生任何宿主命令。
             # wireguard 的持久序号先落注册表（幂等——身份先于一切，声明检查与正式规划共用同一序号）；
             # 其余承载按序号 0 做声明检查，隧道序号要读宿主与活跃部署，放到声明成立之后再算
-            index = wg_index_for(host['address'], host['name']) if wg else 0
-            p = plan(definition, host, core_sid, index, pool, taken)
+            ident = wg_identity_for(host['address'], host['name']) if wg else None
+            p = plan(
+                definition,
+                host,
+                core_sid,
+                ident['wg_slice'] if wg else 0,
+                pool,
+                taken,
+                wg_index=ident['wg_index'] if wg else None,
+            )
         except RealhostError as error:
             states.append(
                 {
