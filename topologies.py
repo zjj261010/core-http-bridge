@@ -13,6 +13,23 @@ import versions
 router = APIRouter()
 mutation_lock = threading.RLock()
 
+# 部署绑定随节点落库的字段白名单(定义节点 → bindings[str(nid)]);防火墙固化基线
+# (firewall_rules,导出为基线 P2)与 firewall 标记同通道。
+BINDING_NODE_FIELDS = (
+    'instance',
+    'instance_version',
+    'target_name',
+    'target_version',
+    'image_ref',
+    'service_overrides',
+    'service_selection',
+    'effective_services',
+    'validation_source',
+    'validation_http_port',
+    'firewall',
+    'firewall_rules',
+)
+
 
 def display_name(run):
     """Resolve presentation metadata without rewriting immutable execution snapshots."""
@@ -745,6 +762,30 @@ def unbind(sid, nid):
         repo.put('session_workspaces', str(sid), workspace)
 
 
+def set_node_binding_field(sid, nid, patch):
+    """部署绑定的运行态字段写入(防火墙固化基线 firewall_rules):部署记录 + workspace 双写。
+
+    bindings(sid) 优先读 session_workspaces,prepare_start 的 supersede 分支会把 workspace
+    的绑定覆回部署记录——只写部署记录会在改定义重启后丢字段,双写保证两条路径一致。
+    返回 deployment_id;无部署记录(裸会话)返回 None。
+    """
+    with mutation_lock, repo.transaction():
+        record = for_session(sid)
+        deployment_id = record.get('deployment_id')
+        if not deployment_id:
+            return None
+        deployment = repo.read('deployments', deployment_id) or {}
+        binding = (deployment.get('bindings') or {}).setdefault(str(nid), {})
+        binding.update(copy.deepcopy(patch))
+        repo.put('deployments', deployment_id, deployment)
+        workspace = repo.read('session_workspaces', str(sid))
+        if workspace and workspace.get('drill_id') == record.get('drill_id'):
+            wbinding = (workspace.get('bindings') or {}).setdefault(str(nid), {})
+            wbinding.update(copy.deepcopy(patch))
+            repo.put('session_workspaces', str(sid), workspace)
+        return deployment_id
+
+
 def snapshot_session(sid):
     import app
 
@@ -1105,23 +1146,7 @@ def deploy_definition(definition, topology_id=None, revision=None, start=False):
                     )
                 except ValueError as error:
                     raise ValueError(display + '：' + str(error)) from error
-        bound[str(node['id'])] = {
-            k: node[k]
-            for k in (
-                'instance',
-                'instance_version',
-                'target_name',
-                'target_version',
-                'image_ref',
-                'service_overrides',
-                'service_selection',
-                'effective_services',
-                'validation_source',
-                'validation_http_port',
-                'firewall',
-            )
-            if k in node
-        }
+        bound[str(node['id'])] = {k: node[k] for k in BINDING_NODE_FIELDS if k in node}
         resets = [name for name, value in (overrides or {}).items() if value is None]
         if node.get('instance') and resets:
             bound[str(node['id'])]['native_service_resets'] = resets

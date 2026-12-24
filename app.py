@@ -459,6 +459,7 @@ class TopologyNode(BaseModel):
     instance_version: int | None = None
     service_overrides: dict[str, str | None] | None = None
     firewall: bool | None = None  # 防火墙节点标记（同 NodeModel）
+    firewall_rules: list[dict] | None = None  # 固化基线规则（导出为基线 P2,重启重放/部署继承）
     service_configs: dict[str, ServiceConfig | None] | None = None
     target_name: str | None = None
     target_version: int | None = None
@@ -937,18 +938,22 @@ def start_session(session_id: int, body: StartSessionRequest):
                         repository.put('deployments', latest['deployment_id'], latest)
 
     # 防火墙节点基线（防火墙节点设计-20261224 §3.1）：启动即建链清链——重启回基线的落地机制。
+    # 导出为基线（P2）：绑定带 firewall_rules 时清链后重放固化规则,序号/链序原样恢复。
     # 失败只记不拦启动；链在节点 netns 内,与宿主 Docker/DRILL_REALHOST 零交集。
-    fw_nodes = []
+    fw_targets = []
     if not body.definition and isinstance(record, dict):
-        fw_nodes = [
-            int(key)
-            for key, value in (record.get('bindings') or {}).items()
-            if isinstance(value, dict) and value.get('firewall') and str(key).isdigit()
-        ]
-    if fw_nodes:
+        for key, value in (record.get('bindings') or {}).items():
+            if not (isinstance(value, dict) and value.get('firewall') and str(key).isdigit()):
+                continue
+            fw_targets.append((int(key), value.get('firewall_rules') or []))
+    if fw_targets:
         import firewall
 
-        response['firewall'] = firewall.apply_baseline(session_id, fw_nodes)
+        response['firewall'] = firewall.apply_baseline(
+            session_id,
+            [nid for nid, _ in fw_targets],
+            {str(nid): rules for nid, rules in fw_targets if rules},
+        )
 
     if plan is None and not network_error:
         return response

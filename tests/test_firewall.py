@@ -12,11 +12,24 @@ import pytest
 import firewall as fw
 
 S_IN = '-A DRILL_FW_IN -p tcp -m tcp --dport 22 -m comment --comment "drill:1:1" -j DROP'
+S_IN_LOG = (
+    '-A DRILL_FW_IN -s 10.0.22.0/24 -p tcp -m tcp --dport 22 -m comment --comment "drill:1:3"'
+    ' -j LOG --log-prefix "drill:1:3"'
+)
+S_IN3 = '-A DRILL_FW_IN -s 10.0.22.0/24 -p tcp -m tcp --dport 22 -m comment --comment "drill:1:3" -j DROP'
 S_OUT = '-A DRILL_FW_OUT -p udp -m udp --dport 53 -m comment --comment "drill:1:2" -j ACCEPT'
 S_FWD_UNMARKED = '-A DRILL_FW_FWD -p tcp -m tcp --dport 8080 -j DROP'
 S_OTHER_SESSION = '-A DRILL_FW_FWD -m comment --comment "drill:2:9" -j ACCEPT'
 LIST_SAMPLE = '\n'.join(
-    [S_IN, S_OUT, S_FWD_UNMARKED, S_OTHER_SESSION, 'iptables: No chain/target/match by that name.']
+    [
+        S_IN,
+        S_IN_LOG,
+        S_IN3,
+        S_OUT,
+        S_FWD_UNMARKED,
+        S_OTHER_SESSION,
+        'iptables: No chain/target/match by that name.',
+    ]
 )
 
 
@@ -166,7 +179,7 @@ def test_add_seq_continues_from_existing_marks(client, mock_bridge, fw_setup):
         '/api/sessions/1/nodes/2/firewall',
         json={'action': 'block', 'direction': 'forward', 'proto': 'tcp', 'port': 443},
     )
-    assert r.json()['data']['seq'] == 3, '已有标记 1/2,新规则取 3'
+    assert r.json()['data']['seq'] == 4, '已有标记 1/2/3,新规则取 4'
 
 
 def test_add_failure_reports_502(client, mock_bridge, fw_setup):
@@ -195,6 +208,29 @@ def test_list_parses_marks_and_skips_noise(client, mock_bridge, fw_setup):
             'seq': 1,
             'mark': 'drill:1:1',
             'raw': S_IN,
+            'pos': 0,
+            'proto': 'tcp',
+            'port': 22,
+            'action': 'block',
+        },
+        {
+            'direction': 'in',
+            'seq': 3,
+            'mark': 'drill:1:3',
+            'raw': S_IN_LOG,
+            'pos': 1,
+            'src': '10.0.22.0/24',
+            'proto': 'tcp',
+            'port': 22,
+            'action': 'log',
+        },
+        {
+            'direction': 'in',
+            'seq': 3,
+            'mark': 'drill:1:3',
+            'raw': S_IN3,
+            'pos': 2,
+            'src': '10.0.22.0/24',
             'proto': 'tcp',
             'port': 22,
             'action': 'block',
@@ -204,12 +240,13 @@ def test_list_parses_marks_and_skips_noise(client, mock_bridge, fw_setup):
             'seq': 2,
             'mark': 'drill:1:2',
             'raw': S_OUT,
+            'pos': 0,
             'proto': 'udp',
             'port': 53,
             'action': 'allow',
         },
     ], rules
-    assert r.json()['data']['next_seq'] == 3
+    assert r.json()['data']['next_seq'] == 4
 
 
 def test_list_requires_running_and_firewall(client, mock_bridge, fw_setup):
@@ -344,6 +381,252 @@ def test_modify_failure_reports_502(client, mock_bridge, fw_setup):
         json={'seq': 1, 'action': 'block', 'direction': 'forward', 'proto': 'tcp', 'port': 443},
     )
     assert r.status_code == 502 and '规则修改失败' in r.text and 'Permission denied' in r.text
+
+
+def test_add_src_dst_normalized(client, mock_bridge, fw_setup):
+    calls = []
+    mock_bridge.node_command.side_effect = lambda sid, nid, cmd, wait=True, shell=True: (
+        calls.append(cmd) or (0, '')
+    )
+    r = client.post(
+        '/api/sessions/1/nodes/2/firewall',
+        json={
+            'action': 'block',
+            'direction': 'forward',
+            'proto': 'tcp',
+            'port': 8080,
+            'src': '10.0.22.20',
+            'dst': '10.0.22.7/8',
+        },
+    )
+    assert r.status_code == 200
+    assert calls[-1] == (
+        'iptables -I DRILL_FW_FWD -s 10.0.22.20/32 -d 10.0.0.0/8 '
+        '-p tcp --dport 8080 -m comment --comment drill:1:1 -j DROP'
+    ), calls[-1]
+
+
+def test_add_rejects_bad_addr_and_log(client, mock_bridge, fw_setup):
+    base = {'action': 'block', 'direction': 'forward', 'proto': 'tcp', 'port': 80}
+    for body in (
+        {**base, 'src': 'not-an-ip'},
+        {**base, 'src': '2001:db8::/32'},
+        {**base, 'dst': '10.0.0.0/33'},
+        {**base, 'log': 'yes'},
+    ):
+        r = client.post('/api/sessions/1/nodes/2/firewall', json=body)
+        assert r.status_code == 400, body
+        assert mock_bridge.node_command.call_count == 0 or 'firewall.rule' not in str(
+            mock_bridge.mock_calls
+        )
+
+
+def test_add_log_emits_companion_after_terminal(client, mock_bridge, fw_setup):
+    calls = []
+    mock_bridge.node_command.side_effect = lambda sid, nid, cmd, wait=True, shell=True: (
+        calls.append(cmd) or (0, '')
+    )
+    r = client.post(
+        '/api/sessions/1/nodes/2/firewall',
+        json={'action': 'block', 'direction': 'forward', 'proto': 'tcp', 'port': 8080, 'log': True},
+    )
+    assert r.status_code == 200
+    terminal = next(
+        i for i, c in enumerate(calls) if c.startswith('iptables -I') and c.endswith('-j DROP')
+    )
+    log_cmd = calls[terminal + 1]
+    assert log_cmd.endswith('-j LOG --log-prefix drill:1:1'), log_cmd
+    assert log_cmd.startswith('iptables -I DRILL_FW_FWD -p tcp --dport 8080'), (
+        'LOG 与终端同匹配规格'
+    )
+    assert ' ' not in 'drill:1:1', 'log-prefix 无空格'
+
+
+def test_delete_seq_removes_log_and_terminal(client, mock_bridge, fw_setup):
+    deletes = []
+    mock_bridge.node_command.side_effect = lambda sid, nid, cmd, wait=True, shell=True: (
+        (0, LIST_SAMPLE) if cmd.startswith('iptables -S') else deletes.append(cmd) or (0, '')
+    )
+    r = client.request('DELETE', '/api/sessions/1/nodes/2/firewall', json={'seq': 3})
+    assert r.status_code == 200 and r.json()['data']['removed'] == 2, 'LOG 伴生与终端一并撤'
+    assert all('drill:1:3' in c for c in deletes) and len(deletes) == 2, deletes
+
+
+def test_modify_log_flag(client, mock_bridge, fw_setup):
+    calls = []
+    mock_bridge.node_command.side_effect = lambda sid, nid, cmd, wait=True, shell=True: (
+        (0, LIST_SAMPLE) if cmd.startswith('iptables -S') else calls.append(cmd) or (0, '')
+    )
+    r = client.request(
+        'PATCH',
+        '/api/sessions/1/nodes/2/firewall',
+        json={
+            'seq': 1,
+            'action': 'block',
+            'direction': 'forward',
+            'proto': 'tcp',
+            'port': 22,
+            'log': True,
+        },
+    )
+    assert r.status_code == 200
+    adds = [c for c in calls if c.startswith('iptables -I')]
+    assert (
+        len(adds) == 2
+        and adds[0].endswith('-j DROP')
+        and adds[1].endswith('-j LOG --log-prefix drill:1:1')
+    ), adds
+
+
+def test_export_persists_dual_write_and_topology(client, mock_bridge, monkeypatch, fw_setup):
+    import repository as repo
+
+    audited = []
+    monkeypatch.setattr(
+        __import__('platform_db'), 'write_audit', lambda *a, **k: audited.append((a[0], k))
+    )
+    mock_bridge.node_command.side_effect = lambda sid, nid, cmd, wait=True, shell=True: (
+        0,
+        LIST_SAMPLE,
+    )
+    dep = repo.read('deployments', 'dep-fw')
+    dep['topology_id'] = 'topo-fw'
+    dep['revision'] = 1
+    repo.put('deployments', 'dep-fw', dep)
+    repo.put(
+        'topologies',
+        'topo-fw',
+        {
+            'topology_id': 'topo-fw',
+            'revision': 1,
+            'name': 't-fw',
+            'definition': {
+                'schema_version': 2,
+                'name': 't-fw',
+                'nodes': [
+                    {'id': 2, 'name': 'fw', 'type': 'default', 'model': 'router', 'firewall': True}
+                ],
+                'links': [],
+            },
+        },
+    )
+    repo.put(
+        'session_workspaces',
+        '1',
+        {
+            'core_sid': 1,
+            'drill_id': dep['drill_id'],
+            'deployment_id': 'dep-fw',
+            'bindings': {'2': {'firewall': True}},
+        },
+    )
+    r = client.post('/api/sessions/1/nodes/2/firewall/export')
+    assert r.status_code == 200, r.text
+    data = r.json()['data']
+    assert data['rules'] == 3 and data['topology_saved'] is True and data['topology_revision'] == 2
+    stored = repo.read('deployments', 'dep-fw')['bindings']['2']['firewall_rules']
+    assert stored and all('mark' not in e and 'raw' not in e for e in stored), (
+        '固化列表不带运行时字段'
+    )
+    assert stored[0]['seq'] == 1 and stored[1]['seq'] == 3 and stored[1]['log'] is True
+    ws = repo.read('session_workspaces', '1')
+    assert ws['bindings']['2']['firewall_rules'] == stored, 'workspace 双写一致'
+    topo = repo.read('topologies', 'topo-fw')
+    assert topo['revision'] == 2 and topo['definition']['nodes'][0]['firewall_rules'] == stored
+    assert any(a == 'firewall.export' for a, k in audited)
+
+
+def test_export_409_without_deployment(client, mock_bridge, monkeypatch, fw_setup):
+    monkeypatch.setattr(fw, '_deployment', lambda sid: {'bindings': {'2': {'firewall': True}}})
+    mock_bridge.node_command.side_effect = lambda sid, nid, cmd, wait=True, shell=True: (0, '')
+    r = client.post('/api/sessions/1/nodes/2/firewall/export')
+    assert r.status_code == 409 and '部署记录' in r.text
+
+
+def test_export_skips_topology_when_absent(client, mock_bridge, fw_setup):
+    mock_bridge.node_command.side_effect = lambda sid, nid, cmd, wait=True, shell=True: (0, '')
+    r = client.post('/api/sessions/1/nodes/2/firewall/export')
+    assert r.status_code == 200, r.text
+    assert r.json()['data']['topology_saved'] is False
+
+
+def test_apply_baseline_reapplies_stored_rules(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        fw,
+        '_bridge',
+        lambda: type(
+            'B',
+            (),
+            {
+                'node_command': staticmethod(
+                    lambda sid, nid, cmd, wait=True, shell=True: calls.append(cmd) or (0, '')
+                )
+            },
+        )(),
+    )
+    stored = [
+        {'seq': 1, 'action': 'block', 'direction': 'in', 'proto': 'tcp', 'port': 22},
+        {
+            'seq': 2,
+            'action': 'block',
+            'direction': 'forward',
+            'proto': 'tcp',
+            'port': 8080,
+            'src': '10.0.22.0/24',
+            'log': True,
+        },
+    ]
+    out = fw.apply_baseline(9, [2], {'2': stored})
+    assert calls[0] == fw.BASELINE_CMD, '先清链基线'
+    adds = [c for c in calls if c.startswith('iptables -I')]
+    assert adds == [
+        'iptables -I DRILL_FW_IN -p tcp --dport 22 -m comment --comment drill:9:1 -j DROP',
+        'iptables -I DRILL_FW_FWD -s 10.0.22.0/24 -p tcp --dport 8080 '
+        '-m comment --comment drill:9:2 -j DROP',
+        'iptables -I DRILL_FW_FWD -s 10.0.22.0/24 -p tcp --dport 8080 '
+        '-m comment --comment drill:9:2 -j LOG --log-prefix drill:9:2',
+    ], adds
+    assert out[0]['ok'] and out[0]['applied'] == 3, '1 条直放 + 1 条含 LOG 伴生'
+
+
+def test_apply_baseline_skips_rules_when_baseline_fails(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        fw,
+        '_bridge',
+        lambda: type(
+            'B',
+            (),
+            {
+                'node_command': staticmethod(
+                    lambda sid, nid, cmd, wait=True, shell=True: (
+                        calls.append(cmd) or (1, 'iptables: unknown')
+                    )
+                )
+            },
+        )(),
+    )
+    out = fw.apply_baseline(
+        9,
+        [3],
+        {'3': [{'seq': 1, 'action': 'block', 'direction': 'in', 'proto': 'tcp', 'port': 22}]},
+    )
+    assert out == [{'node_id': 3, 'ok': False, 'rc': 1, 'error': 'iptables: unknown'}]
+    assert not any(c.startswith('iptables -I') for c in calls), '基线失败不重放规则'
+
+
+def test_signature_ignores_firewall_rules():
+    import topologies
+
+    base = {'nodes': [{'id': 1, 'name': 'n'}]}
+    with_rules = {
+        'nodes': [{'id': 1, 'name': 'n', 'firewall_rules': [{'seq': 1, 'action': 'block'}]}]
+    }
+    assert topologies._signature(base) == topologies._signature(with_rules), (
+        '固化基线不触发 supersede'
+    )
+    assert 'firewall_rules' in topologies.BINDING_NODE_FIELDS
 
 
 def test_apply_baseline_runs_and_audits(monkeypatch):

@@ -518,7 +518,9 @@
         if (node.firewall) {
           if (view === 'live' && session?.state === 4) properties.append(firewallPanel(node, session));
           else properties.append(propertyGroup('防火墙', el('p', {class:'muted'},
-            view === 'live' ? '会话启动后可在此可视化封禁/开放端口。' : '防火墙节点:启动会话后在此可视化封禁/开放端口(封禁/开放 × 入站/出站/转发 × tcp/udp)。')));
+            (view === 'live' ? '会话启动后可在此可视化封禁/开放端口。'
+              : '防火墙节点:启动会话后在此可视化封禁/开放端口(封禁/开放 × 入站/出站/转发 × tcp/udp)。')
+            + (node.firewall_rules?.length ? '已固化 ' + node.firewall_rules.length + ' 条基线规则(重启后自动恢复)。' : ''))));
         }
         if (editable()) properties.append(el('div', {class:'topology-property-actions'}, button('删除节点', () => removeNode(node.id))));
         else if (view === 'live' && session?.state === 4 && ['default','router','host','PC','pc','docker','podman'].includes(node.type)) properties.append(nodeOperations(node, session));
@@ -548,25 +550,33 @@
       rule ? (rule.proto === 'udp' ? 'udp' : rule.proto === 'any' ? 'any' : 'tcp') : 'tcp', () => {});
     const portInput = input(rule ? String(rule.port ?? '') : '', () => {}, 'number');
     const ifaceInput = input(rule ? rule.iface || '' : '', () => {});
+    const srcInput = input(rule ? rule.src || '' : '', () => {});
+    const dstInput = input(rule ? rule.dst || '' : '', () => {});
+    let logOn = rule ? rule.log === true : false;
+    const logCheck = checkbox(logOn, value => {logOn = value;}, '匹配包记入内核日志');
     const doSubmit = async () => {
       const port = Number(portInput.value);
       if (!Number.isInteger(port) || port < 1 || port > 65535) {P.localMessage(feedback, '端口须为 1-65535 的整数。', true); return;}
       const payload = {action:aSelect.value, direction:dSelect.value, proto:pSelect.value, port,
-        iface:ifaceInput.value.trim() || undefined};
+        iface:ifaceInput.value.trim() || undefined,
+        src:srcInput.value.trim() || undefined, dst:dstInput.value.trim() || undefined,
+        log:logOn || undefined};
       try {
         const result = editing ? await api(base, 'PATCH', {...payload, seq: editing})
           : await api(base, 'POST', payload);
         P.notice((editing ? '已修改(序号 ' : '已下发(序号 ') + result.seq + ')'
-          + (pSelect.value === 'any' ? '（任意协议,tcp+udp 两条）' : ''));
+          + (pSelect.value === 'any' ? '（任意协议,tcp+udp 两条）' : '') + (logOn ? '（含日志规则）' : ''));
         popup.finish();
         if (onChanged) onChanged();
       } catch (error) {P.localMessage(feedback, (editing ? '修改失败：' : '下发失败：') + error.message, true);}
     };
     const popup = P.modal(editing ? '修改规则（序号 ' + editing + '）' : '增加规则', el('div', {},
-      el('p', {class:'muted'}, 'any 协议展开 tcp+udp 两条同序号;接口可选(留空=全部网卡)。'),
+      el('p', {class:'muted'}, 'any 协议展开 tcp+udp 两条同序号;接口/源/目的可选(留空=不限);记日志=匹配包写入节点内核日志。'),
       feedback,
       el('div', {class:'form-grid'}, field('动作', aSelect), field('方向', dSelect), field('协议', pSelect),
-        field('端口', portInput), field('接口（可选）', ifaceInput))),
+        field('端口', portInput), field('接口（可选）', ifaceInput),
+        field('源地址/IP 或网段（可选）', srcInput), field('目的地址/IP 或网段（可选）', dstInput),
+        field('记日志', logCheck))),
       [], () => {});
     popup.footer.append(button('取消', popup.close), button(editing ? '保存修改' : '下发规则', () => doSubmit(), true));
     return popup;
@@ -584,25 +594,50 @@
         const sig = JSON.stringify(rules);
         if (sig === listWrap.dataset.sig) return;
         listWrap.dataset.sig = sig;
-        const rows = rules.map(r => [
-          r.direction === 'in' ? '入' : r.direction === 'out' ? '出' : '转发',
-          r.action === 'block' ? '封禁' : '开放',
-          r.proto || 'any', r.port ?? '—', String(r.seq),
-          el('div', {class:'actions'},
-            button('编辑', () => ruleFormDialog(node, session, r, sync)),
-            button('撤除', async () => {
-              try {await api(base, 'DELETE', {seq: r.seq}); P.notice('已撤除序号 ' + r.seq + ' 的规则'); sync();}
-              catch (error) {P.notice('撤除失败：' + error.message, true);}
-            })),
-        ]);
+        // 按 seq 合并:LOG 伴生条目并入动作格「·日志」,同 seq 双 proto(any 展开)显示 tcp+udp
+        const groups = new Map();
+        for (const r of rules) {
+          const g = groups.get(r.seq) || {base: null, log: false, entries: []};
+          if (!groups.has(r.seq)) groups.set(r.seq, g);
+          g.entries.push(r);
+          if (r.action === 'log') g.log = true;
+          else if (!g.base) g.base = r;
+        }
+        const rows = [...groups.values()].map(g => {
+          const r = g.base || g.entries[0];
+          const protos = [...new Set(g.entries.filter(e => e.action !== 'log').map(e => e.proto || 'any'))];
+          return [
+            r.direction === 'in' ? '入' : r.direction === 'out' ? '出' : '转发',
+            (r.action === 'block' ? '封禁' : r.action === 'allow' ? '开放' : '日志')
+              + (g.log && r.action !== 'log' ? ' ·日志' : ''),
+            protos.length > 1 ? protos.join('+') : (protos[0] || 'any'),
+            r.port ?? '—', String(r.seq),
+            el('div', {class:'actions'},
+              button('编辑', () => ruleFormDialog(node, session, {...r, log: g.log}, sync)),
+              button('撤除', async () => {
+                try {await api(base, 'DELETE', {seq: r.seq}); P.notice('已撤除序号 ' + r.seq + ' 的规则'); sync();}
+                catch (error) {P.notice('撤除失败：' + error.message, true);}
+              })),
+          ];
+        });
         P.replace(listWrap, rules.length
           ? table(['方向','动作','协议','端口','序号','操作'], rows, 'firewall-rules')
           : el('p', {class:'muted'}, '暂无平台下发的规则(基线全通)。'));
       } catch (error) {P.replace(listWrap, el('p', {class:'notice error'}, '规则读取失败：' + error.message));}
     };
+    const exportBaseline = async () => {
+      try {
+        const result = await api(base + '/export', 'POST');
+        if (result.topology_revision && current) current.revision = result.topology_revision;
+        P.notice('已固化 ' + result.rules + ' 条基线规则'
+          + (result.topology_saved ? '（拓扑已同步至修订 ' + result.topology_revision + ',未来部署继承）' : '（仅本运行记录,重启后恢复）'));
+        sync();
+      } catch (error) {P.notice('导出失败：' + error.message, true);}
+    };
     const popup = P.modal('防火墙规则 · ' + node.name, el('div', {},
-      el('p', {class:'muted'}, '规则带平台标记;any 协议展开 tcp+udp 两条同序号;停止会话即回基线。'),
-      el('div', {class:'actions'}, button('增加规则', () => ruleFormDialog(node, session, null, sync))),
+      el('p', {class:'muted'}, '规则带平台标记;any 协议展开 tcp+udp 两条同序号;停止会话即回基线(已固化规则除外)。'),
+      el('div', {class:'actions'}, button('增加规则', () => ruleFormDialog(node, session, null, sync)),
+        button('导出为基线', exportBaseline)),
       listWrap),
       [], () => {if (timer) clearInterval(timer);});
     popup.footer.append(button('关闭', popup.close));

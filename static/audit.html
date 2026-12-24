@@ -86,6 +86,7 @@ var ACTION_GROUPS = [
   ['防火墙节点', [
     ['firewall.rule', '防火墙规则'],
     ['firewall.baseline', '防火墙基线'],
+    ['firewall.export', '导出为基线'],
   ]],
   ['镜像与靶标包', [
     ['image.import', '导入镜像'],
@@ -171,7 +172,7 @@ var DETAIL_LABELS = {
   veth_host:'宿主 veth', veth_bridge:'网桥 veth', tun:'隧道接口', route_table:'路由表', core_sid:'会话号',
   node_routes:'节点路由', forward_ip:'网关地址', forward_mac:'网关 MAC', script:'脚本',
   action:'动作', direction:'方向', proto:'协议', port:'端口', iface:'接口', seq:'序号', mark:'标记', rules:'下发',
-  updated:'更新',
+  updated:'更新', src:'源地址', dst:'目的地址', log:'记日志', applied:'重放', topology_saved:'拓扑同步',
 };
 // 值的紧凑展示：布尔→是/否，数组→n 项（短数组列值），嵌套对象→字段数，长 ID/长文本截断（完整值放 title）
 function formatValue(v) {

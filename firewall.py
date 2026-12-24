@@ -8,13 +8,20 @@
 DRILL_FW_IN/OUT/FWD 并挂 INPUT/OUTPUT/FORWARD 入口,**启动即清链**,这就是
 「重启回基线」的落地机制。链在节点 netns 内,与宿主 Docker FORWARD 区/DRILL_REALHOST 零交集。
 
-规则:平台语义(动作×方向×协议×端口)映射为链内 iptables 规则,-m comment --comment
-'drill:<sid>:<seq>' 标记(值无空格,组合命令零引号);序号无状态分配——该会话现有标记
-最大值 +1,重启后自然从 1 重计(动态语义);撤除按标记精确删(-S 逐行重建 -D);
-修改(PATCH)=撤旧后按新参数重下发,序号/标记不变。
-proto=any 带端口时展开为 tcp+udp 两条同标记规则。每条操作 write_audit('firewall.rule') 留痕。
+规则:平台语义(动作×方向×协议×端口×可选源/目的网段×可选日志)映射为链内 iptables 规则,
+-m comment --comment 'drill:<sid>:<seq>' 标记(值无空格,组合命令零引号);序号无状态分配
+——该会话现有标记最大值 +1,重启后自然从 1 重计(动态语义);撤除按标记精确删(-S 逐行
+重建 -D);修改(PATCH)=撤旧后按新参数重下发,序号/标记不变。
+proto=any 带端口时展开为 tcp+udp 两条同标记规则;log=true 时每条终端规则再伴生一条
+-j LOG 同标记规则(-I 后发使其居上,先记日志后终止)。每条操作 write_audit('firewall.rule') 留痕。
+
+导出为基线(P2):POST .../firewall/export 把当前规则按链自上而下固化成平台语义列表
+(不带 mark/raw),写入部署绑定 firewall_rules(重启清链后每链倒序重放,mark 按新会话重建、
+序号原样保留)并尽力同步拓扑定义(未来部署继承,revision 乐观锁,失败不拖垮导出)。
 """
 
+import copy
+import ipaddress
 import re
 
 from fastapi import APIRouter, HTTPException
@@ -99,8 +106,13 @@ def _require_firewall(record: dict, node_id: int) -> None:
         raise HTTPException(400, f'节点 {node_id} 不是防火墙节点(定义节点须带 firewall 标记)')
 
 
-def apply_baseline(session_id: int, node_ids) -> list[dict]:
-    """启动钩子入口:对每个防火墙节点重建基线(幂等;失败只记不拦,不阻塞启动)。"""
+def apply_baseline(session_id: int, node_ids, rules_by_node: dict | None = None) -> list[dict]:
+    """启动钩子入口:对每个防火墙节点重建基线(幂等;失败只记不拦,不阻塞启动)。
+
+    rules_by_node = {str(node_id): [导出的固化规则]}——基线清链成功后按链分组、
+    每链倒序重放(-I 前插 → 复现导出时的链自上而下序号);基线失败则跳过重放。
+    """
+    rules_by_node = rules_by_node or {}
     out = []
     for nid in node_ids:
         try:
@@ -111,15 +123,39 @@ def apply_baseline(session_id: int, node_ids) -> list[dict]:
         entry = {'node_id': nid, 'ok': ok, 'rc': rc}
         if not ok:
             entry['error'] = output
+        stored = rules_by_node.get(str(nid)) or []
+        if ok and stored:
+            applied = []
+            for direction in DIRECTION_CHAINS:  # 每链独立倒序重放,-I 前插还原导出时的链自上而下序
+                for rule in reversed([r for r in stored if r.get('direction') == direction]):
+                    results: list = []
+                    _emit_rule(session_id, nid, rule.get('seq') or 0, rule, results)
+                    applied.extend(results)
+            rule_ok = all(r['rc'] == 0 for r in applied)
+            entry['applied'] = len(applied)
+            if not rule_ok:
+                entry['error'] = next(
+                    (r['output'] or f'exit {r["rc"]}' for r in applied if r['rc'] != 0), ''
+                )
+            ok = ok and rule_ok
+            entry['ok'] = ok
         out.append(entry)
-        _audit('firewall.baseline', session_id, nid, ok=ok, rc=rc)
+        audit_detail = {'ok': ok, 'rc': rc}
+        if 'applied' in entry:
+            audit_detail['applied'] = entry['applied']
+        _audit('firewall.baseline', session_id, nid, **audit_detail)
     return out
 
 
 def parse_rules(session_id: int, output: str) -> list[dict]:
-    """iptables -S 输出 → 平台规则列表(只收带本会话 drill 标记的;-S 会展开 -m tcp 等模块)。"""
+    """iptables -S 输出 → 平台规则列表(只收带本会话 drill 标记的;-S 会展开 -m tcp 等模块)。
+
+    pos = 该链内的 0 基位置(-S 行序,即链自上而下);-j LOG 伴生行收为 action='log'。
+    排序按 (direction, seq) 稳定排序,同 seq 的 LOG 保持在终端之上(与链序一致)。
+    """
     rules = []
     chain_direction = {v: k for k, v in DIRECTION_CHAINS.items()}
+    chain_pos: dict = {}  # 各链已收的本会话规则计数——pos = 链内 0 基序(只数带标记规则)
     for line in (output or '').splitlines():
         line = line.strip()
         if not line.startswith('-A '):
@@ -139,7 +175,13 @@ def parse_rules(session_id: int, output: str) -> list[dict]:
             seq = int(mark.rsplit(':', 1)[1])
         except ValueError:
             continue
-        entry = {'direction': chain_direction[parts[1]], 'seq': seq, 'mark': mark, 'raw': line}
+        entry = {
+            'direction': chain_direction[parts[1]],
+            'seq': seq,
+            'mark': mark,
+            'raw': line,
+            'pos': chain_pos.get(parts[1], 0),
+        }
         for idx, token in enumerate(parts):
             if idx + 1 >= len(parts):
                 break
@@ -153,11 +195,18 @@ def parse_rules(session_id: int, output: str) -> list[dict]:
                     pass
             elif token in ('-i', '-o'):
                 entry['iface'] = nxt
+            elif token == '-s':
+                entry['src'] = nxt
+            elif token == '-d':
+                entry['dst'] = nxt
             elif token == '-j' and nxt in ('DROP', 'REJECT'):
                 entry['action'] = 'block'
             elif token == '-j' and nxt == 'ACCEPT':
                 entry['action'] = 'allow'
+            elif token == '-j' and nxt == 'LOG':
+                entry['action'] = 'log'
         if entry.get('action'):
+            chain_pos[parts[1]] = chain_pos.get(parts[1], 0) + 1
             rules.append(entry)
     rules.sort(key=lambda r: (r['direction'], r['seq']))
     return rules
@@ -174,8 +223,11 @@ def _allocate_seq(session_id: int, node_id: int) -> int:
     return max((r['seq'] for r in _list_rules(session_id, node_id)), default=0) + 1
 
 
-def _validated_params(body: dict) -> tuple[str, str, str, int, str]:
-    """POST/PATCH 共用的平台语义校验:action/direction/proto/port/iface。"""
+def _validated_params(body: dict) -> dict:
+    """POST/PATCH 共用的平台语义校验:action/direction/proto/port/iface/src/dst/log。
+
+    src/dst 可选,IPv4 地址或网段(strict=False 归一化,裸 IP 视作 /32);log 可选 bool。
+    """
     action, direction = str(body.get('action') or ''), str(body.get('direction') or '')
     proto = str(body.get('proto') or 'any')
     port, iface = body.get('port'), str(body.get('iface') or '').strip()
@@ -189,7 +241,30 @@ def _validated_params(body: dict) -> tuple[str, str, str, int, str]:
         raise HTTPException(400, 'port 须为 1-65535 的整数')
     if iface and not _IFACE.match(iface):
         raise HTTPException(400, f'iface 非法: {iface}')
-    return action, direction, proto, port, iface
+
+    def _network(value, label):
+        try:
+            net = ipaddress.ip_network(value, strict=False)
+        except ValueError:
+            raise HTTPException(400, f'{label}须为 IPv4 地址或网段: {value}') from None
+        if net.version != 4:
+            raise HTTPException(400, f'{label}须为 IPv4 地址或网段: {value}')
+        return str(net)
+
+    src_raw, dst_raw = str(body.get('src') or '').strip(), str(body.get('dst') or '').strip()
+    log = body.get('log', False)
+    if not isinstance(log, bool):
+        raise HTTPException(400, 'log 仅支持 true / false')
+    return {
+        'action': action,
+        'direction': direction,
+        'proto': proto,
+        'port': port,
+        'iface': iface,
+        'src': _network(src_raw, '源地址') if src_raw else None,
+        'dst': _network(dst_raw, '目的地址') if dst_raw else None,
+        'log': log,
+    }
 
 
 def _run_rule(session_id: int, node_id: int, cmd: str, results: list) -> None:
@@ -200,18 +275,87 @@ def _run_rule(session_id: int, node_id: int, cmd: str, results: list) -> None:
     results.append({'command': cmd, 'rc': rc, 'output': (output or '')[:200]})
 
 
-def _rule_cmd(
-    chain: str, action: str, direction: str, proto: str, port: int, iface: str, mark: str
-) -> str:
-    parts = ['iptables', '-I', chain]
+def _match_spec(chain: str, direction: str, proto: str, port: int, iface: str, src, dst) -> list:
+    """一条规则的匹配部分(链名 + 接口 + 网段 + 协议端口),终端命令与 LOG 命令共用。"""
+    parts = [chain]
     if iface and direction == 'out':
         parts += ['-o', iface]
     elif iface:
         parts += ['-i', iface]  # in=入接口;forward 缺省全接口,给 iface 视作入接口
+    if src:
+        parts += ['-s', src]
+    if dst:
+        parts += ['-d', dst]
     if proto in ('tcp', 'udp'):
         parts += ['-p', proto, '--dport', str(port)]
+    return parts
+
+
+def _rule_cmd(
+    chain: str,
+    action: str,
+    direction: str,
+    proto: str,
+    port: int,
+    iface: str,
+    mark: str,
+    src=None,
+    dst=None,
+) -> str:
+    parts = ['iptables', '-I'] + _match_spec(chain, direction, proto, port, iface, src, dst)
     parts += ['-m', 'comment', '--comment', mark, '-j', 'DROP' if action == 'block' else 'ACCEPT']
     return ' '.join(parts)
+
+
+def _log_cmd(
+    chain: str, direction: str, proto: str, port: int, iface: str, mark: str, src=None, dst=None
+) -> str:
+    # LOG 不终止流程,只记内核日志后继续匹配;必须插在终端规则之上(命令顺序:终端先发,LOG 后发,-I 前插使其居上)。
+    parts = ['iptables', '-I'] + _match_spec(chain, direction, proto, port, iface, src, dst)
+    parts += ['-m', 'comment', '--comment', mark, '-j', 'LOG', '--log-prefix', mark]
+    return ' '.join(parts)
+
+
+def _emit_rule(session_id: int, node_id: int, seq: int, params: dict, results: list) -> None:
+    """按平台语义下发一条规则(终端 + 可选 LOG 伴生);POST/PATCH/基线重放共用。
+
+    seq 由调用方给定(新增=分配,修改/重放=保持);mark 含会话号,重放时按新会话重建。
+    """
+    mark = f'{MARK_PREFIX}{session_id}:{seq}'
+    params = {
+        'iface': None,
+        'src': None,
+        'dst': None,
+        'log': False,
+        **params,
+    }  # 导出规则可省略可选键
+    chain = DIRECTION_CHAINS[params['direction']]
+    kw = {'src': params.get('src'), 'dst': params.get('dst')}
+    for p in ['tcp', 'udp'] if params['proto'] == 'any' else [params['proto']]:
+        _run_rule(
+            session_id,
+            node_id,
+            _rule_cmd(
+                chain,
+                params['action'],
+                params['direction'],
+                p,
+                params['port'],
+                params['iface'],
+                mark,
+                **kw,
+            ),
+            results,
+        )
+        if params.get('log'):
+            _run_rule(
+                session_id,
+                node_id,
+                _log_cmd(
+                    chain, params['direction'], p, params['port'], params['iface'], mark, **kw
+                ),
+                results,
+            )
 
 
 def _delete_cmd_for(raw: str) -> str:
@@ -227,29 +371,18 @@ def add_firewall_rule(session_id: int, node_id: int, body: dict):
     record = _deployment(session_id)
     _require_firewall(record, node_id)
     body = body or {}
-    action, direction, proto, port, iface = _validated_params(body)
+    params = _validated_params(body)
     seq = _allocate_seq(session_id, node_id)
-    mark = f'{MARK_PREFIX}{session_id}:{seq}'
-    protos = ['tcp', 'udp'] if proto == 'any' else [proto]
     results = []
-    for p in protos:
-        _run_rule(
-            session_id,
-            node_id,
-            _rule_cmd(DIRECTION_CHAINS[direction], action, direction, p, port, iface, mark),
-            results,
-        )
+    _emit_rule(session_id, node_id, seq, params, results)
     ok = all(r['rc'] == 0 for r in results)
+    mark = f'{MARK_PREFIX}{session_id}:{seq}'
     _audit(
         'firewall.rule',
         session_id,
         node_id,
         ok=ok,
-        action=action,
-        direction=direction,
-        proto=proto,
-        port=port,
-        iface=iface or None,
+        **{k: v for k, v in params.items() if v not in (None, False)},
         seq=seq,
         rules=results,
     )
@@ -310,33 +443,23 @@ def modify_firewall_rule(session_id: int, node_id: int, body: dict):
     seq = body.get('seq')
     if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
         raise HTTPException(400, 'seq 须为正整数(规则表里的序号)')
-    action, direction, proto, port, iface = _validated_params(body)
+    params = _validated_params(body)
     rules = _list_rules(session_id, node_id)
     targets = [r for r in rules if r['seq'] == seq]
     if not targets:
         raise HTTPException(404, f'序号 {seq} 的规则不存在(可能已被撤除)')
     results = []
-    for target in targets:  # 撤旧:seq 的 any 展开两条一并撤
+    for target in targets:  # 撤旧:seq 的 any 展开两条与 LOG 伴生一并撤
         _run_rule(session_id, node_id, _delete_cmd_for(target['raw']), results)
-    mark = f'{MARK_PREFIX}{session_id}:{seq}'
-    for p in ['tcp', 'udp'] if proto == 'any' else [proto]:
-        _run_rule(
-            session_id,
-            node_id,
-            _rule_cmd(DIRECTION_CHAINS[direction], action, direction, p, port, iface, mark),
-            results,
-        )
+    _emit_rule(session_id, node_id, seq, params, results)
     ok = all(r['rc'] == 0 for r in results)
+    mark = f'{MARK_PREFIX}{session_id}:{seq}'
     _audit(
         'firewall.rule',
         session_id,
         node_id,
         ok=ok,
-        action=action,
-        direction=direction,
-        proto=proto,
-        port=port,
-        iface=iface or None,
+        **{k: v for k, v in params.items() if v not in (None, False)},
         seq=seq,
         mark=mark,
         updated=True,
@@ -346,3 +469,112 @@ def modify_firewall_rule(session_id: int, node_id: int, body: dict):
         failed = next(r for r in results if r['rc'] != 0)
         raise HTTPException(502, f'规则修改失败: {failed["output"] or "exit " + str(failed["rc"])}')
     return {'ok': True, 'data': {'seq': seq, 'mark': mark, 'rules': results}}
+
+
+def _export_rules(rules: list) -> list:
+    """回读规则 → 可固化规则列表(平台语义,不带 mark/raw——mark 含会话号,重放按新会话重建)。
+
+    按 (direction, seq, proto) 分组:终端条目为基,同组 LOG 伴生置 log=True;any 展开的
+    tcp+udp 保留为两条(重放等效)。存储顺序 = 链自上而下(DIRECTION_CHAINS 链序 × pos 升序),
+    apply_baseline 重放时每链倒序 -I 前插即复现该链序。
+    """
+    groups: dict = {}
+    for r in rules:
+        key = (r['direction'], r['seq'], r.get('proto') or 'any')
+        g = groups.setdefault(key, {'base': None, 'log': False})
+        if r['action'] == 'log':
+            g['log'] = True
+        elif g['base'] is None:
+            g['base'] = r
+    exported = []
+    for direction in DIRECTION_CHAINS:
+        members = sorted(
+            ((k, v) for k, v in groups.items() if k[0] == direction),
+            key=lambda item: (item[1]['base'] or {}).get('pos', 1 << 30),
+        )
+        for (_, seq, proto), g in members:
+            base = g['base']
+            if not base:
+                continue
+            entry = {
+                'seq': seq,
+                'action': base['action'],
+                'direction': direction,
+                'proto': proto,
+                'port': base.get('port'),
+            }
+            for opt in ('iface', 'src', 'dst'):
+                if base.get(opt):
+                    entry[opt] = base[opt]
+            if g['log']:
+                entry['log'] = True
+            exported.append(entry)
+    return exported
+
+
+def _sync_topology(record: dict, node_id: int, rules: list) -> int | None:
+    """尽力把固化规则写进拓扑定义(未来部署继承);任何失败返回 None,不拖垮导出。"""
+    import repository as repo
+    import topologies
+
+    topology_id = record.get('topology_id')
+    if not topology_id:
+        return None
+    topo = repo.read('topologies', topology_id)
+    if not isinstance(topo, dict) or not isinstance(topo.get('definition'), dict):
+        return None
+    definition = copy.deepcopy(topo['definition'])
+    node = next(
+        (n for n in definition.get('nodes') or [] if str(n.get('id')) == str(node_id)), None
+    )
+    if node is None:
+        return None
+    node['firewall_rules'] = copy.deepcopy(rules)
+    try:
+        with topologies.mutation_lock:
+            saved = topologies.save(
+                {'definition': definition, 'revision': topo.get('revision')}, topology_id
+            )
+    except (ValueError, HTTPException):
+        return None
+    return (saved or {}).get('revision')
+
+
+@router.post('/api/sessions/{session_id}/nodes/{node_id}/firewall/export')
+def export_firewall_baseline(session_id: int, node_id: int):
+    """导出为基线:当前运行规则固化为节点基线——部署绑定(重启清链后重放)+ 拓扑定义(未来部署继承)。
+
+    导出 0 条合法(显式回全通基线)。拓扑同步尽力而为:失败只记审计,绑定写入不受影响。
+    """
+    _require_running(session_id)
+    record = _deployment(session_id)
+    _require_firewall(record, node_id)
+    deployment_id = record.get('deployment_id')
+    if not deployment_id:
+        raise HTTPException(409, '当前会话无部署记录,规则无法固化')
+    rules = _export_rules(_list_rules(session_id, node_id))
+    import topologies
+
+    saved = topologies.set_node_binding_field(session_id, node_id, {'firewall_rules': rules})
+    if not saved:
+        raise HTTPException(502, '基线写入部署绑定失败')
+    revision = _sync_topology(record, node_id, rules)
+    _audit(
+        'firewall.export',
+        session_id,
+        node_id,
+        ok=True,
+        rules=len(rules),
+        deployment_id=deployment_id,
+        topology_saved=revision is not None,
+        **({'topology_revision': revision} if revision is not None else {}),
+    )
+    return {
+        'ok': True,
+        'data': {
+            'rules': len(rules),
+            'deployment_id': deployment_id,
+            'topology_saved': revision is not None,
+            'topology_revision': revision,
+        },
+    }
