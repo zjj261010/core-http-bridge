@@ -721,7 +721,7 @@ def used_wg_interfaces() -> set[int]:
     return {int(m) for m in re.findall(r'\bwg(\d+):', out if rc == 0 and out else '')}
 
 
-def wg_identity_for(address: str, name: str) -> dict:
+def wg_identity_for(address: str, name: str, extra_used=()) -> dict:
     """真机的持久 wg 身份：{'wg_index': 接口名/端口序号, 'wg_slice': 池内片序号}。
 
     身份按真机地址（识别键）绑定——同一台真机跨部署永远同一接口、同一端口、同一 /30，
@@ -745,7 +745,9 @@ def wg_identity_for(address: str, name: str) -> dict:
         while wg_index in used:
             wg_index += 1
     if wg_slice is None:
-        used = used_indexes()
+        # extra_used:同一部署批次里先前分配的片（ssh 或 wg）——它们还不在活跃部署记录里,
+        # 全局 used_indexes 看不见,不传入就会同批互抢（2026-12-24 三轮复检）
+        used = used_indexes() | set(extra_used or ())
         wg_slice = 0
         while wg_slice in used:
             wg_slice += 1
@@ -1666,7 +1668,7 @@ def _takeover_locked(
             # 先规划一遍：声明层面的问题（网段推不出、无空闲网关地址）在这里暴露，不产生任何宿主命令。
             # wireguard 的持久序号先落注册表（幂等——身份先于一切，声明检查与正式规划共用同一序号）；
             # 其余承载按序号 0 做声明检查，隧道序号要读宿主与活跃部署，放到声明成立之后再算
-            ident = wg_identity_for(host['address'], host['name']) if wg else None
+            ident = wg_identity_for(host['address'], host['name'], extra_used=used) if wg else None
             p = plan(
                 definition,
                 host,
@@ -1689,10 +1691,14 @@ def _takeover_locked(
             continue
         index = 0
         if tunnel:
-            if not wg:
-                if used is None:
-                    used = used_indexes()
+            if used is None:
+                used = used_indexes()
+            if wg:
+                # 本批账本记下 wg 的片：同批后续 ssh 的 next_index 与后续 wg 的 extra_used 都据此让开
+                used.add(ident['wg_slice'])
+            else:
                 index = next_index(used)
+                used.add(index)
                 p = plan(definition, host, core_sid, index, pool, taken)
         r10 = (
             ['声明了 credential——wireguard 承载不参与真机控制，已被忽略（R10）']
@@ -1719,8 +1725,6 @@ def _takeover_locked(
                 }
             )
             continue
-        if tunnel and not wg:
-            used.add(index)
         taken.add(ipaddress.ip_address(p.forward_ip.split('/')[0]))
         result = ensure(p)
         pushed = {'node_neighbors': [], 'return_routes': []}

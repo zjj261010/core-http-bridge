@@ -2955,3 +2955,54 @@ def test_wireguard_conf_download_endpoint_audits_and_404s(client, monkeypatch, t
     assert 'realhost.wireguard_conf.download' in audited, 'conf 含私钥材料，下载必须留痕'
     assert client.get('/deployments/dep-wg/realhosts/none/wireguard-conf').status_code == 404
     assert client.get('/deployments/nope/realhosts/win7/wireguard-conf').status_code == 404
+
+
+def test_wg_identity_extra_used_forces_slice_skip(monkeypatch):
+    import repository as repo
+
+    repo.initialize()
+    monkeypatch.setattr(rh, '_run', lambda cmd, timeout=120: (0, ''))
+    ident = rh.wg_identity_for('106.14.183.130', '真机-x', extra_used={0, 3})
+    assert ident['wg_slice'] == 1, '本批已占片 0/3 须让开: %s' % ident
+
+
+def test_takeover_locked_mixed_batch_slices_do_not_collide(monkeypatch):
+    """同一部署里 ssh 与 wireguard 混布:两种次序都不得同片(2026-12-24 三轮复检)。"""
+    import repository as repo
+
+    repo.initialize()
+    monkeypatch.setattr(rh, '_run', lambda cmd, timeout=120: (0, ''))
+    monkeypatch.setattr(rh, 'preflight', lambda p, sid=None: (None, []))
+    monkeypatch.setattr(rh, 'ensure', lambda p: {'ok': True, 'step': None, 'error': None})
+    monkeypatch.setattr(
+        rh, 'push_node_config', lambda *a, **k: {'node_neighbors': [], 'return_routes': []}
+    )
+    monkeypatch.setattr(rh, '_iface_mac', lambda name: 'aa:bb:cc:dd:ee:ff')
+    monkeypatch.setattr(rh, 'wg_host_keypair', lambda runner=None: ('/k', 'HOSTPUB'))
+    monkeypatch.setattr(rh, 'wg_client_keypair', lambda address, runner=None: ('/ck', 'CLIENTPUB'))
+
+    # ssh 在前、wg 在后
+    states = rh._takeover_locked(
+        definition(), [host(), host(id='rh-2', name='真机-wg', transport='wireguard')], 9
+    )
+    ssh_p, wg_p = rh._state_to_plan(states[0]), rh._state_to_plan(states[1])
+    assert (ssh_p.tunnel_net, wg_p.tunnel_net) == ('10.250.0.0/30', '10.250.0.4/30'), (
+        'ssh 在前占片 0,wg 须让到片 1: %s / %s' % (ssh_p.tunnel_net, wg_p.tunnel_net)
+    )
+    assert ssh_p.route_table != wg_p.route_table
+
+    # 反序:wg 在前、ssh 在后(各机独立地址——身份按地址持久,同地址会被识别为同一台)
+    states2 = rh._takeover_locked(
+        definition(),
+        [
+            host(id='rh-3', name='真机-wg2', transport='wireguard', address='203.0.114.5'),
+            host(id='rh-4', name='真机-ssh2', address='203.0.114.6'),
+        ],
+        10,
+    )
+    wg2_p, ssh2_p = rh._state_to_plan(states2[0]), rh._state_to_plan(states2[1])
+    assert wg2_p.tunnel_net == '10.250.0.0/30' and ssh2_p.tunnel_net == '10.250.0.8/30', (
+        'wg2 让开注册表里批 1 的片 1 取片 0,ssh 须取片 2: %s / %s'
+        % (wg2_p.tunnel_net, ssh2_p.tunnel_net)
+    )
+    assert wg2_p.route_table != ssh2_p.route_table
