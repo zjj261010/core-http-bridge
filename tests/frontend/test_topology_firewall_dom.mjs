@@ -86,7 +86,7 @@ import vm from 'vm';
 const managerSrc = readFileSync('/opt/core-http-bridge/static/topology-manager.js', 'utf-8');
 if (!managerSrc.trimEnd().endsWith('})();')) throw Error('topology-manager.js 尾部结构变化');
 const hooked = managerSrc.trimEnd().slice(0, -'})();'.length) +
-  'window.__test={setDefinition,canvasNodes,addNative,nodeKind,firewallPanel,firewallRulesDialog,allNodes,refresh};})();';
+  'window.__test={setDefinition,canvasNodes,addNative,nodeKind,firewallPanel,firewallRulesDialog,ruleFormDialog,allNodes,refresh};})();';
 const bundle = ['platform-ui.js', 'native-services.js', 'network-activity.js', 'topology-addressing.js']
   .map(file => readFileSync('/opt/core-http-bridge/static/' + file, 'utf-8')).join('\n;\n') + '\n;\n' + hooked;
 vm.runInThisContext(bundle, {filename: 'topologies.bundle.js'});
@@ -133,9 +133,11 @@ await settle();
 assert(byText(document.getElementById('app'), '会话启动后可在此可视化封禁/开放端口').length > 0, 'live 未运行提示缺失');
 passed++; console.log('✓ live 未运行提示');
 
-// ── ③ RUNTIME(state 4):面板入口 + 弹窗规则表(改/撤/增) ──
+// ── ③ RUNTIME(state 4):面板入口 + 规则弹窗(表格+增加规则按钮) + 增/改独立弹窗 ──
 const byLabel = (root, text) => findAll(root, n => n.tag === 'button'
   && (n.textContent === text || (n.children || []).some(c => c.textContent === text)));
+const dialogByTitle = title => findAll(document.body, n => n.tag === 'dialog'
+  && (n._attrs?.['aria-label'] || '').includes(title))[0];
 ROUTES['/topology-workspace?summary=true'] = {topologies:[], deployments:[],
   sessions:[{id:3, state:4, identity:'id-3', drill_id:'d-x'}], native_models:{}};
 await T.refresh(false);   // 让 contextSession() 能匹配到 state=4 的会话(data 缓存来自 summary)
@@ -147,47 +149,48 @@ const opener = byLabel(app, '规则配置…')[0];
 assert(opener, '规则配置入口按钮缺失');
 opener.dispatch('click');
 await settle();
-const dialog = findAll(document.body, n => n.tag === 'dialog')[0];
+const dialog = dialogByTitle('防火墙规则');
 assert(dialog, '规则弹窗未打开');
 assert(byText(dialog, '8080').length > 0 && byText(dialog, '封禁').length > 0, '弹窗规则表未渲染出规则');
 assert(byText(dialog, '暂无平台下发的规则').length === 0, '有规则却显示空态');
-// 改:点首行「编辑」→ 表单回填 → 保存 → PATCH(序号不变)
-const editBtn = byLabel(dialog, '编辑')[0];
-assert(editBtn, '编辑按钮缺失');
-editBtn.dispatch('click');
-const portField = findAll(dialog, n => n._attrs?.['aria-label'] === '端口')[0];
-assert(portField && portField.value === '8080', '编辑未回填端口');
-assert(byText(dialog, '正在编辑序号 1').length > 0, '编辑态提示缺失');
-portField.value = '9999';
-const saveBtn = findAll(dialog, n => n.tag === 'button' && (n.textContent || '').includes('保存修改'))[0];
-assert(saveBtn, '保存修改按钮缺失');
-saveBtn.dispatch('click');
+const addBtn = byLabel(dialog, '增加规则')[0];
+assert(addBtn, '表格上方增加规则按钮缺失');
+// 增:点「增加规则」→ 独立弹窗表单 → 下发 → POST
+addBtn.dispatch('click');
 await settle();
-assert(CALLS.some(c => c.startsWith('PATCH ') && c.includes('/firewall')), '修改未调 PATCH 端点');
-assert(byText(dialog, '已修改(序号 1)').length > 0, '修改成功提示缺失');
-// 撤:首行「撤除」→ DELETE
-const removeBtn = byLabel(dialog, '撤除')[0];
-removeBtn.dispatch('click');
-await settle();
-assert(CALLS.some(c => c.startsWith('DELETE ') && c.includes('/firewall')), '撤除未调端点');
-// 增:表单已复位,填端口 → 下发 → POST
-const submit = byLabel(dialog, '下发规则')[0];
-assert(submit, '复位后下发按钮未恢复');
+const addDialog = dialogByTitle('增加规则');
+assert(addDialog && addDialog !== dialog, '增加规则应开独立弹窗');
+const portField = findAll(addDialog, n => n._attrs?.['aria-label'] === '端口')[0];
+assert(portField, '增加弹窗缺端口输入');
 const callsBefore = CALLS.length;
 portField.value = '8080';
-submit.dispatch('click');
+byLabel(addDialog, '下发规则')[0].dispatch('click');
 await settle();
 assert(CALLS.slice(callsBefore).some(c => c.startsWith('POST ') && c.includes('/firewall')), '下发未调端点');
-passed++; console.log('✓ RUNTIME 弹窗:规则表 + 改(PATCH) + 撤(DELETE) + 增(POST)');
+// 改:表格行「编辑」→ 独立弹窗(回填) → 保存 → PATCH(序号不变)
+byLabel(dialog, '编辑')[0].dispatch('click');
+await settle();
+const editDialog = dialogByTitle('修改规则');
+assert(editDialog, '修改规则应开独立弹窗');
+const ePort = findAll(editDialog, n => n._attrs?.['aria-label'] === '端口')[0];
+assert(ePort && ePort.value === '8080', '编辑未回填端口');
+ePort.value = '9999';
+byLabel(editDialog, '保存修改')[0].dispatch('click');
+await settle();
+assert(CALLS.some(c => c.startsWith('PATCH ') && c.includes('/firewall')), '修改未调 PATCH 端点');
+// 撤:表格行「撤除」→ DELETE
+byLabel(dialog, '撤除')[0].dispatch('click');
+await settle();
+assert(CALLS.some(c => c.startsWith('DELETE ') && c.includes('/firewall')), '撤除未调端点');
+passed++; console.log('✓ RUNTIME 弹窗:表格 + 增加规则独立弹窗 + 改(PATCH) + 撤(DELETE)');
 
-// ── ④ 直接调 firewallRulesDialog:端口非法本地拦截(不发光) ──
-const popup = T.firewallRulesDialog({id:5, name:'防火墙 5'}, {id:3});
+// ── ④ 直接调 ruleFormDialog:端口非法本地拦截(不发光) ──
+const popup = T.ruleFormDialog({id:5, name:'防火墙 5'}, {id:3}, null, () => {});
 await settle();
 const badPort = findAll(popup.dialog, n => n._attrs?.['aria-label'] === '端口')[0];
 badPort.value = '0'; badPort.dispatch('input', {target:{value:'0'}});
 const before = CALLS.length;
-const submit2 = byLabel(popup.dialog, '下发规则')[0];
-submit2.dispatch('click');
+byLabel(popup.dialog, '下发规则')[0].dispatch('click');
 await settle();
 assert(CALLS.length === before, '端口非法不得发请求');
 assert(byText(popup.dialog, '端口须为 1-65535').length > 0, '端口校验提示缺失');
