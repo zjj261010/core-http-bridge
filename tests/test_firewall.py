@@ -246,6 +246,106 @@ def test_delete_by_mark_unquoted(client, mock_bridge, monkeypatch, fw_setup):
     assert r.status_code == 400
 
 
+def test_modify_replaces_rule_keeping_seq(client, mock_bridge, monkeypatch, fw_setup):
+    """PATCH = 撤旧 + 同序号重下发;改方向落到新链,标记不变。"""
+    audited = []
+    monkeypatch.setattr(
+        __import__('platform_db'), 'write_audit', lambda *a, **k: audited.append((a[0], k))
+    )
+    calls = []
+
+    def fake(sid, nid, cmd, wait=True, shell=True):
+        calls.append(cmd)
+        return (0, LIST_SAMPLE) if cmd.startswith('iptables -S') else (0, '')
+
+    mock_bridge.node_command.side_effect = fake
+    r = client.request(
+        'PATCH',
+        '/api/sessions/1/nodes/2/firewall',
+        json={'seq': 1, 'action': 'allow', 'direction': 'forward', 'proto': 'udp', 'port': 9999},
+    )
+    assert r.status_code == 200, r.text
+    data = r.json()['data']
+    assert data['seq'] == 1 and data['mark'] == 'drill:1:1', '序号/标记保持不变'
+    assert calls[0].startswith('iptables -S DRILL_FW_IN')
+    assert calls[1] == (
+        'iptables -D DRILL_FW_IN -p tcp -m tcp --dport 22 -m comment --comment drill:1:1 -j DROP'
+    ), calls[1]
+    assert calls[2] == (
+        'iptables -I DRILL_FW_FWD -p udp --dport 9999 -m comment --comment drill:1:1 -j ACCEPT'
+    ), calls[2]
+    entry = next(
+        k for a, k in audited if a == 'firewall.rule' and k.get('detail', {}).get('updated')
+    )
+    assert entry['detail']['ok'] and entry['detail']['seq'] == 1 and entry['detail']['port'] == 9999
+
+
+def test_modify_proto_any_expands_two_rules_same_mark(client, mock_bridge, fw_setup):
+    calls = []
+    mock_bridge.node_command.side_effect = lambda sid, nid, cmd, wait=True, shell=True: (
+        calls.append(cmd) or (0, LIST_SAMPLE)
+        if cmd.startswith('iptables -S')
+        else calls.append(cmd) or (0, '')
+    )
+    r = client.request(
+        'PATCH',
+        '/api/sessions/1/nodes/2/firewall',
+        json={'seq': 1, 'action': 'block', 'direction': 'out', 'proto': 'any', 'port': 53},
+    )
+    assert r.status_code == 200
+    adds = [c for c in calls if c.startswith('iptables -I')]
+    assert adds == [
+        'iptables -I DRILL_FW_OUT -p tcp --dport 53 -m comment --comment drill:1:1 -j DROP',
+        'iptables -I DRILL_FW_OUT -p udp --dport 53 -m comment --comment drill:1:1 -j DROP',
+    ], adds
+    assert len([c for c in calls if c.startswith('iptables -D')]) == 1, '旧单条只撤一条'
+
+
+def test_modify_rejects_bad_seq_params_and_non_firewall(client, mock_bridge, fw_setup):
+    base = {'action': 'block', 'direction': 'forward', 'proto': 'tcp', 'port': 80}
+    for body in (
+        {**base, 'seq': 0},
+        {**base, 'seq': '1'},
+        {**base, 'seq': 1, 'action': 'drop'},
+        {**base, 'seq': 1, 'proto': 'gre'},
+        {**base, 'seq': 1, 'port': 70000},
+        {**base, 'seq': 1, 'iface': 'a;b'},
+    ):
+        r = client.request('PATCH', '/api/sessions/1/nodes/2/firewall', json=body)
+        assert r.status_code == 400, body
+    r = client.request('PATCH', '/api/sessions/1/nodes/3/firewall', json={**base, 'seq': 1})
+    assert r.status_code == 400 and '不是防火墙节点' in r.text
+
+
+def test_modify_missing_seq_404(client, mock_bridge, fw_setup):
+    mock_bridge.node_command.side_effect = lambda sid, nid, cmd, wait=True, shell=True: (
+        0,
+        LIST_SAMPLE,
+    )
+    r = client.request(
+        'PATCH',
+        '/api/sessions/1/nodes/2/firewall',
+        json={'seq': 99, 'action': 'block', 'direction': 'forward', 'proto': 'tcp', 'port': 80},
+    )
+    assert r.status_code == 404 and '可能已被撤除' in r.text
+
+
+def test_modify_failure_reports_502(client, mock_bridge, fw_setup):
+    mock_bridge.node_command.side_effect = lambda sid, nid, cmd, wait=True, shell=True: (
+        (0, LIST_SAMPLE)
+        if cmd.startswith('iptables -S')
+        else (1, 'iptables: Permission denied')
+        if cmd.startswith('iptables -I')
+        else (0, '')
+    )
+    r = client.request(
+        'PATCH',
+        '/api/sessions/1/nodes/2/firewall',
+        json={'seq': 1, 'action': 'block', 'direction': 'forward', 'proto': 'tcp', 'port': 443},
+    )
+    assert r.status_code == 502 and '规则修改失败' in r.text and 'Permission denied' in r.text
+
+
 def test_apply_baseline_runs_and_audits(monkeypatch):
     audited = []
     monkeypatch.setattr(

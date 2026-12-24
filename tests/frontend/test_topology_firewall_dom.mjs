@@ -1,6 +1,7 @@
 /* mock-DOM 整页测试：topology-manager.js 防火墙节点 P1（防火墙节点设计-20261224 §3.3）
-   覆盖：① 构件建节点（firewall 标记落定义 + nodeKind 防火墙）② 定义态提示 ③ RUNTIME 面板
-        （规则表就地渲染 / 下发表单 / 撤除）④ live 未运行提示
+   覆盖：① 构件建节点（firewall 标记落定义 + nodeKind 防火墙 + 面板只留防火墙相关项）
+        ② 定义态提示 ③ RUNTIME 规则弹窗（表格渲染 / 编辑 PATCH / 撤除 DELETE / 下发 POST）
+        ④ 端口非法本地拦截
    抓的是 new Function 查不出的运行时错 */
 import {readFileSync} from 'fs';
 import assert from 'assert';
@@ -63,6 +64,7 @@ globalThis.fetch = async (url, init={}) => {
   const method = init.method || 'GET';
   CALLS.push(method + ' ' + url);
   if (method === 'POST' && url.includes('/firewall')) return {ok:true, json: async () => ({ok:true, data:{seq:7, mark:'drill:3:7', rules:[]}})};
+  if (method === 'PATCH' && url.includes('/firewall')) return {ok:true, json: async () => ({ok:true, data:{seq:1, mark:'drill:3:1', rules:[]}})};
   if (method === 'DELETE' && url.includes('/firewall')) return {ok:true, json: async () => ({ok:true, data:{removed:1, seq:1}})};
   const key = Object.keys(ROUTES).find(route => url.startsWith(route));
   return {ok:true, json: async () => (key ? {ok:true, data:ROUTES[key]} : {ok:true, data:{}})};
@@ -84,7 +86,7 @@ import vm from 'vm';
 const managerSrc = readFileSync('/opt/core-http-bridge/static/topology-manager.js', 'utf-8');
 if (!managerSrc.trimEnd().endsWith('})();')) throw Error('topology-manager.js 尾部结构变化');
 const hooked = managerSrc.trimEnd().slice(0, -'})();'.length) +
-  'window.__test={setDefinition,canvasNodes,addNative,nodeKind,firewallPanel,allNodes,refresh};})();';
+  'window.__test={setDefinition,canvasNodes,addNative,nodeKind,firewallPanel,firewallRulesDialog,allNodes,refresh};})();';
 const bundle = ['platform-ui.js', 'native-services.js', 'network-activity.js', 'topology-addressing.js']
   .map(file => readFileSync('/opt/core-http-bridge/static/' + file, 'utf-8')).join('\n;\n') + '\n;\n' + hooked;
 vm.runInThisContext(bundle, {filename: 'topologies.bundle.js'});
@@ -131,7 +133,9 @@ await settle();
 assert(byText(document.getElementById('app'), '会话启动后可在此可视化封禁/开放端口').length > 0, 'live 未运行提示缺失');
 passed++; console.log('✓ live 未运行提示');
 
-// ── ③ RUNTIME 面板(state 4):规则表渲染 + 下发 + 撤除 ──
+// ── ③ RUNTIME(state 4):面板入口 + 弹窗规则表(改/撤/增) ──
+const byLabel = (root, text) => findAll(root, n => n.tag === 'button'
+  && (n.textContent === text || (n.children || []).some(c => c.textContent === text)));
 ROUTES['/topology-workspace?summary=true'] = {topologies:[], deployments:[],
   sessions:[{id:3, state:4, identity:'id-3', drill_id:'d-x'}], native_models:{}};
 await T.refresh(false);   // 让 contextSession() 能匹配到 state=4 的会话(data 缓存来自 summary)
@@ -139,34 +143,55 @@ T.setDefinition(DEFINITION, null, 'live', {sid:3, identity:'id-3', deployment_id
 await settle();
 const panel = byText(document.getElementById('app'), '防火墙规则').at(-1);
 assert(panel, 'RUNTIME 面板未渲染');
-assert(byText(app, '8080').length > 0 && byText(app, '封禁').length > 0, '规则表未渲染出规则');
-assert(byText(app, '暂无平台下发的规则').length === 0, '有规则却显示空态');
+const opener = byLabel(app, '规则配置…')[0];
+assert(opener, '规则配置入口按钮缺失');
+opener.dispatch('click');
+await settle();
+const dialog = findAll(document.body, n => n.tag === 'dialog')[0];
+assert(dialog, '规则弹窗未打开');
+assert(byText(dialog, '8080').length > 0 && byText(dialog, '封禁').length > 0, '弹窗规则表未渲染出规则');
+assert(byText(dialog, '暂无平台下发的规则').length === 0, '有规则却显示空态');
+// 改:点首行「编辑」→ 表单回填 → 保存 → PATCH(序号不变)
+const editBtn = byLabel(dialog, '编辑')[0];
+assert(editBtn, '编辑按钮缺失');
+editBtn.dispatch('click');
+const portField = findAll(dialog, n => n._attrs?.['aria-label'] === '端口')[0];
+assert(portField && portField.value === '8080', '编辑未回填端口');
+assert(byText(dialog, '正在编辑序号 1').length > 0, '编辑态提示缺失');
+portField.value = '9999';
+const saveBtn = findAll(dialog, n => n.tag === 'button' && (n.textContent || '').includes('保存修改'))[0];
+assert(saveBtn, '保存修改按钮缺失');
+saveBtn.dispatch('click');
+await settle();
+assert(CALLS.some(c => c.startsWith('PATCH ') && c.includes('/firewall')), '修改未调 PATCH 端点');
+assert(byText(dialog, '已修改(序号 1)').length > 0, '修改成功提示缺失');
+// 撤:首行「撤除」→ DELETE
+const removeBtn = byLabel(dialog, '撤除')[0];
+removeBtn.dispatch('click');
+await settle();
+assert(CALLS.some(c => c.startsWith('DELETE ') && c.includes('/firewall')), '撤除未调端点');
+// 增:表单已复位,填端口 → 下发 → POST
+const submit = byLabel(dialog, '下发规则')[0];
+assert(submit, '复位后下发按钮未恢复');
 const callsBefore = CALLS.length;
-const portField = findAll(app, n => n._attrs?.['aria-label'] === '端口')[0];
-assert(portField, '端口输入未找到');
-portField.value = '8080'; portField.dispatch('input', {target:{value:'8080'}});
-const submit = findAll(app, n => n.tag === 'button' && (n.children || []).some(c => c.textContent === '下发规则'))[0];
-assert(submit, '下发按钮未找到');
+portField.value = '8080';
 submit.dispatch('click');
 await settle();
 assert(CALLS.slice(callsBefore).some(c => c.startsWith('POST ') && c.includes('/firewall')), '下发未调端点');
-const removeBtn = findAll(app, n => n.tag === 'button' && (n.children || []).some(c => c.textContent === '撤除'))[0]
-  || byText(app, '撤除').at(-1);
-if (removeBtn) { removeBtn.dispatch('click'); await settle(); }
-assert(CALLS.some(c => c.startsWith('DELETE ') && c.includes('/firewall')), '撤除未调端点');
-passed++; console.log('✓ RUNTIME 面板:规则表 + 下发(POST) + 撤除(DELETE)');
+passed++; console.log('✓ RUNTIME 弹窗:规则表 + 改(PATCH) + 撤(DELETE) + 增(POST)');
 
-// ── ④ 直接调 firewallPanel:端口非法本地拦截(不发光) ──
-const area = document.createElement('div');
-const group = T.firewallPanel(area, {id:3});
-const badPort = findAll(group, n => n._attrs?.['aria-label'] === '端口')[0];
+// ── ④ 直接调 firewallRulesDialog:端口非法本地拦截(不发光) ──
+const popup = T.firewallRulesDialog({id:5, name:'防火墙 5'}, {id:3});
+await settle();
+const badPort = findAll(popup.dialog, n => n._attrs?.['aria-label'] === '端口')[0];
 badPort.value = '0'; badPort.dispatch('input', {target:{value:'0'}});
-const submit2 = findAll(group, n => n.tag === 'button' && (n.children || []).some(c => c.textContent === '下发规则'))[0];
 const before = CALLS.length;
+const submit2 = byLabel(popup.dialog, '下发规则')[0];
 submit2.dispatch('click');
 await settle();
 assert(CALLS.length === before, '端口非法不得发请求');
-assert(byText(group, '端口须为 1-65535').length > 0, '端口校验提示缺失');
+assert(byText(popup.dialog, '端口须为 1-65535').length > 0, '端口校验提示缺失');
+popup.finish();
 passed++; console.log('✓ 端口校验:非法值本地拦截');
 
 console.log('\n全部通过（' + passed + ' 项）');

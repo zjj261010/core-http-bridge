@@ -10,7 +10,8 @@ DRILL_FW_IN/OUT/FWD 并挂 INPUT/OUTPUT/FORWARD 入口,**启动即清链**,这�
 
 规则:平台语义(动作×方向×协议×端口)映射为链内 iptables 规则,-m comment --comment
 'drill:<sid>:<seq>' 标记(值无空格,组合命令零引号);序号无状态分配——该会话现有标记
-最大值 +1,重启后自然从 1 重计(动态语义);撤除按标记精确删(-S 逐行重建 -D)。
+最大值 +1,重启后自然从 1 重计(动态语义);撤除按标记精确删(-S 逐行重建 -D);
+修改(PATCH)=撤旧后按新参数重下发,序号/标记不变。
 proto=any 带端口时展开为 tcp+udp 两条同标记规则。每条操作 write_audit('firewall.rule') 留痕。
 """
 
@@ -173,6 +174,32 @@ def _allocate_seq(session_id: int, node_id: int) -> int:
     return max((r['seq'] for r in _list_rules(session_id, node_id)), default=0) + 1
 
 
+def _validated_params(body: dict) -> tuple[str, str, str, int, str]:
+    """POST/PATCH 共用的平台语义校验:action/direction/proto/port/iface。"""
+    action, direction = str(body.get('action') or ''), str(body.get('direction') or '')
+    proto = str(body.get('proto') or 'any')
+    port, iface = body.get('port'), str(body.get('iface') or '').strip()
+    if action not in ACTIONS:
+        raise HTTPException(400, 'action 仅支持 block / allow')
+    if direction not in DIRECTION_CHAINS:
+        raise HTTPException(400, 'direction 仅支持 in / out / forward')
+    if proto not in PROTOS:
+        raise HTTPException(400, 'proto 仅支持 tcp / udp / any')
+    if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+        raise HTTPException(400, 'port 须为 1-65535 的整数')
+    if iface and not _IFACE.match(iface):
+        raise HTTPException(400, f'iface 非法: {iface}')
+    return action, direction, proto, port, iface
+
+
+def _run_rule(session_id: int, node_id: int, cmd: str, results: list) -> None:
+    try:
+        rc, output = _node_command(session_id, node_id, cmd)
+    except Exception as error:
+        rc, output = None, str(error)[:200]
+    results.append({'command': cmd, 'rc': rc, 'output': (output or '')[:200]})
+
+
 def _rule_cmd(
     chain: str, action: str, direction: str, proto: str, port: int, iface: str, mark: str
 ) -> str:
@@ -200,30 +227,18 @@ def add_firewall_rule(session_id: int, node_id: int, body: dict):
     record = _deployment(session_id)
     _require_firewall(record, node_id)
     body = body or {}
-    action, direction = str(body.get('action') or ''), str(body.get('direction') or '')
-    proto = str(body.get('proto') or 'any')
-    port, iface = body.get('port'), str(body.get('iface') or '').strip()
-    if action not in ACTIONS:
-        raise HTTPException(400, 'action 仅支持 block / allow')
-    if direction not in DIRECTION_CHAINS:
-        raise HTTPException(400, 'direction 仅支持 in / out / forward')
-    if proto not in PROTOS:
-        raise HTTPException(400, 'proto 仅支持 tcp / udp / any')
-    if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
-        raise HTTPException(400, 'port 须为 1-65535 的整数')
-    if iface and not _IFACE.match(iface):
-        raise HTTPException(400, f'iface 非法: {iface}')
+    action, direction, proto, port, iface = _validated_params(body)
     seq = _allocate_seq(session_id, node_id)
     mark = f'{MARK_PREFIX}{session_id}:{seq}'
     protos = ['tcp', 'udp'] if proto == 'any' else [proto]
     results = []
     for p in protos:
-        cmd = _rule_cmd(DIRECTION_CHAINS[direction], action, direction, p, port, iface, mark)
-        try:
-            rc, output = _node_command(session_id, node_id, cmd)
-        except Exception as error:
-            rc, output = None, str(error)[:200]
-        results.append({'command': cmd, 'rc': rc, 'output': (output or '')[:200]})
+        _run_rule(
+            session_id,
+            node_id,
+            _rule_cmd(DIRECTION_CHAINS[direction], action, direction, p, port, iface, mark),
+            results,
+        )
     ok = all(r['rc'] == 0 for r in results)
     _audit(
         'firewall.rule',
@@ -272,15 +287,62 @@ def delete_firewall_rule(session_id: int, node_id: int, body: dict):
         raise HTTPException(404, f'序号 {seq} 的规则不存在(可能已被撤除)')
     results = []
     for target in targets:
-        cmd = _delete_cmd_for(target['raw'])
-        try:
-            rc, output = _node_command(session_id, node_id, cmd)
-        except Exception as error:
-            rc, output = None, str(error)[:200]
-        results.append({'command': cmd, 'rc': rc, 'output': (output or '')[:200]})
+        _run_rule(session_id, node_id, _delete_cmd_for(target['raw']), results)
     ok = all(r['rc'] == 0 for r in results)
     _audit('firewall.rule', session_id, node_id, ok=ok, action='delete', seq=seq, rules=results)
     if not ok:
         failed = next(r for r in results if r['rc'] != 0)
         raise HTTPException(502, f'撤除失败: {failed["output"] or "exit " + str(failed["rc"])}')
     return {'ok': True, 'data': {'removed': len(targets), 'seq': seq, 'rules': results}}
+
+
+@router.patch('/api/sessions/{session_id}/nodes/{node_id}/firewall')
+def modify_firewall_rule(session_id: int, node_id: int, body: dict):
+    """按序号修改规则:撤旧(-S 逐行 -D)后按新参数重下发,序号/标记保持不变。
+
+    新规则走 -I 链内置顶(与下发一致);改方向自然落到新链。先删后加——删除成功而
+    重下发失败时该序号规则消失(audit ok=False 留痕),不出现 block/allow 双存窗口。
+    """
+    _require_running(session_id)
+    record = _deployment(session_id)
+    _require_firewall(record, node_id)
+    body = body or {}
+    seq = body.get('seq')
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
+        raise HTTPException(400, 'seq 须为正整数(规则表里的序号)')
+    action, direction, proto, port, iface = _validated_params(body)
+    rules = _list_rules(session_id, node_id)
+    targets = [r for r in rules if r['seq'] == seq]
+    if not targets:
+        raise HTTPException(404, f'序号 {seq} 的规则不存在(可能已被撤除)')
+    results = []
+    for target in targets:  # 撤旧:seq 的 any 展开两条一并撤
+        _run_rule(session_id, node_id, _delete_cmd_for(target['raw']), results)
+    mark = f'{MARK_PREFIX}{session_id}:{seq}'
+    for p in ['tcp', 'udp'] if proto == 'any' else [proto]:
+        _run_rule(
+            session_id,
+            node_id,
+            _rule_cmd(DIRECTION_CHAINS[direction], action, direction, p, port, iface, mark),
+            results,
+        )
+    ok = all(r['rc'] == 0 for r in results)
+    _audit(
+        'firewall.rule',
+        session_id,
+        node_id,
+        ok=ok,
+        action=action,
+        direction=direction,
+        proto=proto,
+        port=port,
+        iface=iface or None,
+        seq=seq,
+        mark=mark,
+        updated=True,
+        rules=results,
+    )
+    if not ok:
+        failed = next(r for r in results if r['rc'] != 0)
+        raise HTTPException(502, f'规则修改失败: {failed["output"] or "exit " + str(failed["rc"])}')
+    return {'ok': True, 'data': {'seq': seq, 'mark': mark, 'rules': results}}
