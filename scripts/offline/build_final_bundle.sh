@@ -26,6 +26,7 @@ sum_tree "$OFF/$STAGE"                 "$STAGE/"
 sum_tree "$IMG"                        'image-imports/'
 sum_tree "$OFF/rules"                  'rules/'
 sum_tree "$OFF/core-network-tools-kylinv10" 'core-network-tools-kylinv10/'
+sum_tree "$OFF/wireguard-备件-20261224" 'wireguard-备件-20261224/'
 sum_tree "$OFF/docs"                   'docs/'
 wc -l "$SUMS"
 
@@ -40,6 +41,7 @@ tar czf "$OUT" \
   -C "$OFF" "$STAGE" \
   -C "$OFF" rules \
   -C "$OFF" core-network-tools-kylinv10 \
+  -C "$OFF" wireguard-备件-20261224 \
   -C "$OFF" docs \
   -C /opt/artifacts/core-drill image-imports
 ls -lh "$OUT"
