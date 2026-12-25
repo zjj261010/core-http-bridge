@@ -421,6 +421,68 @@ def test_add_rejects_bad_addr_and_log(client, mock_bridge, fw_setup):
         )
 
 
+def test_add_port_optional(client, mock_bridge, fw_setup):
+    """端口留空=不限端口:tcp 仅 -p 无 --dport;any 且无端口连 -p 都不带(全协议)。"""
+    calls = []
+    mock_bridge.node_command.side_effect = lambda sid, nid, cmd, wait=True, shell=True: (
+        calls.append(cmd) or (0, '')
+    )
+    r = client.post(
+        '/api/sessions/1/nodes/2/firewall',
+        json={'action': 'block', 'direction': 'forward', 'proto': 'tcp', 'src': '10.0.22.0/24'},
+    )
+    assert r.status_code == 200, r.text
+    assert calls[-1] == (
+        'iptables -I DRILL_FW_FWD -s 10.0.22.0/24 -p tcp -m comment --comment drill:1:1 -j DROP'
+    ), calls[-1]
+    r = client.post(
+        '/api/sessions/1/nodes/2/firewall',
+        json={'action': 'block', 'direction': 'forward', 'proto': 'any'},
+    )
+    assert r.status_code == 200
+    assert calls[-1] == 'iptables -I DRILL_FW_FWD -m comment --comment drill:1:1 -j DROP', calls[-1]
+
+
+def test_add_rejects_bad_port_still(client, mock_bridge, fw_setup):
+    for port in (0, '80', 70000, True):
+        r = client.post(
+            '/api/sessions/1/nodes/2/firewall',
+            json={'action': 'block', 'direction': 'forward', 'proto': 'tcp', 'port': port},
+        )
+        assert r.status_code == 400, port
+
+
+def test_export_omits_empty_port_and_replays(client, mock_bridge, fw_setup):
+    """无端口规则的固化列表不带 port 键,重放命令同样无 --dport。"""
+    no_port_out = (
+        '-A DRILL_FW_FWD -s 10.0.22.0/24 -p tcp -m tcp --comment "drill:1:1" -j DROP\n'
+        '-A DRILL_FW_OUT -p udp -m udp --dport 53 -m comment --comment "drill:1:2" -j ACCEPT'
+    )
+    mock_bridge.node_command.side_effect = lambda sid, nid, cmd, wait=True, shell=True: (
+        (0, no_port_out) if cmd.startswith('iptables -S') else (0, '')
+    )
+    r = client.post('/api/sessions/1/nodes/2/firewall/export')
+    assert r.status_code == 200, r.text
+    stored = r.json()['data']
+    assert stored['rules'] == 2
+    replay = fw.apply_baseline(
+        9,
+        [2],
+        {
+            '2': [
+                {
+                    'seq': 1,
+                    'action': 'block',
+                    'direction': 'forward',
+                    'proto': 'tcp',
+                    'src': '10.0.22.0/24',
+                },
+            ]
+        },
+    )[0]
+    assert replay['ok'] and replay['applied'] == 1
+
+
 def test_add_log_emits_companion_after_terminal(client, mock_bridge, fw_setup):
     calls = []
     mock_bridge.node_command.side_effect = lambda sid, nid, cmd, wait=True, shell=True: (

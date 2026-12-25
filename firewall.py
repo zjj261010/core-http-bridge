@@ -226,19 +226,25 @@ def _allocate_seq(session_id: int, node_id: int) -> int:
 def _validated_params(body: dict) -> dict:
     """POST/PATCH 共用的平台语义校验:action/direction/proto/port/iface/src/dst/log。
 
-    src/dst 可选,IPv4 地址或网段(strict=False 归一化,裸 IP 视作 /32);log 可选 bool。
+    src/dst 可选,IPv4 地址或网段(strict=False 归一化,裸 IP 视作 /32);log 可选 bool;
+    port 可选(留空=不限端口,网段级封禁)。
     """
     action, direction = str(body.get('action') or ''), str(body.get('direction') or '')
     proto = str(body.get('proto') or 'any')
-    port, iface = body.get('port'), str(body.get('iface') or '').strip()
+    port = body.get('port')
+    if port in ('', None):
+        port = None
+    iface = str(body.get('iface') or '').strip()
     if action not in ACTIONS:
         raise HTTPException(400, 'action 仅支持 block / allow')
     if direction not in DIRECTION_CHAINS:
         raise HTTPException(400, 'direction 仅支持 in / out / forward')
     if proto not in PROTOS:
         raise HTTPException(400, 'proto 仅支持 tcp / udp / any')
-    if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
-        raise HTTPException(400, 'port 须为 1-65535 的整数')
+    if port is not None and (
+        not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535
+    ):
+        raise HTTPException(400, 'port 须为 1-65535 的整数(留空=不限端口)')
     if iface and not _IFACE.match(iface):
         raise HTTPException(400, f'iface 非法: {iface}')
 
@@ -275,8 +281,11 @@ def _run_rule(session_id: int, node_id: int, cmd: str, results: list) -> None:
     results.append({'command': cmd, 'rc': rc, 'output': (output or '')[:200]})
 
 
-def _match_spec(chain: str, direction: str, proto: str, port: int, iface: str, src, dst) -> list:
-    """一条规则的匹配部分(链名 + 接口 + 网段 + 协议端口),终端命令与 LOG 命令共用。"""
+def _match_spec(chain: str, direction: str, proto: str, port, iface: str, src, dst) -> list:
+    """一条规则的匹配部分(链名 + 接口 + 网段 + 协议端口),终端命令与 LOG 命令共用。
+
+    port 为空=不限端口;proto=any 且无端口则不带 -p(全部协议)。
+    """
     parts = [chain]
     if iface and direction == 'out':
         parts += ['-o', iface]
@@ -287,7 +296,9 @@ def _match_spec(chain: str, direction: str, proto: str, port: int, iface: str, s
     if dst:
         parts += ['-d', dst]
     if proto in ('tcp', 'udp'):
-        parts += ['-p', proto, '--dport', str(port)]
+        parts += ['-p', proto]
+        if port:
+            parts += ['--dport', str(port)]
     return parts
 
 
@@ -323,15 +334,21 @@ def _emit_rule(session_id: int, node_id: int, seq: int, params: dict, results: l
     """
     mark = f'{MARK_PREFIX}{session_id}:{seq}'
     params = {
+        'port': None,
         'iface': None,
         'src': None,
         'dst': None,
         'log': False,
         **params,
-    }  # 导出规则可省略可选键
+    }  # 导出规则可省略可选键(端口留空=不限)
     chain = DIRECTION_CHAINS[params['direction']]
     kw = {'src': params.get('src'), 'dst': params.get('dst')}
-    for p in ['tcp', 'udp'] if params['proto'] == 'any' else [params['proto']]:
+    if params['proto'] == 'any':
+        # any+带端口:展开 tcp+udp 两条(--dport 依赖 -p);any+无端口:单条全协议(不带 -p)
+        protos = ['tcp', 'udp'] if params['port'] else ['any']
+    else:
+        protos = [params['proto']]
+    for p in protos:
         _run_rule(
             session_id,
             node_id,
@@ -501,9 +518,8 @@ def _export_rules(rules: list) -> list:
                 'action': base['action'],
                 'direction': direction,
                 'proto': proto,
-                'port': base.get('port'),
             }
-            for opt in ('iface', 'src', 'dst'):
+            for opt in ('port', 'iface', 'src', 'dst'):
                 if base.get(opt):
                     entry[opt] = base[opt]
             if g['log']:

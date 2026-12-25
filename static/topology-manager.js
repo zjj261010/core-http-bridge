@@ -555,8 +555,12 @@
     let logOn = rule ? rule.log === true : false;
     const logCheck = checkbox(logOn, value => {logOn = value;}, '匹配包记入内核日志');
     const doSubmit = async () => {
-      const port = Number(portInput.value);
-      if (!Number.isInteger(port) || port < 1 || port > 65535) {P.localMessage(feedback, '端口须为 1-65535 的整数。', true); return;}
+      const portRaw = portInput.value.trim();
+      let port;
+      if (portRaw) {
+        port = Number(portRaw);
+        if (!Number.isInteger(port) || port < 1 || port > 65535) {P.localMessage(feedback, '端口须为 1-65535 的整数,留空=不限端口。', true); return;}
+      }
       const payload = {action:aSelect.value, direction:dSelect.value, proto:pSelect.value, port,
         iface:ifaceInput.value.trim() || undefined,
         src:srcInput.value.trim() || undefined, dst:dstInput.value.trim() || undefined,
@@ -574,7 +578,7 @@
       el('p', {class:'muted'}, 'any 协议展开 tcp+udp 两条同序号;接口/源/目的可选(留空=不限);记日志=匹配包写入节点内核日志。'),
       feedback,
       el('div', {class:'form-grid'}, field('动作', aSelect), field('方向', dSelect), field('协议', pSelect),
-        field('端口', portInput), field('接口（可选）', ifaceInput),
+        field('端口（留空=不限）', portInput), field('接口（可选）', ifaceInput),
         field('源地址/IP 或网段（可选）', srcInput), field('目的地址/IP 或网段（可选）', dstInput),
         field('记日志', logCheck))),
       [], () => {});
