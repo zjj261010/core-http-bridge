@@ -569,7 +569,8 @@
         const result = editing ? await api(base, 'PATCH', {...payload, seq: editing})
           : await api(base, 'POST', payload);
         P.notice((editing ? '已修改(序号 ' : '已下发(序号 ') + result.seq + ')'
-          + (pSelect.value === 'any' ? '（任意协议,tcp+udp 两条）' : '') + (logOn ? '（含日志规则）' : ''));
+          + (pSelect.value === 'any' ? (portRaw ? '（任意协议,tcp+udp 两条）' : '（全协议,单条）') : '')
+          + (logOn ? '（含日志规则）' : ''));
         popup.finish();
         if (onChanged) onChanged();
       } catch (error) {P.localMessage(feedback, (editing ? '修改失败：' : '下发失败：') + error.message, true);}

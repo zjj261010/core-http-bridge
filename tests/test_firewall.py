@@ -668,6 +668,100 @@ def test_apply_baseline_reapplies_stored_rules(monkeypatch):
     assert out[0]['ok'] and out[0]['applied'] == 3, '1 条直放 + 1 条含 LOG 伴生'
 
 
+def test_apply_baseline_multi_rule_chain_order(monkeypatch):
+    """同链多条:存储自上而下([s2 在 s1 之上]),重放每链倒序 -I 前插 → 链序复现。"""
+    calls = []
+    monkeypatch.setattr(
+        fw,
+        '_bridge',
+        lambda: type(
+            'B',
+            (),
+            {
+                'node_command': staticmethod(
+                    lambda sid, nid, cmd, wait=True, shell=True: calls.append(cmd) or (0, '')
+                )
+            },
+        )(),
+    )
+    stored = [  # forward 链自上而下:443(s2) 在 80(s1) 之上
+        {'seq': 2, 'action': 'allow', 'direction': 'forward', 'proto': 'tcp', 'port': 443},
+        {'seq': 1, 'action': 'block', 'direction': 'forward', 'proto': 'tcp', 'port': 80},
+    ]
+    fw.apply_baseline(9, [2], {'2': stored})
+    adds = [c for c in calls if c.startswith('iptables -I')]
+    assert adds == [
+        'iptables -I DRILL_FW_FWD -p tcp --dport 80 -m comment --comment drill:9:1 -j DROP',
+        'iptables -I DRILL_FW_FWD -p tcp --dport 443 -m comment --comment drill:9:2 -j ACCEPT',
+    ], '倒序重放(s1 先发,s2 后发居上): ' + str(adds)
+
+
+def test_export_preserves_chain_top_down_order(client, mock_bridge, fw_setup):
+    """-S 链序(s5 在 s2 之上)→ 固化列表保持链自上而下(s5 在前)。"""
+    import repository as repo
+
+    sample = (
+        '-A DRILL_FW_FWD -p tcp -m tcp --dport 8080 -m comment --comment "drill:1:5" -j DROP\n'
+        '-A DRILL_FW_FWD -p tcp -m tcp --dport 22 -m comment --comment "drill:1:2" -j ACCEPT'
+    )
+    mock_bridge.node_command.side_effect = lambda sid, nid, cmd, wait=True, shell=True: (
+        (0, sample) if cmd.startswith('iptables -S') else (0, '')
+    )
+    r = client.post('/api/sessions/1/nodes/2/firewall/export')
+    assert r.status_code == 200, r.text
+    stored = repo.read('deployments', 'dep-fw')['bindings']['2']['firewall_rules']
+    assert [e['seq'] for e in stored] == [5, 2], '固化顺序=链自上而下: ' + str(stored)
+
+
+def test_topology_save_keeps_firewall_rules(client, fw_setup):
+    """定义持久化的 pydantic 闸门(TopologyNode)不丢 firewall_rules——未来部署继承的前提。"""
+    import repository as repo
+    import topologies
+
+    repo.put(
+        'topologies',
+        'topo-fw',
+        {
+            'topology_id': 'topo-fw',
+            'revision': 1,
+            'name': 't-fw',
+            'definition': {
+                'schema_version': 2,
+                'name': 't-fw',
+                'nodes': [{'id': 2, 'name': 'fw', 'type': 'default', 'firewall': True}],
+                'links': [],
+            },
+        },
+    )
+    definition = {
+        'schema_version': 2,
+        'name': 't-fw',
+        'nodes': [
+            {
+                'id': 2,
+                'name': 'fw',
+                'type': 'default',
+                'firewall': True,
+                'firewall_rules': [
+                    {
+                        'seq': 1,
+                        'action': 'block',
+                        'direction': 'forward',
+                        'proto': 'any',
+                        'src': '10.0.99.0/24',
+                    }
+                ],
+            }
+        ],
+        'links': [],
+    }
+    saved = topologies.save({'definition': definition, 'revision': 1}, 'topo-fw')
+    node = (saved or {}).get('definition', {}).get('nodes', [{}])[0]
+    assert node.get('firewall_rules') == definition['nodes'][0]['firewall_rules'], (
+        'firewall_rules 经 save/validate 原样保留'
+    )
+
+
 def test_apply_baseline_skips_rules_when_baseline_fails(monkeypatch):
     calls = []
     monkeypatch.setattr(
