@@ -20,7 +20,38 @@ test -f "$DOC" || { echo "说明文档不存在(权威源在仓库 docs): $DOC";
 rm -rf /tmp/wg_field && mkdir -p "/tmp/wg_field/$INNER"
 T="/tmp/wg_field/$INNER"
 cp "$DOC" "$T/现场验证说明.md"
-cp "$OFF/$FULL_TGZ" "$T/"
+if [ "${TRIM_DOCS:-0}" = 1 ]; then
+  # TRIM_DOCS=1:升级载体由 staging 现切、去掉 src/docs(截图类资源,5.4M)——部署 rsync --delete
+  # 会同步移除现场树的 docs/(功能零影响,需要完整树改用规范全量包)。内清单按裁后树重生成。
+  STAGE_COPY=/tmp/wg_field_stage
+  rm -rf "$STAGE_COPY" && mkdir -p "$STAGE_COPY"
+  cp -a "$OFF/bridge-v1.3-$NEW" "$STAGE_COPY/bridge-v1.3-$NEW"
+  rm -rf "$STAGE_COPY/bridge-v1.3-$NEW/src/docs"
+  (cd "$STAGE_COPY/bridge-v1.3-$NEW" && python3 - "$STAGE_COPY/bridge-v1.3-$NEW" <<'PYEOF'
+import hashlib
+import os
+import sys
+
+B = sys.argv[1]
+lines = []
+for root, dirs, files in os.walk(B):
+    dirs[:] = [d for d in dirs if d not in ('__pycache__', '.pytest_cache')]
+    for f in files:
+        fp = os.path.join(root, f)
+        rel = os.path.relpath(fp, B)
+        if f == 'SHA256SUMS.txt' or f.endswith('.pyc'):
+            continue
+        lines.append(hashlib.sha256(open(fp, 'rb').read()).hexdigest() + '  ' + rel)
+lines.sort(key=lambda l: l.split('  ', 1)[1])
+open(os.path.join(B, 'SHA256SUMS.txt'), 'w').write('\n'.join(lines) + '\n')
+print('裁剪树内清单', len(lines), '条')
+PYEOF
+  )
+  tar czf "$T/bridge-v1.3-$NEW.tar.gz" -C "$STAGE_COPY" "bridge-v1.3-$NEW"
+  rm -rf "$STAGE_COPY"
+else
+  cp "$OFF/$FULL_TGZ" "$T/"
+fi
 cp -r "$SPARE" "$T/wireguard-备件-20261224"
 
 # 外层哈希清单(逐成员,不含自身)——现场解包后 sha256sum -c 全数 OK
