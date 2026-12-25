@@ -523,11 +523,13 @@ def takeover_cmds(p: Plan) -> list[list[str]]:
                     f'WGGO=$(command -v wireguard-go || echo /usr/local/bin/wireguard-go); '
                     f'setsid "$WGGO" {p.wg} >>/var/log/wireguard-go-{p.wg}.log 2>&1 & sleep 0.2; true',
                 ],
-                # 等用户态接口就绪(tun 注册需 1~2s);失败时 step=该命令,如实回报
+                # 等用户态接口就绪(tun 注册需 1~2s);失败时把守护进程日志尾带出来——真实报错
+                # (如缺 /dev/net/tun、架构不符)只在日志文件里,面板/审计只看到 exit 1 无从定障
                 [
                     'sh',
                     '-c',
-                    f'for i in $(seq 1 25); do ip link show {p.wg} >/dev/null 2>&1 && exit 0; sleep 0.3; done; exit 1',
+                    f'for i in $(seq 1 25); do ip link show {p.wg} >/dev/null 2>&1 && exit 0; sleep 0.3; done; '
+                    f"echo '--- wireguard-go 日志尾 ---'; tail -5 /var/log/wireguard-go-{p.wg}.log 2>/dev/null; exit 1",
                 ],
             ]
         else:

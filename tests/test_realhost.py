@@ -2789,6 +2789,9 @@ def test_takeover_cmds_wireguard_userspace_shape():
         '二进制定位不依赖进程 PATH'
     )
     assert any('ip link show wg1' in s and 'seq 1 25' in s for s in flat), '等接口就绪的守门命令'
+    assert any('tail -5 /var/log/wireguard-go-wg1.log' in s for s in flat), (
+        '等待失败带出守护进程日志尾'
+    )
     assert not any('ip link add wg1 type wireguard' in s for s in flat)
     assert 'wg set wg1 listen-port 51820 private-key /keys/wg-host.key' in flat, 'wg 命令流不变'
     assert 'ip addr replace 10.250.0.1/30 dev wg1' in flat
