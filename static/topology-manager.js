@@ -610,6 +610,8 @@
         const rows = [...groups.values()].map(g => {
           const r = g.base || g.entries[0];
           const protos = [...new Set(g.entries.filter(e => e.action !== 'log').map(e => e.proto || 'any'))];
+          // 编辑预填的协议还原组语义:双 proto=any 展开,无 proto 键=全协议——否则保存会静默丢 udp 半条/把全协议缩成单协议
+          const editProto = protos.length > 1 ? 'any' : (protos[0] || 'any');
           return [
             r.direction === 'in' ? '入' : r.direction === 'out' ? '出' : '转发',
             (r.action === 'block' ? '封禁' : r.action === 'allow' ? '开放' : '日志')
@@ -617,7 +619,7 @@
             protos.length > 1 ? protos.join('+') : (protos[0] || 'any'),
             r.port ?? '—', String(r.seq),
             el('div', {class:'actions'},
-              button('编辑', () => ruleFormDialog(node, session, {...r, log: g.log}, sync)),
+              button('编辑', () => ruleFormDialog(node, session, {...r, log: g.log, proto: editProto}, sync)),
               button('撤除', async () => {
                 try {await api(base, 'DELETE', {seq: r.seq}); P.notice('已撤除序号 ' + r.seq + ' 的规则'); sync();}
                 catch (error) {P.notice('撤除失败：' + error.message, true);}
@@ -639,7 +641,7 @@
       } catch (error) {P.notice('导出失败：' + error.message, true);}
     };
     const popup = P.modal('防火墙规则 · ' + node.name, el('div', {},
-      el('p', {class:'muted'}, '规则带平台标记;any 协议展开 tcp+udp 两条同序号;停止会话即回基线(已固化规则除外)。'),
+      el('p', {class:'muted'}, '规则带平台标记;any 协议展开 tcp+udp 两条同序号;停止/重启即回基线(含已固化规则;撤除固化规则后重新「导出为基线」才会真正移除)。'),
       el('div', {class:'actions'}, button('增加规则', () => ruleFormDialog(node, session, null, sync)),
         button('导出为基线', exportBaseline)),
       listWrap),

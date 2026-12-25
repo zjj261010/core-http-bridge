@@ -612,6 +612,22 @@ def test_export_skips_topology_when_absent(client, mock_bridge, fw_setup):
     assert r.json()['data']['topology_saved'] is False
 
 
+def test_export_flags_binding_when_flag_lived_in_source(client, mock_bridge, fw_setup):
+    """来源定义兜底识别的节点(绑定缺 firewall 标记):导出须把标记一并写进绑定,否则重启钩子静默跳过重放。"""
+    import repository as repo
+
+    dep = repo.read('deployments', 'dep-fw')
+    dep['bindings'] = {}  # 捕获型/早于绑定的部署:防火墙身份只来自来源定义
+    dep['source'] = {'nodes': [{'id': 2, 'firewall': True}]}
+    repo.put('deployments', 'dep-fw', dep)
+    mock_bridge.node_command.side_effect = lambda sid, nid, cmd, wait=True, shell=True: (0, '')
+    r = client.post('/api/sessions/1/nodes/2/firewall/export')
+    assert r.status_code == 200, r.text
+    binding = repo.read('deployments', 'dep-fw')['bindings']['2']
+    assert binding.get('firewall') is True, 'firewall 标记随导出一并固化'
+    assert 'firewall_rules' in binding
+
+
 def test_apply_baseline_reapplies_stored_rules(monkeypatch):
     calls = []
     monkeypatch.setattr(

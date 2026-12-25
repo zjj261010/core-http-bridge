@@ -82,6 +82,7 @@ const ROUTES = {
   '/api/sessions/3/nodes/5/firewall': {rules:[
     {direction:'forward', action:'log', proto:'tcp', port:8080, seq:1, mark:'drill:3:1', src:'10.0.22.0/24'},
     {direction:'forward', action:'block', proto:'tcp', port:8080, seq:1, mark:'drill:3:1', src:'10.0.22.0/24'},
+    {direction:'forward', action:'block', proto:'udp', port:8080, seq:1, mark:'drill:3:1', src:'10.0.22.0/24'},
     {direction:'in', action:'allow', proto:'udp', port:53, seq:2, mark:'drill:3:2'},
   ], next_seq:3},
 };
@@ -186,13 +187,15 @@ const ePort = findAll(editDialog, n => n._attrs?.['aria-label'] === '端口（�
 assert(ePort && ePort.value === '8080', '编辑未回填端口');
 const eSrc = findAll(editDialog, n => n._attrs?.['aria-label'] === '源地址/IP 或网段（可选）')[0];
 assert(eSrc && eSrc.value === '10.0.22.0/24', '编辑未回填源地址');
+const eProto = findAll(editDialog, n => n._attrs?.['aria-label'] === '协议')[0];
+assert(eProto && eProto.value === 'any', 'any 展开行编辑应预填任意协议(否则保存丢 udp 半条): ' + eProto?.value);
 ePort.value = '9999';
 const bodiesBefore = BODIES.length;
 byLabel(editDialog, '保存修改')[0].dispatch('click');
 await settle();
 assert(CALLS.some(c => c.startsWith('PATCH ') && c.includes('/firewall')), '修改未调 PATCH 端点');
 const patchBody = BODIES.slice(bodiesBefore).find(b => b.method === 'PATCH')?.body;
-assert(patchBody && patchBody.src === '10.0.22.0/24' && patchBody.log === true, 'PATCH 载荷缺 src/log: ' + JSON.stringify(patchBody));
+assert(patchBody && patchBody.src === '10.0.22.0/24' && patchBody.log === true && patchBody.proto === 'any', 'PATCH 载荷缺 src/log/proto: ' + JSON.stringify(patchBody));
 // 撤:表格行「撤除」→ DELETE;导出:POST /export
 byLabel(dialog, '撤除')[0].dispatch('click');
 await settle();

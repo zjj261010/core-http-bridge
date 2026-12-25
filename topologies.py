@@ -775,12 +775,13 @@ def set_node_binding_field(sid, nid, patch):
         if not deployment_id:
             return None
         deployment = repo.read('deployments', deployment_id) or {}
-        binding = (deployment.get('bindings') or {}).setdefault(str(nid), {})
+        # setdefault 取真实 dict(空 bindings 是 falsy,`x or {}` 会落到临时 dict 上写入被丢)
+        binding = deployment.setdefault('bindings', {}).setdefault(str(nid), {})
         binding.update(copy.deepcopy(patch))
         repo.put('deployments', deployment_id, deployment)
         workspace = repo.read('session_workspaces', str(sid))
         if workspace and workspace.get('drill_id') == record.get('drill_id'):
-            wbinding = (workspace.get('bindings') or {}).setdefault(str(nid), {})
+            wbinding = workspace.setdefault('bindings', {}).setdefault(str(nid), {})
             wbinding.update(copy.deepcopy(patch))
             repo.put('session_workspaces', str(sid), workspace)
         return deployment_id

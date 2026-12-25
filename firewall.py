@@ -23,10 +23,15 @@ proto=any 带端口时展开为 tcp+udp 两条同标记规则;log=true 时每条
 import copy
 import ipaddress
 import re
+import threading
 
 from fastapi import APIRouter, HTTPException
 
 router = APIRouter()
+
+# 规则变更互斥:序号分配是「读最大值+1」,并发 POST 会同 seq 同标记(按序号撤除连带误删);
+# 重放(启动钩子)同锁,防用户下发与重放交错打乱链序。
+_op_lock = threading.Lock()
 
 DIRECTION_CHAINS = {'in': 'DRILL_FW_IN', 'out': 'DRILL_FW_OUT', 'forward': 'DRILL_FW_FWD'}
 ACTIONS = ('block', 'allow')
@@ -126,11 +131,14 @@ def apply_baseline(session_id: int, node_ids, rules_by_node: dict | None = None)
         stored = rules_by_node.get(str(nid)) or []
         if ok and stored:
             applied = []
-            for direction in DIRECTION_CHAINS:  # 每链独立倒序重放,-I 前插还原导出时的链自上而下序
-                for rule in reversed([r for r in stored if r.get('direction') == direction]):
-                    results: list = []
-                    _emit_rule(session_id, nid, rule.get('seq') or 0, rule, results)
-                    applied.extend(results)
+            with _op_lock:  # 与运行时增删改互斥,防交错打乱链序
+                for (
+                    direction
+                ) in DIRECTION_CHAINS:  # 每链独立倒序重放,-I 前插还原导出时的链自上而下序
+                    for rule in reversed([r for r in stored if r.get('direction') == direction]):
+                        results: list = []
+                        _emit_rule(session_id, nid, rule.get('seq') or 0, rule, results)
+                        applied.extend(results)
             rule_ok = all(r['rc'] == 0 for r in applied)
             entry['applied'] = len(applied)
             if not rule_ok:
@@ -389,9 +397,10 @@ def add_firewall_rule(session_id: int, node_id: int, body: dict):
     _require_firewall(record, node_id)
     body = body or {}
     params = _validated_params(body)
-    seq = _allocate_seq(session_id, node_id)
-    results = []
-    _emit_rule(session_id, node_id, seq, params, results)
+    with _op_lock:
+        seq = _allocate_seq(session_id, node_id)
+        results = []
+        _emit_rule(session_id, node_id, seq, params, results)
     ok = all(r['rc'] == 0 for r in results)
     mark = f'{MARK_PREFIX}{session_id}:{seq}'
     _audit(
@@ -399,7 +408,7 @@ def add_firewall_rule(session_id: int, node_id: int, body: dict):
         session_id,
         node_id,
         ok=ok,
-        **{k: v for k, v in params.items() if v not in (None, False)},
+        **{k: v for k, v in params.items() if v not in (None, False, '')},
         seq=seq,
         rules=results,
     )
@@ -435,9 +444,10 @@ def delete_firewall_rule(session_id: int, node_id: int, body: dict):
     targets = [r for r in rules if r['seq'] == seq]
     if not targets:
         raise HTTPException(404, f'序号 {seq} 的规则不存在(可能已被撤除)')
-    results = []
-    for target in targets:
-        _run_rule(session_id, node_id, _delete_cmd_for(target['raw']), results)
+    with _op_lock:
+        results = []
+        for target in targets:
+            _run_rule(session_id, node_id, _delete_cmd_for(target['raw']), results)
     ok = all(r['rc'] == 0 for r in results)
     _audit('firewall.rule', session_id, node_id, ok=ok, action='delete', seq=seq, rules=results)
     if not ok:
@@ -465,10 +475,11 @@ def modify_firewall_rule(session_id: int, node_id: int, body: dict):
     targets = [r for r in rules if r['seq'] == seq]
     if not targets:
         raise HTTPException(404, f'序号 {seq} 的规则不存在(可能已被撤除)')
-    results = []
-    for target in targets:  # 撤旧:seq 的 any 展开两条与 LOG 伴生一并撤
-        _run_rule(session_id, node_id, _delete_cmd_for(target['raw']), results)
-    _emit_rule(session_id, node_id, seq, params, results)
+    with _op_lock:
+        results = []
+        for target in targets:  # 撤旧:seq 的 any 展开两条与 LOG 伴生一并撤
+            _run_rule(session_id, node_id, _delete_cmd_for(target['raw']), results)
+        _emit_rule(session_id, node_id, seq, params, results)
     ok = all(r['rc'] == 0 for r in results)
     mark = f'{MARK_PREFIX}{session_id}:{seq}'
     _audit(
@@ -476,7 +487,7 @@ def modify_firewall_rule(session_id: int, node_id: int, body: dict):
         session_id,
         node_id,
         ok=ok,
-        **{k: v for k, v in params.items() if v not in (None, False)},
+        **{k: v for k, v in params.items() if v not in (None, False, '')},
         seq=seq,
         mark=mark,
         updated=True,
@@ -551,7 +562,7 @@ def _sync_topology(record: dict, node_id: int, rules: list) -> int | None:
             saved = topologies.save(
                 {'definition': definition, 'revision': topo.get('revision')}, topology_id
             )
-    except (ValueError, HTTPException):
+    except Exception:  # 尽力而为:修订冲突/校验/通道等任何失败都不拖垮导出(绑定已写)
         return None
     return (saved or {}).get('revision')
 
@@ -571,7 +582,11 @@ def export_firewall_baseline(session_id: int, node_id: int):
     rules = _export_rules(_list_rules(session_id, node_id))
     import topologies
 
-    saved = topologies.set_node_binding_field(session_id, node_id, {'firewall_rules': rules})
+    # firewall 标记一并固化:来源定义兜底识别的节点(绑定缺标记)若只写 rules,
+    # 重启钩子按 bindings 的 firewall 过滤会静默跳过重放
+    saved = topologies.set_node_binding_field(
+        session_id, node_id, {'firewall': True, 'firewall_rules': rules}
+    )
     if not saved:
         raise HTTPException(502, '基线写入部署绑定失败')
     revision = _sync_topology(record, node_id, rules)
