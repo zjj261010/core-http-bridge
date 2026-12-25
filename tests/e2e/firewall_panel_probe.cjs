@@ -87,14 +87,14 @@ const check=(cond,msg)=>{console.log((cond?'✓ ':'✗ ')+msg);if(!cond)failures
      const d=open[open.length-1];  // 叠层弹窗:规则弹窗仍在,表单是后开的那个
      const text=d?.textContent||'';
      return {open:!!d,title:d?.getAttribute('aria-label')||'',narrow:!!d?.classList.contains('firewall-rule-dialog'),
-       sections:['匹配什么流量','限定范围（都可以不填）'].every(s=>text.includes(s)),
+       sections:text.includes('限定范围（都可以不填）'),
        labels:['动作','方向','协议','端口','网卡','来源地址','目标地址'].every(l=>Array.from(d?.querySelectorAll('.form-field>span')||[]).some(s=>s.textContent===l)),
        hints:['封禁=拦下','转发=穿过防火墙','不填=不限端口','dmesg'].every(h=>text.includes(h)),
        hasLog:text.includes('记录日志')};
    });
    check(out.addForm.open&&out.addForm.title.includes('增加规则'),'增加规则表单弹窗打开: ' + out.addForm.title);
    check(out.addForm.narrow,'表单弹窗用窄版样式（firewall-rule-dialog）');
-   check(out.addForm.sections,'分组标题齐全（匹配什么流量/限定范围）');
+   check(out.addForm.sections,'限定范围分组标题存在');
    check(out.addForm.labels,'七个字段标签齐全');
    check(out.addForm.hints,'字段下方提示齐全（动作/方向/端口/日志）');
    check(out.addForm.hasLog,'记录日志勾选行存在');

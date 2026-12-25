@@ -584,7 +584,6 @@
     };
     const popup = P.modal(editing ? '修改规则（序号 ' + editing + '）' : '增加规则', el('div', {class:'firewall-form'},
       feedback,
-      el('div', {class:'form-section'}, '匹配什么流量'),
       el('div', {class:'form-grid'},
         fwField('动作', aSelect, '封禁=拦下匹配的流量，开放=放行'),
         fwField('方向', dSelect, '转发=穿过防火墙的流量；入站/出站=进、出防火墙节点本身的流量'),
