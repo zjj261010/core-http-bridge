@@ -518,9 +518,9 @@
         if (node.firewall) {
           if (view === 'live' && session?.state === 4) properties.append(firewallPanel(node, session));
           else properties.append(propertyGroup('防火墙', el('p', {class:'muted'},
-            (view === 'live' ? '会话启动后可在此可视化封禁/开放端口。'
-              : '防火墙节点:启动会话后在此可视化封禁/开放端口(封禁/开放 × 入站/出站/转发 × tcp/udp)。')
-            + (node.firewall_rules?.length ? '已固化 ' + node.firewall_rules.length + ' 条基线规则(重启后自动恢复)。' : ''))));
+            (view === 'live' ? '会话启动后在这里封禁/开放端口。'
+              : '防火墙节点:会话启动后在这里封禁/开放端口。')
+            + (node.firewall_rules?.length ? '已保存 ' + node.firewall_rules.length + ' 条默认规则，重启自动生效。' : ''))));
         }
         if (editable()) properties.append(el('div', {class:'topology-property-actions'}, button('删除节点', () => removeNode(node.id))));
         else if (view === 'live' && session?.state === 4 && ['default','router','host','PC','pc','docker','podman'].includes(node.type)) properties.append(nodeOperations(node, session));
@@ -536,7 +536,7 @@
   //    增/改走独立二级弹窗表单(成功即关,失败留在表单上),撤除在表格行内 ──
   function firewallPanel(node, session) {
     return propertyGroup('防火墙规则',
-      el('p', {class:'muted'}, '对节点内 netfilter 下发/撤除/修改平台规则;停止会话即回基线(基线全通)。'),
+      el('p', {class:'muted'}, '会话运行期间在这里封禁/开放端口。重启后恢复默认规则。'),
       el('div', {class:'topology-property-actions'}, button('规则配置…', () => firewallRulesDialog(node, session))));
   }
   function ruleFormDialog(node, session, rule, onChanged) {
@@ -545,7 +545,7 @@
     const editing = rule ? rule.seq : null;
     const feedback = el('div', {role:'status'});
     const aSelect = select([['block','封禁'],['allow','开放']], rule && rule.action === 'allow' ? 'allow' : 'block', () => {});
-    const dSelect = select([['forward','转发 (forward)'],['in','入站 (in)'],['out','出站 (out)']], rule ? rule.direction : 'forward', () => {});
+    const dSelect = select([['forward','转发'],['in','入站'],['out','出站']], rule ? rule.direction : 'forward', () => {});
     const pSelect = select([['tcp','tcp'],['udp','udp'],['any','任意（tcp+udp）']],
       rule ? (rule.proto === 'udp' ? 'udp' : rule.proto === 'any' ? 'any' : 'tcp') : 'tcp', () => {});
     const portInput = input(rule ? String(rule.port ?? '') : '', () => {}, 'number');
@@ -569,19 +569,20 @@
         const result = editing ? await api(base, 'PATCH', {...payload, seq: editing})
           : await api(base, 'POST', payload);
         P.notice((editing ? '已修改(序号 ' : '已下发(序号 ') + result.seq + ')'
-          + (pSelect.value === 'any' ? (portRaw ? '（任意协议,tcp+udp 两条）' : '（全协议,单条）') : '')
-          + (logOn ? '（含日志规则）' : ''));
+          + (pSelect.value === 'any' ? (portRaw ? '，tcp 和 udp 各一条' : '，所有协议一条') : '')
+          + (logOn ? '，含日志' : ''));
         popup.finish();
         if (onChanged) onChanged();
       } catch (error) {P.localMessage(feedback, (editing ? '修改失败：' : '下发失败：') + error.message, true);}
     };
     const popup = P.modal(editing ? '修改规则（序号 ' + editing + '）' : '增加规则', el('div', {},
-      el('p', {class:'muted'}, 'any 协议展开 tcp+udp 两条同序号;接口/源/目的可选(留空=不限);记日志=匹配包写入节点内核日志。'),
+      el('p', {class:'muted'}, '封禁=拦下匹配的流量，开放=放行匹配的流量；端口不填=不限端口。'),
+      el('p', {class:'muted'}, '来源/目标可填 IP 或网段（如 10.0.22.0/24），不填=不限；勾选「记录日志」后，每次命中都写进宿主系统日志（dmesg 可查）。'),
       feedback,
       el('div', {class:'form-grid'}, field('动作', aSelect), field('方向', dSelect), field('协议', pSelect),
-        field('端口（留空=不限）', portInput), field('接口（可选）', ifaceInput),
-        field('源地址/IP 或网段（可选）', srcInput), field('目的地址/IP 或网段（可选）', dstInput),
-        field('记日志', logCheck))),
+        field('端口（不填=不限）', portInput), field('网卡（可选）', ifaceInput),
+        field('来源地址（可选）', srcInput), field('目标地址（可选）', dstInput),
+        field('记录日志', logCheck))),
       [], () => {});
     popup.footer.append(button('取消', popup.close), button(editing ? '保存修改' : '下发规则', () => doSubmit(), true));
     return popup;
@@ -629,22 +630,22 @@
         });
         P.replace(listWrap, rules.length
           ? table(['方向','动作','协议','端口','序号','操作'], rows, 'firewall-rules')
-          : el('p', {class:'muted'}, '暂无平台下发的规则(基线全通)。'));
+          : el('p', {class:'muted'}, '还没有规则（当前全部放行）。'));
       } catch (error) {P.replace(listWrap, el('p', {class:'notice error'}, '规则读取失败：' + error.message));}
     };
     const exportBaseline = async () => {
       try {
         const result = await api(base + '/export', 'POST');
         if (result.topology_revision && current) current.revision = result.topology_revision;
-        P.notice('已固化 ' + result.rules + ' 条基线规则'
-          + (result.topology_saved ? '（拓扑已同步至修订 ' + result.topology_revision + ',未来部署继承）' : '（仅本运行记录,重启后恢复）'));
+        P.notice('已保存 ' + result.rules + ' 条默认规则'
+          + (result.topology_saved ? '，重启或重新部署后自动生效' : '，仅对当前这次运行生效'));
         sync();
       } catch (error) {P.notice('导出失败：' + error.message, true);}
     };
     const popup = P.modal('防火墙规则 · ' + node.name, el('div', {},
-      el('p', {class:'muted'}, '规则带平台标记;any 协议展开 tcp+udp 两条同序号;停止/重启即回基线(含已固化规则;撤除固化规则后重新「导出为基线」才会真正移除)。'),
+      el('p', {class:'muted'}, '这里的规则立即生效。重启会话后，只有「保存为默认规则」的会自动恢复，其余清空。'),
       el('div', {class:'actions'}, button('增加规则', () => ruleFormDialog(node, session, null, sync)),
-        button('导出为基线', exportBaseline)),
+        button('保存为默认规则', exportBaseline)),
       listWrap),
       [], () => {if (timer) clearInterval(timer);});
     popup.footer.append(button('关闭', popup.close));
