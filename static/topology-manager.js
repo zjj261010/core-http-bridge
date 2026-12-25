@@ -546,14 +546,15 @@
     const feedback = el('div', {role:'status'});
     const aSelect = select([['block','封禁'],['allow','开放']], rule && rule.action === 'allow' ? 'allow' : 'block', () => {});
     const dSelect = select([['forward','转发'],['in','入站'],['out','出站']], rule ? rule.direction : 'forward', () => {});
-    const pSelect = select([['tcp','tcp'],['udp','udp'],['any','任意（tcp+udp）']],
+    const pSelect = select([['tcp','tcp'],['udp','udp'],['any','任意']],
       rule ? (rule.proto === 'udp' ? 'udp' : rule.proto === 'any' ? 'any' : 'tcp') : 'tcp', () => {});
     const portInput = input(rule ? String(rule.port ?? '') : '', () => {}, 'number');
     const ifaceInput = input(rule ? rule.iface || '' : '', () => {});
     const srcInput = input(rule ? rule.src || '' : '', () => {});
     const dstInput = input(rule ? rule.dst || '' : '', () => {});
     let logOn = rule ? rule.log === true : false;
-    const logCheck = checkbox(logOn, value => {logOn = value;}, '匹配包记入内核日志');
+    const logCheck = el('input', {type:'checkbox', checked:logOn,
+      onchange:event => {logOn = event.target.checked;}, 'aria-label':'记录日志'});
     const doSubmit = async () => {
       const portRaw = portInput.value.trim();
       let port;
@@ -575,15 +576,28 @@
         if (onChanged) onChanged();
       } catch (error) {P.localMessage(feedback, (editing ? '修改失败：' : '下发失败：') + error.message, true);}
     };
-    const popup = P.modal(editing ? '修改规则（序号 ' + editing + '）' : '增加规则', el('div', {},
-      el('p', {class:'muted'}, '封禁=拦下匹配的流量，开放=放行匹配的流量；端口不填=不限端口。'),
-      el('p', {class:'muted'}, '来源/目标可填 IP 或网段（如 10.0.22.0/24），不填=不限；勾选「记录日志」后，每次命中都写进宿主系统日志（dmesg 可查）。'),
+    // 分组 + 字段下方提示（2026-12-25 布局优化）：解释文字跟着字段走,不再堆弹窗开头两大段
+    const fwField = (label, control, hint) => {
+      control.setAttribute('aria-label', label);
+      return el('label', {class:'form-field'}, el('span', {}, label), control,
+        hint ? el('small', {}, hint) : null);
+    };
+    const popup = P.modal(editing ? '修改规则（序号 ' + editing + '）' : '增加规则', el('div', {class:'firewall-form'},
       feedback,
-      el('div', {class:'form-grid'}, field('动作', aSelect), field('方向', dSelect), field('协议', pSelect),
-        field('端口（不填=不限）', portInput), field('网卡（可选）', ifaceInput),
-        field('来源地址（可选）', srcInput), field('目标地址（可选）', dstInput),
-        field('记录日志', logCheck))),
-      [], () => {});
+      el('div', {class:'form-section'}, '匹配什么流量'),
+      el('div', {class:'form-grid'},
+        fwField('动作', aSelect, '封禁=拦下匹配的流量，开放=放行'),
+        fwField('方向', dSelect, '转发=穿过防火墙的流量；入站/出站=进、出防火墙节点本身的流量'),
+        fwField('协议', pSelect, '选「任意」时 tcp 和 udp 各下发一条'),
+        fwField('端口', portInput, '1-65535，不填=不限端口')),
+      el('div', {class:'form-section'}, '限定范围（都可以不填）'),
+      el('div', {class:'form-grid'},
+        fwField('来源地址', srcInput, 'IP 或网段（如 10.0.22.0/24），不填=不限'),
+        fwField('目标地址', dstInput, 'IP 或网段，不填=不限'),
+        fwField('网卡', ifaceInput, '节点里的网卡名，如 eth0；不填=所有网卡')),
+      el('label', {class:'check-field'}, logCheck, '记录日志',
+        el('small', {}, '命中的流量写进宿主系统日志（dmesg 可查）'))), [], () => {});
+    popup.dialog.classList.add('firewall-rule-dialog');  // 窄版弹窗(表格弹窗保持宽版)
     popup.footer.append(button('取消', popup.close), button(editing ? '保存修改' : '下发规则', () => doSubmit(), true));
     return popup;
   }

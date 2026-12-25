@@ -107,3 +107,12 @@
 /* 属性面板：模式说明紧跟模式下拉；凭据行按模式显隐（hidden 时不占位） */
 .real-host-mode-help { margin: 2px 0 8px; line-height: 1.5; }
 .real-host-mode-only[hidden] { display: none; }
+
+/* 防火墙规则表单弹窗（2026-12-25 布局优化）：窄版 + 分组标题 + 字段下方提示。
+   挂在本页样式（加载晚于 resource-editor.css）,只影响拓扑页,不动全站表单。 */
+.resource-dialog.firewall-rule-dialog { width: min(620px, 94vw); }
+.firewall-form .form-section { margin: 6px 0 10px; font-size: 12px; font-weight: 600; color: var(--fg); }
+.firewall-form .form-grid { margin-bottom: 8px; }
+.firewall-form .form-field small { font-size: 11px; line-height: 1.5; color: var(--fg2); }
+.firewall-form .check-field { margin: 6px 0 0; }
+.firewall-form .check-field small { font-size: 11px; color: var(--fg2); }

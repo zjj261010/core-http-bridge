@@ -33,7 +33,7 @@ const check=(cond,msg)=>{console.log((cond?'✓ ':'✗ ')+msg);if(!cond)failures
    const p=document.querySelector('.topology-panel-body.topology-properties');
    const text=p?.textContent||'';
    return {hasModel:text.includes('节点型号'),hasNative:text.includes('原生节点设置'),hasSvc:text.includes('CORE 原生服务'),
-     hasSeq:text.includes('序列执行节点'),hasHint:text.includes('防火墙节点:启动会话后在此可视化封禁/开放端口'),
+     hasSeq:text.includes('序列执行节点'),hasHint:text.includes('防火墙节点:会话启动后在这里封禁/开放端口'),
      hasDelete:!!(p&&Array.from(p.querySelectorAll('button')).find(b=>b.textContent==='删除节点'))};
  });
  check(!out.panel.hasModel&&!out.panel.hasNative&&!out.panel.hasSvc&&!out.panel.hasSeq,'面板无型号/原生设置/通用服务/序列验证');
@@ -57,7 +57,7 @@ const check=(cond,msg)=>{console.log((cond?'✓ ':'✗ ')+msg);if(!cond)failures
    if(!await cfg.count())continue;
    out.live={panelHint:await page.evaluate(()=>{
      const p=document.querySelector('.topology-panel-body.topology-properties');
-     return p?.textContent.includes('对节点内 netfilter 下发/撤除/修改平台规则');
+     return p?.textContent.includes('会话运行期间在这里封禁/开放端口');
    })};
    check(out.live.panelHint,'RUNTIME 面板出现防火墙规则说明与入口按钮');
    await cfg.click();
@@ -66,12 +66,12 @@ const check=(cond,msg)=>{console.log((cond?'✓ ':'✗ ')+msg);if(!cond)failures
      const d=document.querySelector('dialog.resource-dialog[open]');
      const text=d?.textContent||'';
      const heads=Array.from(d?.querySelectorAll('th')||[]).map(t=>t.textContent);
-     return {open:!!d,title:d?.getAttribute('aria-label')||'',hasAdd:text.includes('增加规则'),hasExport:text.includes('导出为基线'),
+     return {open:!!d,title:d?.getAttribute('aria-label')||'',hasAdd:text.includes('增加规则'),hasExport:text.includes('保存为默认规则'),
        hasEdit:text.includes('编辑'),hasRemove:text.includes('撤除'),heads};
    });
    check((out.dialog.title||'').includes('防火墙规则'),'规则弹窗打开: ' + out.dialog.title);
    check(out.dialog.hasAdd&&out.dialog.hasExport,'弹窗含「增加规则」与「导出为基线」');
-   out.dialogEmpty=await page.evaluate(()=>(document.querySelector('dialog.resource-dialog[open]')?.textContent||'').includes('暂无平台下发的规则'));
+   out.dialogEmpty=await page.evaluate(()=>(document.querySelector('dialog.resource-dialog[open]')?.textContent||'').includes('还没有规则'));
    if(out.dialogEmpty){
      check(true,'当前无规则,表格段按空态断言（下发规则后重跑可覆盖表格列）');
    }else{
@@ -79,6 +79,29 @@ const check=(cond,msg)=>{console.log((cond?'✓ ':'✗ ')+msg);if(!cond)failures
      check(['方向','动作','协议','端口','序号','操作'].every(h=>out.dialog.heads.includes(h)),'表格六列齐全: ' + out.dialog.heads.join('/'));
    }
    await shot('firewall-2-runtime-dialog');
+   // ── C 增加规则表单弹窗（2026-12-25 布局优化:分组标题+字段下提示;纯打开/关闭,零请求） ──
+   await page.getByRole('button',{name:'增加规则'}).click();
+   await page.waitForTimeout(600);
+   out.addForm=await page.evaluate(()=>{
+     const open=[...document.querySelectorAll('dialog.resource-dialog[open]')];
+     const d=open[open.length-1];  // 叠层弹窗:规则弹窗仍在,表单是后开的那个
+     const text=d?.textContent||'';
+     return {open:!!d,title:d?.getAttribute('aria-label')||'',narrow:!!d?.classList.contains('firewall-rule-dialog'),
+       sections:['匹配什么流量','限定范围（都可以不填）'].every(s=>text.includes(s)),
+       labels:['动作','方向','协议','端口','网卡','来源地址','目标地址'].every(l=>Array.from(d?.querySelectorAll('.form-field>span')||[]).some(s=>s.textContent===l)),
+       hints:['封禁=拦下','转发=穿过防火墙','不填=不限端口','dmesg'].every(h=>text.includes(h)),
+       hasLog:text.includes('记录日志')};
+   });
+   check(out.addForm.open&&out.addForm.title.includes('增加规则'),'增加规则表单弹窗打开: ' + out.addForm.title);
+   check(out.addForm.narrow,'表单弹窗用窄版样式（firewall-rule-dialog）');
+   check(out.addForm.sections,'分组标题齐全（匹配什么流量/限定范围）');
+   check(out.addForm.labels,'七个字段标签齐全');
+   check(out.addForm.hints,'字段下方提示齐全（动作/方向/端口/日志）');
+   check(out.addForm.hasLog,'记录日志勾选行存在');
+   await shot('firewall-3-add-rule-form');
+   await page.getByRole('button',{name:'取消'}).click();
+   await page.waitForTimeout(300);
+   check(await page.evaluate(()=>document.querySelectorAll('dialog.resource-dialog[open]').length===1),'取消表单后规则弹窗仍在');
    await page.getByRole('button',{name:'关闭',exact:true}).last().click();
    await page.waitForTimeout(400);
    out.dialogClosed=await page.evaluate(()=>!document.querySelector('dialog.resource-dialog[open]'));
