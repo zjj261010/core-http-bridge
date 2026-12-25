@@ -22,7 +22,8 @@ MSI 无法在交付机上核验官方哈希——严格核验须能出网的机�
 
 - 接入交换机 IP-MAC 绑定 → 路由/借道不可用,**只有 overlay 隧道可行**(即本包形态)
 - UDP 51820 双向实测通;Win7 满足旧版客户端安装条件(SP1 + .NET 4.6.2+ + KB4474419/4490628)
-- 麒麟宿主核查清单项全过(ip_forward、wireguard 内核模块等;本包装的是用户态 `wg` 命令)
+- 麒麟宿主:ip_forward 等 ✓;**wireguard 内核模块仅 5.6+ 内核内建——4.19 无模块(2026-12-25 现场确认)**,
+  引擎已做自动回落:探测无模块时走 wireguard-go 用户态承载(见步骤 2 的分支),`wg` 命令流/conf/握手全不变
 
 ## 三、步骤(顺序执行)
 
@@ -42,6 +43,16 @@ wg --version                                        # 装出 /usr/bin/wg
 ip link add wg-test type wireguard && ip link del wg-test   # 内核态 OK
 ```
 `--nogpgcheck`:离线机未导入 EPEL GPG key;包完整性用备件目录 SHA256SUMS-wireguard.txt 比对。
+
+**若 `ip link add wg-test` 报 Operation not supported(4.19 等无 wireguard 模块的内核)**——
+把备件里的用户态承载装上即可,引擎会自动回落,现场零人工判断:
+
+```bash
+install -m 755 wireguard-备件-20261224/wireguard-go-linux-amd64 /usr/local/bin/wireguard-go
+wireguard-go wg-test && sleep 1 && ip link show wg-test && ip link del wg-test   # 用户态 OK
+```
+用户态形态:每真机接口一个 wireguard-go 守护进程(引擎 setsid 拉起,回收自退+兜底补杀),
+日志在宿主 /var/log/wireguard-go-wgN.log;`wg show`/握手秒数/conf 下发与内核态完全一致。
 
 ### 3) 平台侧声明并部署
 - 拓扑:交换机 + 至少一个节点,真机声明(mode=tunnel / **transport=wireguard** /
