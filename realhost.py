@@ -514,11 +514,14 @@ def takeover_cmds(p: Plan) -> list[list[str]]:
         # 文件路径交给 wg(不进命令文本)
         if p.wg_userspace:
             cmds += [
-                # setsid 脱离会话存活(bridge 重启不影响);日志落 /var/log 便于现场排障
+                # setsid 脱离会话存活(bridge 重启不影响);日志落 /var/log 便于现场排障。
+                # 二进制定位不依赖 bridge 进程 PATH(单元级 Environment 覆盖会静默破坏):
+                # command -v 失败落 /usr/local/bin 兜底
                 [
                     'sh',
                     '-c',
-                    f'setsid wireguard-go {p.wg} >>/var/log/wireguard-go-{p.wg}.log 2>&1 & sleep 0.2; true',
+                    f'WGGO=$(command -v wireguard-go || echo /usr/local/bin/wireguard-go); '
+                    f'setsid "$WGGO" {p.wg} >>/var/log/wireguard-go-{p.wg}.log 2>&1 & sleep 0.2; true',
                 ],
                 # 等用户态接口就绪(tun 注册需 1~2s);失败时 step=该命令,如实回报
                 [
@@ -918,13 +921,14 @@ def _wg_userspace_decision(p: Plan) -> dict | None:
         _run(['ip', 'link', 'del', probe])
         p.wg_userspace = False
         return None
-    rc, out = _run(['sh', '-c', 'command -v wireguard-go'])
-    if rc != 0 or not (out or '').strip():
+    rc, out = _run(['sh', '-c', 'command -v wireguard-go || test -x /usr/local/bin/wireguard-go'])
+    if rc != 0:
         return {
             'ok': False,
             'step': 'wireguard 承载探测',
             'error': (
-                '内核无 wireguard 模块且未安装 wireguard-go——4.19 等旧内核须装用户态承载'
+                '内核无 wireguard 模块且未安装 wireguard-go(PATH 或 /usr/local/bin)——'
+                '4.19 等旧内核须装用户态承载'
                 f'（ip link add 探测: {(out or f"exit {rc}")[:120]}）'
             ),
         }

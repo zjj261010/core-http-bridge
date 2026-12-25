@@ -2782,8 +2782,11 @@ def test_takeover_cmds_wireguard_userspace_shape():
     p.wg_client_pub = 'CLIENTPUB'
     p.wg_userspace = True
     flat = [' '.join(c) for c in rh.takeover_cmds(p)]
-    assert any(
-        'setsid wireguard-go wg1' in s and '/var/log/wireguard-go-wg1.log' in s for s in flat
+    assert any('setsid "$WGGO" wg1' in s and '/var/log/wireguard-go-wg1.log' in s for s in flat), (
+        flat
+    )
+    assert any('command -v wireguard-go || echo /usr/local/bin/wireguard-go' in s for s in flat), (
+        '二进制定位不依赖进程 PATH'
     )
     assert any('ip link show wg1' in s and 'seq 1 25' in s for s in flat), '等接口就绪的守门命令'
     assert not any('ip link add wg1 type wireguard' in s for s in flat)
@@ -2832,7 +2835,7 @@ def test_ensure_wireguard_userspace_fallback_flow(monkeypatch):
     out = rh.ensure(p)
     assert out['ok'] is True, out
     assert p.wg_userspace is True
-    assert any('setsid wireguard-go wg1' in s for s in calls), calls
+    assert any('setsid "$WGGO" wg1' in s for s in calls), calls
     assert not any('ip link add wg1 type wireguard' in s for s in calls), '回落路径不发生内核态 add'
 
 
