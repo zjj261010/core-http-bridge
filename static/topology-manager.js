@@ -586,7 +586,7 @@
       feedback,
       el('div', {class:'form-grid'},
         fwField('动作', aSelect, '封禁=拦下匹配的流量，开放=放行'),
-        fwField('方向', dSelect, '转发=穿过防火墙的流量；入站/出站=进、出防火墙节点本身的流量'),
+        fwField('方向', dSelect, '转发=穿过防火墙；入站/出站=进、出节点本身'),
         fwField('协议', pSelect, '选「任意」时 tcp 和 udp 各下发一条'),
         fwField('端口', portInput, '1-65535，不填=不限端口')),
       el('div', {class:'form-section'}, '限定范围（都可以不填）'),

@@ -116,3 +116,7 @@
 .firewall-form .form-field small { font-size: 11px; line-height: 1.5; color: var(--fg2); }
 .firewall-form .check-field { margin: 6px 0 0; }
 .firewall-form .check-field small { font-size: 11px; color: var(--fg2); }
+
+/* 增加规则表单:字段顶对齐——resource-editor.css 对 .resource-page .form-grid 写了
+   align-items:end(为「标签在上」的表单设计),字段下方带提示时同一行会底对齐出高低差。 */
+.resource-page .firewall-form .form-grid { align-items: start; }
