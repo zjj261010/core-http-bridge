@@ -2731,6 +2731,120 @@ def test_teardown_cmds_wireguard_deletes_interface_not_unit():
     assert not any('systemctl' in s for s in flat), 'wg 接口即隧道，无 systemd 单元可停'
 
 
+def test_wg_userspace_decision_kernel_module_present(monkeypatch):
+    """内核模块在(探测真建成功)→ 内核态,判定不落 Plan 用户态标记。"""
+    p = rh.plan(definition(), host(transport='wireguard'), 7, 0, wg_index=1)
+    calls = []
+
+    def stub(cmd, timeout=120):
+        calls.append(' '.join(cmd))
+        return (0, '')
+
+    monkeypatch.setattr(rh, '_run', stub)
+    assert rh._wg_userspace_decision(p) is None
+    assert p.wg_userspace is False
+    assert any(s.startswith('ip link add probe-wg1') for s in calls), calls
+    assert 'ip link del probe-wg1' in calls, '探测接口用后即清'
+
+
+def test_wg_userspace_decision_falls_back_to_wireguard_go(monkeypatch):
+    """探测失败 + wireguard-go 在 PATH → 回落用户态,随 Plan 持久。"""
+    p = rh.plan(definition(), host(transport='wireguard'), 7, 0, wg_index=1)
+
+    def stub(cmd, timeout=120):
+        text = cmd[2] if len(cmd) > 2 else ''
+        if 'command -v' in text:
+            return (0, '/usr/local/bin/wireguard-go')
+        return (1, 'Operation not supported')
+
+    monkeypatch.setattr(rh, '_run', stub)
+    assert rh._wg_userspace_decision(p) is None
+    assert p.wg_userspace is True
+    assert p.to_dict()['wg_userspace'] is True, '随 Plan 持久(回收补杀依据)'
+
+
+def test_wg_userspace_decision_requires_binary(monkeypatch):
+    """探测失败且无 wireguard-go → 如实报错,不静默走内核态。"""
+    p = rh.plan(definition(), host(transport='wireguard'), 7, 0, wg_index=1)
+
+    def stub(cmd, timeout=120):
+        return (1, '')
+
+    monkeypatch.setattr(rh, '_run', stub)
+    failure = rh._wg_userspace_decision(p)
+    assert failure and failure['ok'] is False and 'wireguard-go' in failure['error']
+
+
+def test_takeover_cmds_wireguard_userspace_shape():
+    """用户态承载:守护进程 setsid 拉起 + 等接口就绪;无内核态 add;wg 命令流与内核态一致。"""
+    p = rh.plan(definition(), host(transport='wireguard'), 7, 0, wg_index=1)
+    p.wg_host_key = '/keys/wg-host.key'
+    p.wg_client_pub = 'CLIENTPUB'
+    p.wg_userspace = True
+    flat = [' '.join(c) for c in rh.takeover_cmds(p)]
+    assert any(
+        'setsid wireguard-go wg1' in s and '/var/log/wireguard-go-wg1.log' in s for s in flat
+    )
+    assert any('ip link show wg1' in s and 'seq 1 25' in s for s in flat), '等接口就绪的守门命令'
+    assert not any('ip link add wg1 type wireguard' in s for s in flat)
+    assert 'wg set wg1 listen-port 51820 private-key /keys/wg-host.key' in flat, 'wg 命令流不变'
+    assert 'ip addr replace 10.250.0.1/30 dev wg1' in flat
+    assert any(
+        'ip route replace 106.14.183.121 via 10.250.0.2 dev wg1 table 10001' in s for s in flat
+    )
+
+
+def test_teardown_cmds_wireguard_userspace_pkill_guarded():
+    """用户态回收:补杀守护进程——[w] 括号防自匹配,$ 锚定防 wg1 误杀 wg12。"""
+    p = rh.plan(definition(), host(transport='wireguard'), 7, 0, wg_index=1)
+    p.wg_userspace = True
+    flat = [' '.join(c) for c in rh.teardown_cmds(p)]
+    assert any('pkill -f "[w]ireguard-go wg1$"' in s for s in flat), flat
+    assert 'ip link del wg1' in flat, '删接口仍在(守护进程自退的主动作,pkill 兜底)'
+    kernel_flat = [
+        ' '.join(c)
+        for c in rh.teardown_cmds(
+            rh.plan(definition(), host(transport='wireguard'), 7, 0, wg_index=1)
+        )
+    ]
+    assert any('pkill' in s for s in kernel_flat), '内核态也带 pkill(空转容忍,命令序列统一)'
+
+
+def test_ensure_wireguard_userspace_fallback_flow(monkeypatch):
+    """ensure 集成:探测失败回落用户态,spawn/等接口/wg 命令逐条执行成功。"""
+    p = rh.plan(definition(), host(transport='wireguard'), 7, 0, wg_index=1)
+    monkeypatch.setattr(rh, 'wg_host_keypair', lambda runner=None: ('/keys/wg-host.key', 'HOSTPUB'))
+    monkeypatch.setattr(rh, 'wg_client_keypair', lambda address, runner=None: ('priv', 'CLIENTPUB'))
+    calls = []
+
+    def stub(cmd, timeout=120):
+        flat = ' '.join(cmd)
+        calls.append(flat)
+        if 'probe-wg1' in flat and 'link add' in flat:
+            return (1, 'Operation not supported')
+        if 'command -v' in flat:
+            return (0, '/usr/local/bin/wireguard-go')
+        if 'ip link show wg1' in flat:
+            return (0, '')
+        return (0, '')
+
+    monkeypatch.setattr(rh, '_run', stub)
+    out = rh.ensure(p)
+    assert out['ok'] is True, out
+    assert p.wg_userspace is True
+    assert any('setsid wireguard-go wg1' in s for s in calls), calls
+    assert not any('ip link add wg1 type wireguard' in s for s in calls), '回落路径不发生内核态 add'
+
+
+def test_ensure_wireguard_no_module_no_binary_reports(monkeypatch):
+    p = rh.plan(definition(), host(transport='wireguard'), 7, 0, wg_index=1)
+    monkeypatch.setattr(rh, 'wg_host_keypair', lambda runner=None: ('/keys/wg-host.key', 'HOSTPUB'))
+    monkeypatch.setattr(rh, 'wg_client_keypair', lambda address, runner=None: ('priv', 'CLIENTPUB'))
+    monkeypatch.setattr(rh, '_run', lambda cmd, timeout=120: (1, ''))
+    out = rh.ensure(p)
+    assert out['ok'] is False and 'wireguard-go' in out['error'], out
+
+
 def test_ensure_wireguard_generates_keys_and_runs_cmds(monkeypatch):
     calls = []
 

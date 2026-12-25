@@ -378,6 +378,8 @@ class Plan:
     wg_client_pub: str | None = (
         None  # wireguard：真机端公钥文本(服务端 Peer 用;客户端私钥只在 conf 下发时读文件)
     )
+    wg_userspace: bool = False  # wireguard：用户态承载(wireguard-go)。内核无模块(如 4.19)时
+    # ensure 探测自动回落,随 Plan 持久——回收据此补杀用户态守护进程(删接口自退,此处兜底)
 
     def to_dict(self) -> dict:
         return {k: getattr(self, k) for k in self.__dataclass_fields__}
@@ -506,10 +508,28 @@ def takeover_cmds(p: Plan) -> list[list[str]]:
     if p.mode == 'tunnel' and p.transport == 'wireguard':
         if not p.wg_host_key or not p.wg_client_pub:
             raise RealhostError('wg 密钥未就绪(ensure 未生成/载入)')
-        # 裸 ip/wg 命令(不用 wg-quick——AllowedIPs 路由会污染 main 表);ip link add 同步返回,
-        # 无需 ssh 承载的 _wait_iface;接口已存在由 optional 容忍。密钥:宿主私钥按文件路径交给 wg(不进命令文本)
+        # 裸 ip/wg 命令(不用 wg-quick——AllowedIPs 路由会污染 main 表)。内核态 ip link add 同步
+        # 返回;用户态(wireguard-go,内核无模块如 4.19 的宿主)先 setsid 拉守护进程再等接口出现
+        # ——它实现标准 WG netlink,wg set/show 直管,后续命令两条路完全一致。密钥:宿主私钥按
+        # 文件路径交给 wg(不进命令文本)
+        if p.wg_userspace:
+            cmds += [
+                # setsid 脱离会话存活(bridge 重启不影响);日志落 /var/log 便于现场排障
+                [
+                    'sh',
+                    '-c',
+                    f'setsid wireguard-go {p.wg} >>/var/log/wireguard-go-{p.wg}.log 2>&1 & sleep 0.2; true',
+                ],
+                # 等用户态接口就绪(tun 注册需 1~2s);失败时 step=该命令,如实回报
+                [
+                    'sh',
+                    '-c',
+                    f'for i in $(seq 1 25); do ip link show {p.wg} >/dev/null 2>&1 && exit 0; sleep 0.3; done; exit 1',
+                ],
+            ]
+        else:
+            cmds += [['ip', 'link', 'add', p.wg, 'type', 'wireguard']]
         cmds += [
-            ['ip', 'link', 'add', p.wg, 'type', 'wireguard'],
             ['wg', 'set', p.wg, 'listen-port', str(p.wg_port), 'private-key', p.wg_host_key],
             # allowed-ips 须含真机真实地址 /32:wg 按"内层源地址"做对端过滤(加密路由)。节点主动
             # 访问真机真实地址时,回包源地址是真机自己的地址而非隧道对端——只放行 tunnel_remote
@@ -589,6 +609,10 @@ def teardown_cmds(p: Plan) -> list[list[str]]:
     if p.mode == 'tunnel' and p.transport == 'wireguard':
         iface = p.wg
         cmds += [
+            # 用户态承载补杀(删接口守护进程自退,此处兜底;[w] 括号防 pkill 自匹配——sh 自身
+            # 命令行含 pattern 文本,正则 [w]ireguard 不匹配它;$ 锚定防 wg1 误杀 wg12 的守护进程)。
+            # 内核态无此进程,pkill 空转容忍
+            ['sh', '-c', f'pkill -f "[w]ireguard-go {iface}$" 2>/dev/null; true'],
             ['iptables', '-w', '-D', CHAIN, '-i', iface, '-o', p.veth_host, '-j', 'ACCEPT'],
             ['iptables', '-w', '-D', CHAIN, '-i', p.veth_host, '-o', iface, '-j', 'ACCEPT'],
             ['ip', 'link', 'del', iface],
@@ -863,6 +887,8 @@ def ensure(p: Plan) -> dict:
             p.wg_host_key, _ = wg_host_keypair()
             _, client_pub = wg_client_keypair(p.address)
             p.wg_client_pub = client_pub
+            if failure := _wg_userspace_decision(p):  # 内核模块探测→无则回落 wireguard-go
+                return failure
         elif p.mode == 'tunnel':
             wait = _wait_iface(p.tun)
             if failure := _start_tunnel(p):
@@ -876,6 +902,34 @@ def ensure(p: Plan) -> dict:
         return {'ok': True, 'step': None, 'error': None}
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return {'ok': False, 'step': 'exception', 'error': str(error)}
+
+
+def _wg_userspace_decision(p: Plan) -> dict | None:
+    """内核 wireguard 模块探测；缺失时自动回落 wireguard-go 用户态承载（2026-12-25）。
+
+    探测用临时接口名真建一次（最可靠：内核内建 =y 时无模块文件，modinfo 会误报缺失）；
+    判定结果随 Plan 持久（wg_userspace）——teardown 据此补杀用户态守护进程。
+    回落仅要求 /dev/net/tun，与内核版本无关；二进制缺失则如实报错（不静默走内核态）。
+    """
+    probe = 'probe-' + (p.wg or 'wg0')
+    _run(['ip', 'link', 'del', probe])  # 清理上次异常残留（容忍不存在）
+    rc, out = _run(['ip', 'link', 'add', probe, 'type', 'wireguard'])
+    if rc == 0:
+        _run(['ip', 'link', 'del', probe])
+        p.wg_userspace = False
+        return None
+    rc, out = _run(['sh', '-c', 'command -v wireguard-go'])
+    if rc != 0 or not (out or '').strip():
+        return {
+            'ok': False,
+            'step': 'wireguard 承载探测',
+            'error': (
+                '内核无 wireguard 模块且未安装 wireguard-go——4.19 等旧内核须装用户态承载'
+                f'（ip link add 探测: {(out or f"exit {rc}")[:120]}）'
+            ),
+        }
+    p.wg_userspace = True
+    return None
 
 
 def reachable(p: Plan) -> bool:
