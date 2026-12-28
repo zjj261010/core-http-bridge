@@ -23,7 +23,7 @@ body { background:#12141f; color:#dbe4ef; font-family:monospace; height:100vh; d
 ::-webkit-scrollbar-track { background:#191d2b; }
 ::-webkit-scrollbar-thumb { background:#334155; border-radius:3px; }
 </style>
-<link rel="stylesheet" href="/static/vendor/xterm/xterm.css">
+<link rel="stylesheet" href="/static/vendor/xterm/xterm.css?v=20261228-1">
 <link rel="stylesheet" href="/static/workbench.css?v=20261217-1">
 <script>if(window.self!==window.top)document.documentElement.classList.add('embedded');</script>
 <script defer src="/static/workbench.js?v=20261201-1"></script>
@@ -39,8 +39,8 @@ body { background:#12141f; color:#dbe4ef; font-family:monospace; height:100vh; d
   <button id="connBtn" onclick="toggleConn()">连接</button>
   <span id="status" class="status-off">未连接</span>
 </div>
-<script src="/static/vendor/xterm/xterm.js"></script>
-<script src="/static/vendor/xterm/xterm-addon-fit.js"></script>
+<script src="/static/vendor/xterm/xterm.js?v=20261228-1"></script>
+<script src="/static/vendor/xterm/xterm-addon-fit.js?v=20261228-1"></script>
 <script>
 // 终端渲染用 xterm.js（VS Code 同款完整终端模拟器）: 光标定位/清屏/备屏/颜色全支持,
 // top/vim 等全屏程序不再叠印乱码。后端 WS 原样转发 PTY 字节流(键盘=文本帧)。
