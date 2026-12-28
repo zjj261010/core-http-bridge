@@ -965,6 +965,16 @@ def _wg_handshake_age(iface: str) -> int | None:
     return None
 
 
+def _conf_filename(name: str, wg_index: int, address: str | None = None) -> str:
+    """客户端 conf 文件名。Win WireGuard 客户端拿文件名(去 .conf)当隧道名,不支持非 ASCII——
+    真机名称里的非 ASCII/不安全字符统一折叠为 '-'(首尾去 -);折叠后为空(纯中文名)退回
+    真机地址(身份键,天然 ASCII),再空落 realhost。"""
+    safe = re.sub(r'[^A-Za-z0-9._-]+', '-', str(name or '')).strip('-')
+    if not safe:
+        safe = re.sub(r'[^A-Za-z0-9._-]+', '-', str(address or '')).strip('-')
+    return f'{safe or "realhost"}-wg{wg_index}.conf'
+
+
 def wireguard_conf(p: Plan) -> str:
     """客户端 conf(设计六节):AllowedIPs 严格 = 隧道 /30 + 转发网段(禁超网——真机自身内网
     10.0.0.x 靠物理网,放行超网会把真机的正常内网访问吸进隧道);Endpoint 按宿主朝真机网卡
@@ -2260,7 +2270,10 @@ def deployment_wireguard_conf(deployment_id: str, name: str):
                 session_id=p.core_sid,
                 detail={'deployment': deployment_id, 'wg': p.wg, 'wg_port': p.wg_port},
             )
-            return {'ok': True, 'data': {'conf': conf, 'filename': f'{name}-wg{p.wg_index}.conf'}}
+            return {
+                'ok': True,
+                'data': {'conf': conf, 'filename': _conf_filename(name, p.wg_index, p.address)},
+            }
     raise HTTPException(
         404, '该部署下没有此名的 wireguard 真机（或接入未成功/不是 wireguard 承载）'
     )

@@ -3077,6 +3077,36 @@ def test_wireguard_conf_download_endpoint_audits_and_404s(client, monkeypatch, t
     assert client.get('/deployments/nope/realhosts/win7/wireguard-conf').status_code == 404
 
 
+def test_wireguard_conf_filename_ascii_for_chinese_name(client, monkeypatch, tmp_path):
+    """Win WireGuard 客户端拿 conf 文件名(去 .conf)当隧道名,不支持非 ASCII——
+    中文名里的非 ASCII 折叠为 '-',纯中文折叠为空则退回真机地址(身份键,天然 ASCII)。"""
+    import platform_db
+    import repository as repo
+
+    monkeypatch.setattr(rh, 'key_dir', lambda: tmp_path)
+    (tmp_path / 'wg-106.14.183.121.client.key').write_text('CLIENTPRIV\n')
+    monkeypatch.setattr(rh, 'wg_host_keypair', lambda runner=None: ('/k', 'HOSTPUB'))
+    monkeypatch.setattr(
+        rh, '_run', lambda cmd, timeout=120: (0, '106.14.183.121 dev eth0 src 10.0.0.8')
+    )
+    monkeypatch.setattr(platform_db, 'write_audit', lambda action, **kw: None)
+
+    def conf_for(name):
+        p = rh.plan(definition(), host(transport='wireguard', name=name), 7, 0, wg_index=1)
+        repo.put(
+            'deployments',
+            'dep-wg',
+            {'status': 'running', 'realhost_state': [{**p.to_dict(), 'ok': True}]},
+        )
+        return client.get(f'/deployments/dep-wg/realhosts/{name}/wireguard-conf').json()['data'][
+            'filename'
+        ]
+
+    assert conf_for('财务室-win7') == 'win7-wg1.conf', '中文段折叠为 - 且首尾去 -'
+    assert conf_for('财务室') == '106.14.183.121-wg1.conf', '纯中文名退回真机地址'
+    assert conf_for('win7') == 'win7-wg1.conf', 'ASCII 名称原样保留'
+
+
 def test_wg_identity_extra_used_forces_slice_skip(monkeypatch):
     import repository as repo
 
