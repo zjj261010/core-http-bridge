@@ -43,7 +43,8 @@ let browser=null;
      const bar=document.querySelector('.batch-bar');
      const barVisible=!!bar&&bar.getBoundingClientRect().height>0&&!bar.hidden;
      const delBtn=bar?.querySelector('button, .btn');
-     const rows=[...document.querySelectorAll('tbody tr')].filter(tr=>tr.querySelector('input[type=checkbox]')).length;
+     // 可勾选行:表格页在 tbody tr 里,卡片流(拓扑列表 12-08 起)的勾选框带 aria-label 选中 X——统一按勾选框计数
+     const rows=[...document.querySelectorAll('input[type=checkbox]')].filter(c=>/^选中 /.test(c.getAttribute('aria-label')||'')).length;
      const audit=[...document.querySelectorAll('tbody tr')].filter(tr=>tr.children.length===4&&/^时间|2026/.test(txt(tr.children[0]))).slice(0,6).map(tr=>{
        const c=tr.children;
        return {timeLines:textLines(c[0]),actLines:textLines(c[1]),resLines:textLines(c[3]),inlineStyle:/ style="/.test(tr.innerHTML)};});
@@ -57,6 +58,7 @@ let browser=null;
        audit,overviewLinks:links,
        templateToolbar:!!templateToolbar,templateCountPresent,
        cpuLogHeight:Math.round(document.getElementById('cpuLog')?.getBoundingClientRect().height||0),
+       cpuIdle:!!document.getElementById('cpuLog')?.classList.contains('idle'),
        hostCardColumns:(getComputedStyle(document.getElementById('hostCards')||document.body).gridTemplateColumns||'').split(' ').length};
    });
  }
@@ -120,7 +122,8 @@ let browser=null;
    for(const h of v.overviewLinks||[]) check(h>=28,`${name}：概览链接点击区 ${h}px < 28px`);
    if(v.templateToolbar) check(!v.templateCountPresent,`${name}：模板工具条不应再有「N 个模板」计数`);
  }
- check(out.monitor.cpuLogHeight<60,`monitor：未订阅占位应收窄（<60px），实际 ${out.monitor.cpuLogHeight}px`);
+ if(out.monitor.cpuIdle) check(out.monitor.cpuLogHeight<60,`monitor：未订阅占位应收窄（<60px），实际 ${out.monitor.cpuLogHeight}px`);
+ else check(out.monitor.cpuLogHeight>=60,`monitor：存在运行会话首屏自动订阅（12-15 起），cpuLog 已开流高度 ${out.monitor.cpuLogHeight}px 属正常`);
  check(out.monitor.hostCardColumns===4,`monitor：1366 主机卡应 4 列，实际 ${out.monitor.hostCardColumns}`);
  check(out.monitor.cards1024===2,`monitor：1024 主机卡应 2 列（2×2），实际 ${out.monitor.cards1024}`);
  check(mutations.length===0,'不得产生写请求：'+mutations.join(';'));
