@@ -62,11 +62,12 @@ let browser=null;
        hostCardColumns:(getComputedStyle(document.getElementById('hostCards')||document.body).gridTemplateColumns||'').split(' ').length};
    });
  }
- // 监测页嵌在壳里（1024 视口 − 320 侧栏 ≈ 704px 文档宽）：主机卡应 2×2；独立页 1024 宽仍 4 列
+ // 概览页嵌在壳里（1024 视口 − 320 侧栏 ≈ 704px 文档宽）：宿主资源卡应 2×2；独立页 1024 宽仍 4 列
+ // （宿主资源卡 2026-12-30 自监测页迁入概览页）
  await page.setViewportSize({width:1024,height:768});
- await page.goto(base+'/#monitor',{waitUntil:'load'});await page.waitForTimeout(2500);
- const frame=page.frames().find(f=>f!==page.mainFrame()&&f.url().includes('/static/monitor.html'));
- out.monitor.cards1024=frame?await frame.evaluate(()=>getComputedStyle(document.getElementById('hostCards')).gridTemplateColumns.split(' ').length):null;
+ await page.goto(base+'/#overview',{waitUntil:'load'});await page.waitForTimeout(2500);
+ const frame=page.frames().find(f=>f!==page.mainFrame()&&f.url().includes('/static/overview.html'));
+ out.overview.cards1024=frame?await frame.evaluate(()=>getComputedStyle(document.getElementById('hostCards')).gridTemplateColumns.split(' ').length):null;
  await page.setViewportSize({width:1366,height:900});
 
  // A5（2026-12-15 定稿）：审计页终端输出默认折叠；「展开输出」后全部展开且文案切换，再点恢复（纯前端，不发请求）
@@ -124,8 +125,8 @@ let browser=null;
  }
  if(out.monitor.cpuIdle) check(out.monitor.cpuLogHeight<60,`monitor：未订阅占位应收窄（<60px），实际 ${out.monitor.cpuLogHeight}px`);
  else check(out.monitor.cpuLogHeight>=60,`monitor：存在运行会话首屏自动订阅（12-15 起），cpuLog 已开流高度 ${out.monitor.cpuLogHeight}px 属正常`);
- check(out.monitor.hostCardColumns===4,`monitor：1366 主机卡应 4 列，实际 ${out.monitor.hostCardColumns}`);
- check(out.monitor.cards1024===2,`monitor：1024 主机卡应 2 列（2×2），实际 ${out.monitor.cards1024}`);
+ check(out.overview.hostCardColumns===4,`overview：1366 宿主资源卡应 4 列，实际 ${out.overview.hostCardColumns}`);
+ check(out.overview.cards1024===2,`overview：1024 宿主资源卡应 2 列（2×2），实际 ${out.overview.cards1024}`);
  check(mutations.length===0,'不得产生写请求：'+mutations.join(';'));
  const report={status:failures.length?'failed':'passed',failures,mutations,pages:Object.fromEntries(Object.entries(out).map(([k,v])=>[k,{...v,audit:undefined,headerButtons:v.headerButtons?.map(b=>b.text+' '+b.bg)}]))};
  fs.writeFileSync(path.join(root,'pages-consistency.json'),JSON.stringify(report,null,2));

@@ -112,4 +112,47 @@
 
   byId('refresh').addEventListener('click', refresh);
   refresh();
+
+  // ── 宿主资源卡(2026-12-30 自数据监测页迁入):3s 轮询,CPU 用两次采样 tick 差分 ──
+  let lastTicks = null;
+  const barColor = p => p >= 90 ? 'err' : (p >= 70 ? 'warn' : '');
+  const hostEl = id => document.getElementById(id);
+  async function pollHost() {
+    if (document.hidden) return;  // 后台标签不拉
+    try {
+      const d = (await (await fetch('/monitor/host')).json()).data;
+      if (d.cpu_ticks && d.cpu_ticks.total) {
+        const t = d.cpu_ticks.total;
+        if (lastTicks) {
+          let dt = 0, du = 0;
+          for (let i = 0; i < t.length; i++) dt += t[i] - lastTicks[i];
+          du = dt - (t[3] + t[4] - lastTicks[3] - lastTicks[4]);  // 去掉 idle+iowait
+          if (dt > 0) {
+            const pct = Math.max(0, Math.min(100, Math.round(du / dt * 100)));
+            hostEl('cpuPct').textContent = pct + '%';
+            hostEl('cpuBar').style.width = pct + '%';
+            hostEl('cpuBar').className = barColor(pct);
+          }
+        }
+        lastTicks = t;
+      }
+      hostEl('loadavg').textContent = 'load: ' + d.loadavg.join(' / ');
+      if (d.mem && d.mem.total_gb) {
+        hostEl('memPct').textContent = d.mem.used_pct + '%';
+        hostEl('memBar').style.width = d.mem.used_pct + '%';
+        hostEl('memBar').className = barColor(d.mem.used_pct);
+        hostEl('memSub').textContent = d.mem.used_gb + ' / ' + d.mem.total_gb + ' GB';
+      }
+      (d.disks || []).forEach(dk => {
+        const idx = dk.path === '/opt' ? 1 : 0;
+        hostEl('diskCard' + idx).style.display = 'block';
+        hostEl('disk' + idx + 'Pct').textContent = dk.used_pct + '%';
+        hostEl('disk' + idx + 'Bar').style.width = dk.used_pct + '%';
+        hostEl('disk' + idx + 'Bar').className = barColor(dk.used_pct);
+        hostEl('disk' + idx + 'Sub').textContent = dk.used_gb + ' / ' + dk.total_gb + ' GB (' + dk.path + ')';
+      });
+    } catch (error) { /* 宿主卡失败不打扰概览主流程 */ }
+  }
+  pollHost();
+  setInterval(pollHost, 3000);
 })();
