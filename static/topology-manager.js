@@ -1295,6 +1295,10 @@
           }
           live.textContent = text;
           live.className = error ? 'notice error' : 'notice';
+          if (item.ok && item.veth_host) {
+            // 一键体检(2026-12-30 计划第一阶段项 5):只读探测,把矩阵脚本的角度变成界面按钮
+            live.append(' ', button('一键体检', () => realhostCheckupDialog(context, source)));
+          }
           if (item.transport === 'wireguard') {
             // conf 含真机客户端私钥材料——下载走后端审计端点留痕，前端只负责落盘
             live.append(' ', button('下载客户端 conf', async () => {
@@ -1313,6 +1317,39 @@
         }).catch(() => {});
       }
     }
+  }
+  function realhostCheckupDialog(context, source) {
+    // 体检单弹窗:打开即 POST 只读体检,分组渲染 ✓/⚠/✗ + 关键值 + 白话建议
+    const base = '/deployments/' + encodeURIComponent(context.deployment_id)
+      + '/realhosts/' + encodeURIComponent(source.name) + '/checkup';
+    const feedback = el('div', {role:'status'});
+    const content = el('div', {}, el('p', {class:'muted'}, '正在体检…'));
+    const popup = P.modal('真机体检 · ' + source.name, el('div', {},
+      el('p', {class:'muted'}, '体检只读，不改动任何配置；真机侧状态通过节点连通性间接反映。'),
+      feedback, content), [], () => {});
+    const mark = ok => ok === true ? '✓' : ok === false ? '✗' : '⚠';
+    api(base, 'POST').then(report => {
+      const sections = [];
+      for (const g of report.groups || []) {
+        sections.push(el('h4', {class:'checkup-title'}, g.label));
+        for (const it of g.items || []) {
+          sections.push(el('div', {class:'checkup-row' + (it.ok === false ? ' checkup-fail' : '')},
+            el('span', {class:'checkup-mark'}, mark(it.ok)),
+            el('span', {class:'checkup-label'}, it.label),
+            el('span', {class:'muted checkup-value'}, it.value || ''),
+            it.hint ? el('div', {class:'muted checkup-hint'}, '建议：' + it.hint) : null));
+        }
+      }
+      const bad = (report.failed || []).length;
+      content.replaceChildren(
+        el('p', {class: bad ? 'notice error' : 'notice', role:'status'},
+          bad ? '总评：发现 ' + bad + ' 项异常（见 ✗ 行）。' : '总评：接入正常。'),
+        ...sections);
+    }).catch(error => {
+      content.replaceChildren();
+      P.localMessage(feedback, '体检失败：' + error.message, true);
+    });
+    return popup;
   }
   function nextRealHostNumber() {
     const existing = realHosts();

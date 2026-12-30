@@ -3156,3 +3156,285 @@ def test_takeover_locked_mixed_batch_slices_do_not_collide(monkeypatch):
         % (wg2_p.tunnel_net, ssh2_p.tunnel_net)
     )
     assert wg2_p.route_table != ssh2_p.route_table
+
+
+# ───────────── 真机一键体检（2026-12-30,工作计划第一阶段项 5） ─────────────
+
+
+def _wg_checkup_plan():
+    p = rh.plan(definition(), host(transport='wireguard'), 7, 0, wg_index=1)
+    p.wg_userspace = True
+    p.forward_ip = '10.0.2.1'
+    p.forward_mac = 'aa:bb:cc:dd:ee:ff'
+    p.node_routes = ['10.0.2.0/24']
+    return p
+
+
+def _healthy_run(monkeypatch):
+    """健康宿主的 _run 打桩:按命令子串返回;返回 (calls) 供只读断言。"""
+    import time as _time
+
+    table = [
+        ('FORWARD', (0, '1')),
+        ('DRILL_REALHOST', (0, '3')),
+        ('ip link show', (0, 'wg1')),
+        ('latest-handshakes', (0, 'wg1\t%d' % int(_time.time()))),
+        ('pgrep', (0, '1234')),
+        ('ip rule show', (0, '1')),
+        ('ip route show table', (0, '1')),
+        ('ping', (0, 'ok')),
+    ]
+    calls = []
+
+    def fake(cmd, timeout=120):
+        text = ' '.join(cmd) if isinstance(cmd, list) else str(cmd)
+        calls.append(text)
+        for key, val in table:
+            if key in text:
+                return val
+        return (0, '')
+
+    monkeypatch.setattr(rh, '_run', fake)
+    return calls
+
+
+def _node_ok(nid, command):
+    if 'neigh' in command:
+        return 0, '10.0.2.1 dev eth0 lladdr aa:bb:cc:dd:ee:ff PERMANENT'
+    if 'ping' in command:
+        return 0, 'ok'
+    return 0, 'default via 10.0.2.1 dev eth0\n10.0.2.0/24 dev eth0'
+
+
+def _items(report, key):
+    return {i['label']: i for g in report['groups'] if g['key'] == key for i in g['items']}
+
+
+def test_checkup_wireguard_healthy(monkeypatch):
+    calls = _healthy_run(monkeypatch)
+    report = rh.checkup(_wg_checkup_plan(), node_command=_node_ok, neighbors=[{'node_id': 3}])
+    assert report['ok'] is True and report['failed'] == []
+    tunnel = _items(report, 'tunnel')
+    assert (
+        tunnel['接口在位']['ok'] is True and '握手新鲜度' in tunnel and '用户态承载进程' in tunnel
+    )
+    assert tunnel['握手新鲜度']['value'].endswith('秒前')
+    node = _items(report, 'node')
+    assert node['宿主 → 真机连通']['ok'] is True
+    assert node['节点 3 网关邻居项']['ok'] is True and node['节点 3 回程路由']['ok'] is True
+    assert node['节点 3 → 真机连通']['ok'] is True
+
+
+def test_checkup_wireguard_stale_handshake_is_warning_not_failure(monkeypatch):
+    import time as _time
+
+    # 握手 400 秒 → 警告(ok=None)不计失败
+    table_time = int(_time.time()) - 400
+
+    def fake(cmd, timeout=120):
+        text = ' '.join(cmd) if isinstance(cmd, list) else str(cmd)
+        if 'latest-handshakes' in text:
+            return 0, 'wg1\t%d' % table_time
+        if 'ip link show' in text:
+            return 0, 'wg1'
+        if 'wireguard-go' in text:
+            return 0, '1234'
+        if 'FORWARD' in text:
+            return 0, '1'
+        if 'DRILL_REALHOST' in text:
+            return 0, '3'
+        if 'ip rule show' in text:
+            return 0, '1'
+        if 'ip route show table' in text:
+            return 0, '1'
+        if 'ping' in text:
+            return 0, 'ok'
+        return 0, '0'
+
+    monkeypatch.setattr(rh, '_run', fake)
+    report = rh.checkup(_wg_checkup_plan())
+    stale = _items(report, 'tunnel')['握手新鲜度']
+    assert stale['ok'] is None and '偏旧' in stale['value']
+    assert report['ok'] is True, '警告项不计失败'
+
+
+def test_checkup_wireguard_dead_reports_failures_with_hint(monkeypatch):
+    def dead(cmd, timeout=120):
+        text = ' '.join(cmd) if isinstance(cmd, list) else str(cmd)
+        if 'ping' in text:
+            return 1, ''
+        return 1, ''
+
+    monkeypatch.setattr(rh, '_run', dead)
+    report = rh.checkup(_wg_checkup_plan(), node_command=_node_ok, neighbors=[{'node_id': 3}])
+    assert report['ok'] is False and report['failed']
+    for label in ('接口在位', '握手新鲜度', '用户态承载进程'):
+        assert label in report['failed']
+    for label in report['failed']:
+        pass
+    hinted = [i for g in report['groups'] for i in g['items'] if i.get('hint')]
+    assert hinted, '失败项须带白话建议'
+
+
+def test_checkup_ssh_unit(monkeypatch):
+    def fake(active):
+        def run(cmd, timeout=120):
+            text = ' '.join(cmd) if isinstance(cmd, list) else str(cmd)
+            if 'is-active' in text:
+                return 0, 'active' if active else 'inactive'
+            if 'ip link show' in text:
+                return 0, 'tun1'
+            if 'FORWARD' in text:
+                return 0, '1'
+            if 'DRILL_REALHOST' in text:
+                return 0, '3'
+            if 'ip rule show' in text or 'ip route show table' in text:
+                return 0, '1'
+            if 'ping' in text:
+                return 0, 'ok'
+            return 0, '0'
+
+        return run
+
+    p = rh.plan(definition(), host(), 7, 0)  # ssh 隧道
+    monkeypatch.setattr(rh, '_run', fake(True))
+    report = rh.checkup(p)
+    assert _items(report, 'tunnel')['隧道单元']['ok'] is True
+    monkeypatch.setattr(rh, '_run', fake(False))
+    report = rh.checkup(p)
+    assert _items(report, 'tunnel')['隧道单元']['ok'] is False
+    assert '隧道单元' in report['failed']
+
+
+def test_checkup_chain_missing_fails(monkeypatch):
+    def fake(cmd, timeout=120):
+        text = ' '.join(cmd) if isinstance(cmd, list) else str(cmd)
+        if 'FORWARD' in text:
+            return 0, '0'
+        if 'DRILL_REALHOST' in text:
+            return 0, '0'
+        if 'ip link show' in text:
+            return 0, 'wg1'
+        return 0, '0'
+
+    monkeypatch.setattr(rh, '_run', fake)
+    report = rh.checkup(_wg_checkup_plan())
+    assert 'DRILL_REALHOST 链' in report['failed'] and 'FORWARD 跳转' in report['failed']
+
+
+def test_checkup_node_side_mac_and_route_mismatch(monkeypatch):
+    _healthy_run(monkeypatch)
+
+    def nc(nid, command):
+        if 'neigh' in command:
+            return (
+                0,
+                '10.0.2.1 dev eth0 lladdr ff:ee:dd:cc:bb:aa REACHABLE',
+            )  # MAC 不对且非 PERMANENT
+        if 'ping' in command:
+            return 0, 'ok'
+        return 0, 'default via 10.0.2.1 dev eth0'  # 缺 10.0.2.0/24 回程路由
+
+    report = rh.checkup(_wg_checkup_plan(), node_command=nc, neighbors=[{'node_id': 3}])
+    node = _items(report, 'node')
+    assert node['节点 3 网关邻居项']['ok'] is False
+    assert node['节点 3 回程路由']['ok'] is False
+    assert node['节点 3 → 真机连通']['ok'] is True
+    assert report['ok'] is False
+
+
+def test_checkup_node_command_exception_does_not_crash(monkeypatch):
+    _healthy_run(monkeypatch)
+
+    def boom(nid, command):
+        raise RuntimeError('节点不可达')
+
+    report = rh.checkup(_wg_checkup_plan(), node_command=boom, neighbors=[{'node_id': 3}])
+    node = _items(report, 'node')
+    assert node['节点 3 网关邻居项']['ok'] is False
+    assert (
+        'RuntimeError' in node['节点 3 网关邻居项']['value'] or node['节点 3 网关邻居项']['value']
+    )
+
+
+def test_checkup_without_channel_or_neighbors_is_warning(monkeypatch):
+    calls = _healthy_run(monkeypatch)
+    report = rh.checkup(_wg_checkup_plan(), node_command=_node_ok)  # 旧部署无 node_neighbors
+    node = _items(report, 'node')
+    assert node['节点侧体检']['ok'] is None and '重新部署' in node['节点侧体检']['hint']
+    assert node['宿主 → 真机连通']['ok'] is True
+    assert report['ok'] is True
+    report = rh.checkup(_wg_checkup_plan())  # 连节点命令通道都没有(非会话面板发起)——同样只警告
+    assert _items(report, 'node')['节点侧体检']['ok'] is None
+    assert report['ok'] is True
+
+
+def test_checkup_is_readonly(monkeypatch):
+    calls = _healthy_run(monkeypatch)
+    node_cmds = []
+    report = rh.checkup(
+        _wg_checkup_plan(),
+        node_command=lambda nid, c: (node_cmds.append(c) or (0, 'ok')) or (0, 'ok'),
+        neighbors=[{'node_id': 3}],
+    )
+    forbidden = (
+        ' replace ',
+        ' -I ',
+        ' -D ',
+        ' -N ',
+        ' -F ',
+        'netns',
+        ' del ',
+        'flush',
+        'systemctl start',
+        'systemctl restart',
+        'sysctl -w',
+        'link add',
+        'link del',
+    )
+    for text in calls + node_cmds:
+        assert not any(pat in text for pat in forbidden), '体检出现改状态命令: ' + text
+
+
+def test_realhost_checkup_endpoint_audits_and_404s(client, mock_bridge, monkeypatch, tmp_path):
+    from unittest.mock import MagicMock
+
+    import platform_db
+    import repository as repo
+
+    calls = _healthy_run(monkeypatch)
+    monkeypatch.setattr(rh, 'key_dir', lambda: tmp_path)
+    (tmp_path / 'wg-106.14.183.121.client.key').write_text('CLIENTPRIV\n')
+    monkeypatch.setattr(rh, 'wg_host_keypair', lambda runner=None: ('/k', 'HOSTPUB'))
+    audited = []
+    monkeypatch.setattr(platform_db, 'write_audit', lambda action, **kw: audited.append(action))
+    p = rh.plan(definition(), host(transport='wireguard', name='win7'), 7, 0, wg_index=1)
+    p.wg_userspace = True
+    state = {**p.to_dict(), 'ok': True, 'node_neighbors': [{'node_id': 3}]}
+    repo.put('deployments', 'dep-ck', {'status': 'running', 'realhost_state': [state]})
+    mock_bridge.node_command = MagicMock(return_value=(0, 'ok'))
+    monkeypatch.setattr(
+        rh,
+        '_node_exec',
+        lambda nc, nid, cmd: (
+            (0, 'PERMANENT')
+            if 'neigh' in cmd
+            else (0, 'ok')
+            if 'ping' in cmd
+            else (0, '10.250.0.0/30 via 10.0.11.1\n106.14.183.121/32 via 10.250.0.1')
+        ),
+    )
+
+    r = client.post('/deployments/dep-ck/realhosts/win7/checkup')
+    assert r.status_code == 200, r.text
+    data = r.json()['data']
+    assert data['name'] == 'win7' and data['ok'] is True and len(data['groups']) == 4
+    assert 'realhost.checkup' in audited, '体检必须审计留痕'
+
+    # 非活跃部署 404
+    repo.put('deployments', 'dep-ck2', {'status': 'deploying', 'realhost_state': [dict(state)]})
+    assert client.post('/deployments/dep-ck2/realhosts/win7/checkup').status_code == 404
+    # 名字不存在 404
+    assert client.post('/deployments/dep-ck/realhosts/none/checkup').status_code == 404
+    # 部署不存在 404
+    assert client.post('/deployments/nope/realhosts/win7/checkup').status_code == 404

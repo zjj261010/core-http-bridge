@@ -965,6 +965,240 @@ def _wg_handshake_age(iface: str) -> int | None:
     return None
 
 
+# ═══════════════════════════════════════════════
+# 真机一键体检（2026-12-30,工作计划第一阶段项 5）
+# 全部只读:不建对象/不改状态/不碰配置;平台对真机零控制——不 ssh 真机,
+# 真机侧状态只经「节点 → 真机连通性」间接反映(素材:realhost_matrix.py 只读探针)。
+# ═══════════════════════════════════════════════
+
+CHECKUP_IFACE_HINT = '接口不存在=引擎没铺好或被清理，重新部署或重启会话重建'
+
+
+def checkup(p: Plan, node_command=None, neighbors=None) -> dict:
+    """真机体检单:按 transport/mode 逐层只读探测,返回分组结果与失败建议。
+
+    node_command(node_id, command) 为节点内命令通道(与 takeover 同款注入);宿主命令走 _run。
+    neighbors 为部署 state 里的 node_neighbors(非 Plan 字段,_state_to_plan 不带,由端点直传);
+    通道为 None 或 neighbors 缺失(旧部署)时,节点侧两组如实标注「无法体检」。
+    真机侧不做任何探测(零控制原则),只经节点连通性间接反映。"""
+    groups: list[dict] = []
+    failed: list[str] = []
+    wg = p.transport == 'wireguard'
+    iface = p.wg if wg else p.tun
+
+    def item(label, ok, value, hint=None):
+        entry = {'label': label, 'ok': ok, 'value': value}
+        if hint and not ok:
+            entry['hint'] = hint
+        if ok is False:
+            failed.append(label)
+        return entry
+
+    def count_of(cmd: list[str]) -> int:
+        """sh -c 计数探测:取 stdout 尾行数字;查询失败 -1。"""
+        rc, out = _run(cmd, timeout=PROBE_TIMEOUT)
+        if rc:
+            return -1
+        tail = out.splitlines()[-1].strip() if out.strip() else '0'
+        try:
+            return int(tail)
+        except ValueError:
+            return -1
+
+    # ── 隧道层 ──
+    rc_iface, _ = _run(['ip', 'link', 'show', iface], timeout=PROBE_TIMEOUT)
+    items = [
+        item(
+            '接口在位',
+            rc_iface == 0,
+            f'{iface} 在位' if rc_iface == 0 else '不在',
+            CHECKUP_IFACE_HINT,
+        )
+    ]
+    if wg:
+        age = _wg_handshake_age(p.wg)
+        if age is None:
+            items.append(
+                item(
+                    '握手新鲜度',
+                    False,
+                    '查询失败',
+                    '握手查询失败=接口不在或 wg 命令不可用，先看上一项',
+                )
+            )
+        elif age <= 180:
+            items.append(item('握手新鲜度', True, f'最后握手 {age} 秒前'))
+        elif age <= 600:
+            items.append(
+                item(
+                    '握手新鲜度',
+                    None,
+                    f'最后握手 {age} 秒前（偏旧）',
+                    '握手偏旧=真机客户端可能在断线边缘，留意观察',
+                )
+            )
+        else:
+            items.append(
+                item(
+                    '握手新鲜度',
+                    False,
+                    f'最后握手 {age} 秒前',
+                    '长时间没握手=真机客户端没在跑或网络断了，先查真机 WireGuard 服务',
+                )
+            )
+        if p.wg_userspace:
+            rc_go, out_go = _run(
+                ['sh', '-c', f'pgrep -f "[w]ireguard-go {p.wg}$" || true'], timeout=PROBE_TIMEOUT
+            )
+            alive = rc_go == 0 and bool(out_go.strip())
+            items.append(
+                item(
+                    '用户态承载进程',
+                    alive,
+                    '在位' if alive else '不在',
+                    'wireguard-go 守护进程不在了，重启会话自愈重建',
+                )
+            )
+    elif p.unit:
+        rc_u, out_u = _run(['systemctl', 'is-active', p.unit], timeout=PROBE_TIMEOUT)
+        items.append(
+            item(
+                '隧道单元',
+                rc_u == 0 and out_u.strip() == 'active',
+                out_u.strip() or '未知',
+                '隧道单元挂了，重启会话自愈重建',
+            )
+        )
+    groups.append({'key': 'tunnel', 'label': '隧道', 'items': items})
+
+    # ── 宿主路由层 ──
+    expected_rules = 2 if p.mode == 'routed' else 1
+    n_rules = count_of(['sh', '-c', f"ip rule show | grep -c 'lookup {p.route_table}' || true"])
+    n_route = count_of(
+        ['sh', '-c', f'ip route show table {p.route_table} | grep -c {p.address} || true']
+    )
+    groups.append(
+        {
+            'key': 'route',
+            'label': '宿主路由',
+            'items': [
+                item(
+                    '策略规则',
+                    n_rules >= expected_rules,
+                    f'{n_rules} 条（期望 ≥{expected_rules}）',
+                    '路由规则缺失=引擎没铺好',
+                ),
+                item(
+                    '隧道网段路由',
+                    n_route >= 1,
+                    f'{n_route} 条',
+                    '真机地址不在隧道路由表=引擎没铺好',
+                ),
+            ],
+        }
+    )
+
+    # ── 转发链层 ──
+    n_chain = count_of(
+        ['sh', '-c', "iptables -w -S DRILL_REALHOST 2>/dev/null | grep -vc '^-N' || true"]
+    )
+    n_jump = count_of(
+        ['sh', '-c', 'iptables -w -S FORWARD 2>/dev/null | grep -c DRILL_REALHOST || true']
+    )
+    groups.append(
+        {
+            'key': 'chain',
+            'label': '转发链',
+            'items': [
+                item(
+                    'DRILL_REALHOST 链',
+                    n_chain >= 1,
+                    f'{n_chain} 条规则',
+                    '链空=引擎没铺好或被宿主防火墙操作清掉',
+                ),
+                item('FORWARD 跳转', n_jump >= 1, f'{n_jump} 条', '跳转不在=节点→真机转发会被丢'),
+            ],
+        }
+    )
+
+    # ── 连通(宿主→真机) ──
+    host_ok = reachable(p)
+    node_group = {
+        'key': 'node',
+        'label': '节点侧与连通',
+        'items': [
+            item(
+                '宿主 → 真机连通',
+                host_ok,
+                '通' if host_ok else '不通',
+                '隧道通但 ping 不通=真机防火墙拦 ICMP，看握手更准',
+            ),
+        ],
+    }
+
+    # ── 节点侧 + 连通(节点→真机):需会话运行中的节点命令通道 ──
+    neighbors = neighbors or []
+    if not node_command:
+        node_group['items'].append(
+            item(
+                '节点侧体检', None, '未体检', '节点侧探测需会话运行中——在会话面板里发起体检即可覆盖'
+            )
+        )
+    elif not neighbors:
+        node_group['items'].append(
+            item('节点侧体检', None, '不可体检', '该部署早于节点侧配置下发，重新部署后可体检节点侧')
+        )
+    else:
+        target = p.tunnel_remote if p.mode == 'tunnel' else p.address
+        for entry in neighbors:
+            nid = entry.get('node_id')
+            name = f'节点 {nid}'
+            if p.forward_ip and p.forward_mac:
+                nrc, nout = _node_exec(node_command, nid, f'ip neigh show {p.forward_ip}')
+                learned = p.forward_mac in nout and 'PERMANENT' in nout
+                node_group['items'].append(
+                    item(
+                        f'{name} 网关邻居项',
+                        nrc == 0 and learned,
+                        (nout.splitlines()[0][:60] if nout.strip() else '无'),
+                        '邻居项丢失=节点重启过；重新部署或重启会话补发',
+                    )
+                )
+            else:
+                node_group['items'].append(
+                    item(
+                        f'{name} 网关邻居项',
+                        None,
+                        '未体检',
+                        '部署记录缺网关地址/记录（旧部署），重新部署后可体检',
+                    )
+                )
+            rrc, rout = _node_exec(node_command, nid, 'ip route show')
+            ok_routes = rrc == 0 and all(
+                route.replace('/32', '') in rout for route in (p.node_routes or [])
+            )
+            node_group['items'].append(
+                item(
+                    f'{name} 回程路由',
+                    ok_routes,
+                    '已下发' if ok_routes else '缺失',
+                    '回程路由丢失=真机回包到不了节点',
+                )
+            )
+            prc, _ = _node_exec(node_command, nid, f'ping -c1 -W2 {target}')
+            node_group['items'].append(
+                item(
+                    f'{name} → 真机连通',
+                    prc == 0,
+                    '通' if prc == 0 else '不通',
+                    '节点到真机不通=回程路由/邻居项/转发链三者之一，结合上面两行定位',
+                )
+            )
+    groups.append(node_group)
+
+    return {'name': p.name, 'ok': not failed, 'groups': groups, 'failed': failed}
+
+
 def _conf_filename(name: str, wg_index: int, address: str | None = None) -> str:
     """客户端 conf 文件名。Win WireGuard 客户端拿文件名(去 .conf)当隧道名,不支持非 ASCII——
     真机名称里的非 ASCII/不安全字符统一折叠为 '-'(首尾去 -);折叠后为空(纯中文名)退回
@@ -2277,3 +2511,39 @@ def deployment_wireguard_conf(deployment_id: str, name: str):
     raise HTTPException(
         404, '该部署下没有此名的 wireguard 真机（或接入未成功/不是 wireguard 承载）'
     )
+
+
+@router.post('/deployments/{deployment_id}/realhosts/{name}/checkup')
+def deployment_realhost_checkup(deployment_id: str, name: str):
+    """真机一键体检（只读）：按 transport/mode 逐层探测隧道/宿主路由/转发链/节点侧/连通。
+
+    门槛与 conf 下载一致（部署活跃、接入成功、动过宿主）；节点侧探测经 bridge 的节点命令
+    通道（会话运行中才可用，缺失时体检单如实标注）；操作审计留痕。"""
+    import platform_db
+    import repository as repo
+
+    record = repo.read('deployments', deployment_id)
+    if not record:
+        raise HTTPException(404, '部署不存在')
+    if record.get('status') not in ('running', 'stopped'):
+        raise HTTPException(404, '该部署不活跃，无可体检的接入状态')
+    for state in record.get('realhost_state') or []:
+        if state.get('name') == name and state.get('ok') and 'veth_host' in state:
+            p = _state_to_plan(state)
+
+            def node_command(node_id: int, command: str):
+                return __import__('app').bridge.node_command(
+                    p.core_sid, node_id, command, wait=True, shell=True
+                )
+
+            report = checkup(p, node_command=node_command, neighbors=state.get('node_neighbors'))
+            _audit(
+                'realhost.checkup',
+                p,
+                ok=report['ok'],
+                **({'failed': '、'.join(report['failed'])} if report['failed'] else {}),
+                probes=sum(len(g['items']) for g in report['groups']),
+                deployment=deployment_id,
+            )
+            return {'ok': True, 'data': report}
+    raise HTTPException(404, '该部署下没有此名的真机（或接入未成功）')

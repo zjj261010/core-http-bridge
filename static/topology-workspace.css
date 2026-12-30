@@ -120,3 +120,12 @@
 /* 增加规则表单:字段顶对齐——resource-editor.css 对 .resource-page .form-grid 写了
    align-items:end(为「标签在上」的表单设计),字段下方带提示时同一行会底对齐出高低差。 */
 .resource-page .firewall-form .form-grid { align-items: start; }
+
+/* 真机一键体检单(2026-12-30):分组标题 + 行(✓/⚠/✗ + 项目 + 关键值 + 建议) */
+.checkup-title { margin: 12px 0 4px; font-size: 12px; font-weight: 600; color: var(--fg); }
+.checkup-row { display: flex; flex-wrap: wrap; gap: 4px 10px; padding: 6px 0; border-bottom: 1px solid var(--border, rgba(148,163,184,.25)); align-items: baseline; }
+.checkup-row .checkup-mark { flex: none; font-weight: 700; }
+.checkup-row .checkup-label { flex: none; }
+.checkup-row .checkup-value { margin-left: auto; overflow-wrap: anywhere; text-align: right; }
+.checkup-row .checkup-hint { flex-basis: 100%; font-size: 11px; }
+.checkup-row.checkup-fail .checkup-mark { color: #dc2626; }

@@ -654,4 +654,60 @@ check('无真机的想定：零真机渲染、无接入示意', () => {
   passed++; console.log('✓ wireguard 部署面板：握手秒数展示 + conf 下载走审计端点');
 }
 
+// ── ⑦ 一键体检(2026-12-30):按钮 → POST 体检端点 → 弹窗分组体检单 + 总评 ──
+{
+  const CK_STATUS = '/deployments/deploy-x/realhosts';
+  const origStatus = ROUTES[CK_STATUS];
+  // mock 按 URL 前缀匹配且取插入序——checkup 键必须登记在通用 realhosts 键之前(故 delete 后重插)
+  ROUTES['/deployments/deploy-x/realhosts/%E7%9C%9F%E6%9C%BA-win/checkup'] = {
+    name:'真机-win', ok:false, failed:['握手新鲜度'],
+    groups:[
+      {key:'tunnel', label:'隧道', items:[
+        {label:'接口在位', ok:true, value:'wg1 在位'},
+        {label:'握手新鲜度', ok:false, value:'最后握手 5000 秒前',
+         hint:'长时间没握手=真机客户端没在跑或网络断了，先查真机 WireGuard 服务'}]},
+      {key:'node', label:'节点侧与连通', items:[
+        {label:'宿主 → 真机连通', ok:true, value:'通'},
+        {label:'节点侧体检', ok:null, value:'未体检',
+         hint:'该部署早于节点侧配置下发，重新部署后可体检节点侧'}]},
+    ]};
+  delete ROUTES[CK_STATUS];
+  ROUTES[CK_STATUS] = [{name:'真机-win', ok:true, reachable:true, veth_host:'rh1', transport:'wireguard',
+                        tunnel_remote:'10.250.0.2', wg:'wg1', handshake_age:12}];
+  T.setDefinition({schema_version:2, name:'t-ck',
+    nodes:[{id:1, name:'s1', type:'switch', x:200, y:200}], links:[],
+    real_hosts:[{id:'rh-1', name:'真机-win', attach_node:1, address:'106.14.183.122', mode:'tunnel', transport:'wireguard', x:220, y:480,
+                 takeover:{ok:true, step:null, error:null}}]}, null, 'live', {sid:3, identity:'id-3', deployment_id:'deploy-x', topology_id:null});
+  await settle();
+  findAll(document.getElementById('app'), node => String(node.className).includes('real-host') && node.tag === 'button')[0].dispatch('click');
+  await settle();
+  const live = findAll(document.getElementById('app'), node => node._attrs?.role === 'status' && /已接入/.test(node.textContent)).at(-1);
+  const btnText = node => findAll(node, item => item.tag === '#text').map(item => item.textContent).join('');
+  const ckBtn = findAll(live, node => node.tag === 'button' && btnText(node) === '一键体检')[0];
+  assert(ckBtn, '接入状态缺一键体检按钮');
+  const before = CALLS.length;
+  ckBtn.dispatch('click');
+  await settle();
+  assert(CALLS.slice(before).some(u => u.includes('/realhosts/%E7%9C%9F%E6%9C%BA-win/checkup')),
+    '体检未调端点：' + JSON.stringify(CALLS.slice(before)));
+  const dlg = findAll(document.body, node => node.tag === 'dialog'
+    && (node._attrs?.['aria-label'] || '').includes('真机体检'))[0];
+  assert(dlg, '体检弹窗未打开');
+  const rows = findAll(dlg, node => String(node.className).includes('checkup-row'));
+  const dumpTree = (node, depth=0) => {
+    const lines = [];
+    const walk = (n, d) => { if (!n || typeof n !== 'object') return;
+      lines.push('  '.repeat(d) + (n.tag || '?') + (n.className ? '.' + n.className : '') + ':' + String(n._attrs?.['aria-label'] || '').slice(0, 30));
+      for (const c of n.children || []) walk(c, d + 1); };
+    walk(node, depth); return lines.join('\n');
+  };
+  assert(rows.length === 4, '体检单行数不对: ' + rows.length + '\n' + dumpTree(dlg).slice(0, 900));
+  assert(rows.some(r => String(r.className).includes('checkup-fail')), '失败行未标 ✗ 样式');
+  assert(findAll(dlg, n => (n.textContent || '').includes('总评：发现 1 项异常')).length > 0, '总评未渲染');
+  assert(findAll(dlg, n => (n.textContent || '').includes('建议：长时间没握手')).length > 0, '失败建议未渲染');
+  ROUTES[CK_STATUS] = origStatus;
+  delete ROUTES['/deployments/deploy-x/realhosts/%E7%9C%9F%E6%9C%BA-win/checkup'];
+  passed++; console.log('✓ 一键体检：按钮 + 弹窗体检单（分组 / ✗ 标红 / 建议 / 总评）');
+}
+
 console.log('\n全部通过（' + passed + ' 项）');
